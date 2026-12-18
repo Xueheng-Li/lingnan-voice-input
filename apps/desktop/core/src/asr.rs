@@ -161,18 +161,22 @@ impl Asr {
         source: Source,
     ) -> Result<String, Failure> {
         let bounded = source != Source::Automatic || mode == Mode::Hybrid;
-        let seconds = if bounded {
-            10
-        } else {
-            match mode {
-                Mode::Standard => 30,
-                Mode::Realtime => 8,
-                Mode::Hybrid => 10,
-            }
+        let seconds = match mode {
+            Mode::Realtime => 8,
+            Mode::Standard if !bounded => 30,
+            _ => 10,
         };
+        let started = tokio::time::Instant::now();
         let work = async {
             match self.once(audio, context, seconds).await {
-                Err(e) if source != Source::Manual && e.retryable() => {
+                Err(e)
+                    if e.retryable()
+                        && (source != Source::Manual
+                            || started.elapsed()
+                                + Duration::from_millis(500)
+                                + Duration::from_secs(seconds)
+                                <= Duration::from_secs(12)) =>
+                {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     self.once(audio, context, seconds).await
                 }
@@ -238,7 +242,8 @@ mod tests {
                 (200, r#"{"text":" hi "}"#),
                 (401, "{}"),
                 (200, r#"{"text":"remote"}"#),
-                (500, "{}"),
+                (503, "{}"),
+                (200, r#"{"text":"recovered"}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut data = vec![];
@@ -324,7 +329,7 @@ mod tests {
                 Source::Manual
             )
             .await,
-            Err(Failure::Status(500))
+            Ok("recovered".into())
         );
         server.join().unwrap()
     }

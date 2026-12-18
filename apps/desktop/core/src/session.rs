@@ -74,7 +74,6 @@ impl Session {
     }
     pub fn speech(&mut self, now: u64) {
         if self.phase == Phase::Listening {
-            self.warned = false;
             if matches!(self.notice, Some((Notice::Silent, _))) {
                 self.notice = None;
             }
@@ -171,7 +170,7 @@ impl Session {
         }
         if t.notice.is_none()
             && !self.warned
-            && now.saturating_sub(self.last_speech.unwrap_or(0)) >= 8000
+            && now.saturating_sub(self.last_speech.unwrap_or(0)) > 8000
             && !self.stall
         {
             self.warned = true;
@@ -287,6 +286,15 @@ mod tests {
         assert!(s.tick(42000).probe);
         s.probed(7, true);
         assert!(!s.fallback)
+    }
+    #[test]
+    fn silence_warning_once_after_eight_seconds() {
+        let mut s = listening();
+        assert_eq!(s.tick(8000).notice, None);
+        s.speech(9000);
+        assert_eq!(s.tick(20000).notice, Some(Notice::Silent));
+        s.speech(21000);
+        assert_eq!(s.tick(32000).notice, None);
     }
     #[test]
     fn stall_boundaries() {

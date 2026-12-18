@@ -1,4 +1,4 @@
-use crate::desktop::{Desktop, Event, Events};
+use crate::desktop::{Desktop, Event, Events, Surface};
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
@@ -45,6 +45,7 @@ async fn portal(tx: Events, key: char) -> Result<()> {
         response.shortcuts().iter().any(|s| s.id() == "toggle"),
         "未授权全局热键"
     );
+    let _key = tx.attach(Surface::Hotkey);
     loop {
         tokio::select! {
             _ = closed.next() => bail!("全局热键会话已关闭"),
@@ -71,16 +72,30 @@ fn code(c: &RustConnection, sym: u32) -> Result<u8> {
         .context("找不到按键")?;
     Ok(first + i as u8)
 }
-fn x11(tx: Events, key: char) -> Result<()> {
-    let (c, screen) = x11rb::connect(None)?;
+fn lock_masks(c: &RustConnection) -> Result<Vec<ModMask>> {
+    let map = c.get_modifier_mapping()?.reply()?;
+    let num = code(c, 0xff7f).ok();
+    let mut masks = vec![ModMask::default(), ModMask::LOCK];
+    let width = map.keycodes_per_modifier() as usize;
+    if let Some(num) = num
+        && width > 0
+        && let Some(slot) = map
+            .keycodes
+            .chunks_exact(width)
+            .position(|keys| keys.contains(&num))
+        && slot >= 3
+    {
+        let bit = ModMask::from(1u16 << slot);
+        masks.extend([bit, bit | ModMask::LOCK]);
+    }
+    Ok(masks)
+}
+fn x11(tx: Events, key: char, display: Option<&str>) -> Result<()> {
+    let (c, screen) = x11rb::connect(display)?;
     let root = c.setup().roots[screen].root;
     let key = code(&c, key.to_ascii_lowercase() as u32)?;
-    for mask in [
-        ModMask::default(),
-        ModMask::LOCK,
-        ModMask::M2,
-        ModMask::M2 | ModMask::LOCK,
-    ] {
+    let masks = lock_masks(&c)?;
+    for &mask in &masks {
         c.grab_key(
             false,
             root,
@@ -91,6 +106,9 @@ fn x11(tx: Events, key: char) -> Result<()> {
         )?
         .check()?
     }
+    let _key = tx.attach(Surface::Hotkey);
+    let mut escape = None;
+    let mut grabbed = Vec::new();
     let mut last = None;
     let esc = code(&c, 0xff1b)?;
     let mut listening = false;
@@ -98,21 +116,24 @@ fn x11(tx: Events, key: char) -> Result<()> {
         if tx.active().is_some() != listening {
             listening = !listening;
             if listening {
-                if c.grab_key(
-                    false,
-                    root,
-                    ModMask::default(),
-                    esc,
-                    GrabMode::ASYNC,
-                    GrabMode::ASYNC,
-                )?
-                .check()
-                .is_err()
-                {
-                    eprintln!("Esc 冲突，请通过托盘取消");
+                for &mask in &masks {
+                    if c.grab_key(false, root, mask, esc, GrabMode::ASYNC, GrabMode::ASYNC)?
+                        .check()
+                        .is_ok()
+                    {
+                        grabbed.push(mask)
+                    }
+                }
+                if grabbed.len() == masks.len() {
+                    escape = Some(tx.attach(Surface::Escape))
+                } else {
+                    eprintln!("部分锁定键状态下 Esc 冲突，请通过托盘或终端取消")
                 }
             } else {
-                c.ungrab_key(esc, root, ModMask::default())?.check()?
+                escape.take();
+                for mask in grabbed.drain(..) {
+                    c.ungrab_key(esc, root, mask)?.check()?
+                }
             }
         }
         match c.poll_for_event()? {
@@ -200,16 +221,19 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
     tokio::spawn(async move {
         let initial = status.borrow_and_update().clone();
         match Tray(tray.clone(), initial).spawn().await {
-            Ok(handle) => loop {
-                tokio::select! {
-                    changed=status.changed()=>if changed.is_err(){break},
-                    _=tokio::time::sleep(std::time::Duration::from_secs(1))=>if handle.is_closed(){break}else{continue}
+            Ok(handle) => {
+                let _tray = tray.attach(Surface::Tray);
+                loop {
+                    tokio::select! {
+                        changed=status.changed()=>if changed.is_err(){break},
+                        _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else{continue}
+                    }
+                    let latest = status.borrow_and_update().clone();
+                    if handle.update(move |t| t.1 = latest).await.is_none() {
+                        break;
+                    }
                 }
-                let latest = status.borrow_and_update().clone();
-                if handle.update(move |t| t.1 = latest).await.is_none() {
-                    break;
-                }
-            },
+            }
             Err(_) => eprintln!("托盘不可用，请使用终端"),
         }
     });
@@ -217,11 +241,106 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         let result = if wayland() {
             portal(tx, key).await
         } else {
-            tokio::task::spawn_blocking(move || x11(tx, key)).await?
+            tokio::task::spawn_blocking(move || x11(tx, key, None)).await?
         };
         if let Err(e) = result {
             eprintln!("热键受限，请使用托盘或终端 {e}")
         }
         Ok::<_, anyhow::Error>(())
     });
+}
+
+#[test]
+#[ignore = "requires Xvfb on PATH, creates a new isolated X server"]
+fn escape_under_caps_and_num_lock() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Server(
+        Command::new("Xvfb")
+            .args([
+                "-displayfd",
+                "1",
+                "-nolisten",
+                "tcp",
+                "-screen",
+                "0",
+                "640x480x24",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line)?;
+    let display = format!(":{}", line.trim().parse::<u16>()?);
+    let (c, screen) = x11rb::connect(Some(&display))?;
+    let root = c.setup().roots[screen].root;
+    let masks = lock_masks(&c)?;
+    assert_eq!(masks.len(), 4);
+    let (tx, rx, f) = crate::desktop::channel();
+    let listener = std::thread::spawn(move || x11(tx, 'R', Some(&display)));
+    let wait = |predicate: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !predicate() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5))
+        }
+    };
+    wait(&|| f.capabilities().stop);
+    assert!(!f.capabilities().ready());
+    let key = |sym, pressed| -> Result<()> {
+        xtest::fake_input(
+            &c,
+            if pressed {
+                KEY_PRESS_EVENT
+            } else {
+                KEY_RELEASE_EVENT
+            },
+            code(&c, sym)?,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )?
+        .check()?;
+        Ok(())
+    };
+    for toggle in [0, 0xffe5, 0xff7f, 0xffe5] {
+        if toggle != 0 {
+            key(toggle, true)?;
+            key(toggle, false)?;
+        }
+        for sym in [0xffe3, 0xffe1, 0x72] {
+            key(sym, true)?
+        }
+        for sym in [0x72, 0xffe1, 0xffe3] {
+            key(sym, false)?
+        }
+        wait(&|| f.capabilities().cancel);
+        let id = f.active().unwrap();
+        key(0xff1b, true)?;
+        key(0xff1b, false)?;
+        wait(&|| !f.valid(id));
+        assert!(!f.commit(id));
+        wait(&|| !f.capabilities().cancel);
+        // A second client must be able to grab every Esc variant again.
+        let esc = code(&c, 0xff1b)?;
+        for &mask in &masks {
+            c.grab_key(false, root, mask, esc, GrabMode::ASYNC, GrabMode::ASYNC)?
+                .check()?;
+            c.ungrab_key(esc, root, mask)?.check()?;
+        }
+    }
+    drop(rx);
+    listener.join().unwrap()
 }

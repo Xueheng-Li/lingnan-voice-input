@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 pub enum Audio {
     Ready(String),
     Heartbeat,
-    Recovering(bool),
+    Recovering,
     Fallback,
     Long,
     Segment(Vec<u8>, Bound, bool),
@@ -39,20 +39,22 @@ pub fn start(
 ) -> Receiver<Result<Audio>> {
     let (tx, rx) = mpsc::channel(16);
     std::thread::spawn(move || {
-        if let Err(e) = record(id, fence, settings, uid, stdout, &tx) {
+        if let Err(e) = record(id, fence.clone(), settings, uid, stdout, &tx) {
+            eprintln!("录音中断 {e:#}\r");
+            fence.interrupt(id, "录音不完整，请检查麦克风并重新开始");
             let _ = tx.blocking_send(Err(e));
         }
     });
     rx
 }
 fn bind(at: Instant, target: Bound) -> Bound {
-    if at.elapsed() > Duration::from_millis(150) {
+    if target != Err(Reason::Secure) && at.elapsed() > Duration::from_millis(150) {
         Err(Reason::Unknown)
     } else {
         target
     }
 }
-fn feed(
+pub(super) fn feed(
     pipe: &mut Pipeline,
     chunk: Chunk,
     tx: &Output,
@@ -112,27 +114,29 @@ fn record(
     if fence.stop(id).is_some() {
         return send(tx, Audio::Done(0));
     }
-    let open = || {
-        Mic::start_if(uid.as_deref(), || {
+    let open = |previous| {
+        Mic::start_if(uid.as_deref(), fence.clone(), id, previous, || {
             fence.valid(id) && fence.stop(id).is_none() && !tx.is_closed()
         })
     };
-    let Some(mut mic) = open()? else {
+    let Some(mut mic) = open(None)? else {
         return send(tx, Audio::Done(0));
     };
     let mut recovering = false;
     let mut confirmed = false;
     let mut heartbeat = Instant::now();
     let mut probe = Instant::now();
-    let mut last = Instant::now();
     loop {
         if !fence.valid(id) || tx.is_closed() {
             return Ok(());
         }
-        if let Some((bound, at)) = fence.stop(id) {
+        mic.check()?;
+        let stop = fence.stop(id);
+        if let Some((_, at)) = stop {
             // Freeze the target *before* any stream teardown. An old backlog has
             // no provable foreground, even if the current window is still writable.
             let chunk = mic.stop()?;
+            let bound = fence.tail_target(id);
             let final_target =
                 if at.saturating_duration_since(chunk.at) > Duration::from_millis(150) {
                     Err(Reason::Unknown)
@@ -145,26 +149,22 @@ fn record(
             }
             return send(tx, Audio::Done(pipe.discarded));
         }
-        mic.check()?;
         let changed = if probe.elapsed() >= Duration::from_secs(1) {
             probe = Instant::now();
             mic.default_changed()
         } else {
             false
         };
-        if changed || mic.invalidated() || last.elapsed() >= Duration::from_millis(1800) {
+        if changed {
             ensure!(!recovering, "录音不完整，恢复失败");
-            send(
-                tx,
-                Audio::Recovering(
-                    mic.invalidated() || last.elapsed() >= Duration::from_millis(1800),
-                ),
-            )?;
+            send(tx, Audio::Recovering)?;
             recovering = true;
-            if retire(&mut pipe, mic.stop()?, tx, &fence, id)? {
+            let chunk = mic.stop()?;
+            let previous = chunk.end;
+            if retire(&mut pipe, chunk, tx, &fence, id)? {
                 return Ok(());
             }
-            let Some(new) = open()? else {
+            let Some(new) = open(previous)? else {
                 if fence.valid(id)
                     && let Some(tail) = pipe.finish()
                 {
@@ -176,12 +176,10 @@ fn record(
                 return send(tx, Audio::Done(pipe.discarded));
             };
             mic = new;
-            last = Instant::now();
             confirmed = false;
             continue;
         }
         if let Some(chunk) = mic.read()? {
-            last = Instant::now();
             if !confirmed {
                 confirmed = true;
                 recovering = false;
@@ -200,7 +198,7 @@ fn record(
                 if stdout {
                     Err(Reason::Unknown)
                 } else {
-                    fence.binding(id, Native.target())
+                    fence.binding(id, || Native.target())
                 }
             })?;
         } else {
@@ -243,6 +241,7 @@ fn stop_during_recovery_and_rate_change() {
             let mut samples = converter.push(&vec![level; rate as usize / 2]).unwrap();
             samples.extend(converter.drain());
             Chunk {
+                end: None,
                 samples,
                 backlog: 0,
                 at: Instant::now(),
@@ -283,6 +282,7 @@ fn drained_segments_share_one_snapshot() {
     feed(
         &mut pipe,
         Chunk {
+            end: None,
             samples,
             backlog: 0,
             at: Instant::now(),

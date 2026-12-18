@@ -1,5 +1,5 @@
 //! Restrict automatic insertion to inspectable native Edit controls.
-use crate::desktop::{Desktop, Event, Events};
+use crate::desktop::{Desktop, Event, Events, Surface};
 use lingnan_core::insertion::{Bound, Reason, Target, check};
 use std::{
     mem::size_of,
@@ -179,7 +179,12 @@ fn read_edit(target: Target) -> Result<Vec<u16>, Reason> {
     units.truncate(n);
     Ok(units)
 }
-fn send(bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+fn send(
+    bound: Bound,
+    text: Option<&str>,
+    valid: &dyn Fn() -> bool,
+    dispatched: &mut bool,
+) -> Bound {
     let target = check(bound, foreground())?;
     let expected = if let Some(text) = text {
         let before = read_edit(target)?;
@@ -241,6 +246,7 @@ fn send(bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
         if n == 0 {
             return Err(Reason::Unsupported);
         }
+        *dispatched = true;
         if n as usize != events.len() {
             return Err(Reason::Partial);
         }
@@ -253,8 +259,7 @@ fn send(bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
             std::thread::sleep(Duration::from_millis(12));
             match read_edit(target) {
                 Ok(actual) if actual == expected => return check(Ok(target), foreground()),
-                Err(Reason::Secure | Reason::Unknown) => return Err(Reason::Unknown),
-                Err(_) => break,
+                Err(reason) => return Err(reason),
                 _ => (),
             }
         }
@@ -263,17 +268,36 @@ fn send(bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
     Ok(target)
 }
 impl Desktop for Native {
+    fn deliver(
+        &self,
+        bound: Bound,
+        text: &str,
+        valid: &dyn Fn() -> bool,
+    ) -> lingnan_core::insertion::Attempt {
+        let mut dispatched = false;
+        let result = send(bound, Some(text), valid, &mut dispatched);
+        lingnan_core::insertion::Attempt { result, dispatched }
+    }
     fn guarded(&self, bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
-        send(bound, text, valid)
+        if let Some(text) = text {
+            let a = self.deliver(bound, text, valid);
+            if a.unconfirmed() {
+                Err(Reason::Partial)
+            } else {
+                a.result
+            }
+        } else {
+            send(bound, None, valid, &mut false)
+        }
     }
     fn target(&self) -> Bound {
         foreground()
     }
     fn insert(&self, bound: Bound, text: &str) -> Bound {
-        send(bound, Some(text), &|| true)
+        self.guarded(bound, Some(text), &|| true)
     }
     fn enter(&self, bound: Bound) -> Bound {
-        send(bound, None, &|| true)
+        self.guarded(bound, None, &|| true)
     }
 }
 pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
@@ -311,6 +335,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
             *v = c
         }
         let tray = !hwnd.is_null() && Shell_NotifyIconW(NIM_ADD, &icon) != 0;
+        let mut tray_lease = tray.then(|| tx.attach(Surface::Tray));
         if !tray {
             eprintln!("托盘不可用")
         }
@@ -320,6 +345,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
             MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
             key as u32,
         ) != 0;
+        let _key = hotkey.then(|| tx.attach(Surface::Hotkey));
         if !hotkey {
             eprintln!("热键冲突，请重绑或使用托盘")
         }
@@ -346,7 +372,9 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
                 for (v, c) in icon.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
                     *v = c
                 }
-                Shell_NotifyIconW(NIM_MODIFY, &icon);
+                if tray && Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
+                    tray_lease.take();
+                }
             }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {

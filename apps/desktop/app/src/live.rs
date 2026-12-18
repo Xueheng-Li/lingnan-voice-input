@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use lingnan_core::{
     asr::{Asr, Failure, Source},
     config::{Config, Mode, Settings},
-    insertion::{Bound, Card, Cards, Reason, Transcript},
+    insertion::{Attempt, Bound, Card, Cards, Reason, Transcript},
     session::{Job, Key, Ordered, Phase, Session},
 };
 use lingnan_platform::{
@@ -61,7 +61,7 @@ impl Ui {
                 "【未插入的文字 {}/{}】 {}\r",
                 index + 1,
                 self.cards.batch.len(),
-                item.reason.message()
+                item.message()
             );
             eprintln!("{}\r", safe.replace('\n', "\r\n"));
             if copied {
@@ -200,6 +200,9 @@ async fn recover_local() {
     }
 }
 fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> String {
+    if t.uncertain() {
+        return "可能已输入部分文字，请核对前缀和卡片全文，未发送".into();
+    }
     if failed {
         return format!(
             "转写不完整 · 已插入 {} 字 · 有缺段或残稿，未发送",
@@ -208,7 +211,7 @@ fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> Stri
     }
     let head = if t.withheld > 0 {
         format!(
-            "已插入 {} 字 · {} 段未插入，按 v 查看",
+            "已插入 {} 字 · {} 段未插入，可从终端或托盘复制",
             t.inserted, t.withheld
         )
     } else if t.inserted > 0 {
@@ -272,6 +275,36 @@ fn endpoint<'a>(primary: &'a Asr, fallback: Option<&'a Asr>, backup: bool) -> &'
         primary
     }
 }
+async fn insert(
+    desktop: impl Desktop + Send + 'static,
+    target: Bound,
+    text: &str,
+    fence: Fence,
+    id: u64,
+) -> Attempt {
+    let content = text.to_owned();
+    let (tx, reply) = tokio::sync::oneshot::channel();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    std::thread::spawn(move || {
+        let result = desktop.deliver(target, &content, &|| {
+            Instant::now() < deadline
+                && !tx.is_closed()
+                && fence.valid(id)
+                && fence
+                    .stop(id)
+                    .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+        });
+        let _ = tx.send(result);
+    });
+    match tokio::time::timeout_at(deadline.into(), reply).await {
+        Ok(Ok(result)) if Instant::now() < deadline => result,
+        _ => Attempt {
+            result: Err(Reason::Unknown),
+            dispatched: true,
+        },
+    }
+}
+
 fn schedule(ms: u64, next: &mut u64, session: &mut Session) -> Option<lingnan_core::session::Tick> {
     if ms < *next || session.phase != Phase::Listening {
         return None;
@@ -291,6 +324,14 @@ pub async fn run(
 ) -> Result<bool> {
     let (id, triple) = start_request;
     let fence = ui.fence.clone();
+    ensure!(
+        seconds.is_none() || ui.stdout,
+        "定时录音需要显式指定 --stdout"
+    );
+    ensure!(
+        ui.stdout || fence.capabilities().ready(),
+        "没有卡片交付入口，无法开始听写"
+    );
     let mut session = Session::new(id, fallback.is_some());
     let settings = cfg.snapshot(triple, false);
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
@@ -318,6 +359,7 @@ pub async fn run(
     let mut number = 0;
     let mut transcript = Transcript::default();
     let mut output = String::new();
+    let mut text_bytes = 0;
     let mut failed = false;
     let mut done = false;
     let mut tail = None;
@@ -331,6 +373,9 @@ pub async fn run(
         ensure!(!rx.is_closed(), "没有可用控制入口，已停止录音");
         if !fence.valid(id) {
             session.cancel();
+            if let Some(message) = fence.fault(id) {
+                anyhow::bail!("{message}")
+            }
             if fence.silent(id) {
                 ui.status.send_replace("待命".into());
             } else {
@@ -512,6 +557,9 @@ pub async fn run(
                 } else {
                     result.map(|s| settings.clean(&s))
                 };
+                if let Ok(text) | Err(Failure::Incomplete(text)) = &result {
+                    text_bytes = super::text_budget(text_bytes, text.len())?;
+                }
                 ready.extend(ordered.submit(key, (target, result)));
             }
             Signal::Audio(event) => {
@@ -533,11 +581,7 @@ pub async fn run(
                         ui.status.send_replace(msg);
                         last_status.clear();
                     }
-                    Audio::Recovering(gap) => {
-                        failed |= gap;
-                        if gap {
-                            eprintln!("设备中断可能缺段，本次不自动发送或复制\r")
-                        }
+                    Audio::Recovering => {
                         if session.phase != Phase::Draining {
                             session.phase = Phase::Recovering;
                             ui.status.send_replace("录音中断，正在恢复".into());
@@ -604,6 +648,7 @@ pub async fn run(
                             Card {
                                 text,
                                 reason: Reason::Incomplete,
+                                possible_prefix: false,
                             },
                             ms,
                         );
@@ -618,27 +663,12 @@ pub async fn run(
                 output.push_str(&text);
                 continue;
             }
-            let f = fence.clone();
-            let content = text.clone();
-            let (tx, reply) = tokio::sync::oneshot::channel();
-            std::thread::spawn(move || {
-                let result = Native.guarded(target, Some(&content), &|| {
-                    f.valid(id)
-                        && f.stop(id)
-                            .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
-                });
-                let _ = tx.send(result);
-            });
-            let inserted = tokio::time::timeout(Duration::from_secs(2), reply)
-                .await
-                .context("落字超时，可能已有前缀")??;
-            if let Some(card) = transcript.record(&text, inserted) {
-                if card.reason == Reason::Partial {
-                    failed = true
-                }
-                eprintln!("\r【这段未插入 · {}】按 v 查看\r", card.reason.message());
-                ui.status
-                    .send_replace(format!("这段未插入 · {}", card.reason.message()));
+            let attempt = insert(Native, target, &text, fence.clone(), id).await;
+            if let Some(card) = transcript.record_attempt(&text, attempt) {
+                failed |= card.possible_prefix;
+                let status = format!("{} · 可手动核对全文", card.message());
+                eprintln!("\r【{status}】\r");
+                ui.status.send_replace(status);
                 ui.cards.add(card, ms)
             }
         }
@@ -685,6 +715,87 @@ mod tests {
         }
         fn enter(&self, _: Bound) -> Bound {
             panic!("must never send")
+        }
+    }
+    #[test]
+    fn automatic_focus_query_overlapping_stop_never_delivers() {
+        use lingnan_core::insertion::check;
+        use lingnan_platform::capture::Chunk;
+        let settings = Config {
+            auto_send: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for stop_first in [false, true] {
+            for observed in [
+                Err(Reason::Secure),
+                Err(Reason::Unknown),
+                Ok(Target {
+                    pid: 2,
+                    focus: 2,
+                    window: 2,
+                }),
+            ] {
+                let (tx, _rx, f) = channel();
+                tx.emit(Event::Toggle);
+                let mock = Mock(tx);
+                let b = mock.target();
+                let (start, wait) = std::sync::mpsc::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let (finished, proceed) = std::sync::mpsc::channel();
+                let other = f.clone();
+                let stop = std::thread::spawn(move || {
+                    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+                    other.capture_stop(1, || {
+                        if !stop_first {
+                            release.send(()).unwrap();
+                            proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        b
+                    });
+                    if stop_first {
+                        release.send(()).unwrap()
+                    }
+                });
+                let (audio, mut rx) = tokio::sync::mpsc::channel(4);
+                let mut pipe = lingnan_core::vad::Pipeline::new(settings.clone(), None);
+                let chunk = Chunk {
+                    samples: [vec![0.1; 16000], vec![0.; 32000]].concat(),
+                    at: Instant::now(),
+                    end: None,
+                    backlog: 0,
+                };
+                crate::sound::feed(&mut pipe, chunk, &audio, || {
+                    f.binding(1, || {
+                        start.send(()).unwrap();
+                        gate.recv_timeout(Duration::from_secs(2)).unwrap();
+                        observed
+                    })
+                })
+                .unwrap();
+                if !stop_first {
+                    finished.send(()).unwrap()
+                }
+                stop.join().unwrap();
+                let Audio::Segment(_, bound, false) = rx.try_recv().unwrap().unwrap() else {
+                    panic!()
+                };
+                assert_eq!(
+                    bound,
+                    if observed == Err(Reason::Secure) {
+                        observed
+                    } else {
+                        Err(Reason::Unknown)
+                    }
+                );
+                let mut transcript = Transcript::default();
+                assert!(transcript.record("sample", check(bound, b)).is_some());
+                assert_eq!(transcript.inserted, 0);
+                finalize(1, &f, &settings, &transcript, false, &mock, |_| {
+                    panic!("no automatic copy")
+                })
+                .unwrap();
+            }
         }
     }
     #[test]
@@ -763,6 +874,115 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[tokio::test]
+    async fn uncertain_readback_keeps_text_and_seals_late_native_work() {
+        struct Readback(Reason, Option<std::sync::mpsc::Sender<bool>>);
+        impl Desktop for Readback {
+            fn target(&self) -> Bound {
+                unreachable!()
+            }
+            fn insert(&self, _: Bound, _: &str) -> Bound {
+                panic!("duplicate")
+            }
+            fn enter(&self, _: Bound) -> Bound {
+                panic!("send")
+            }
+            fn deliver(&self, _: Bound, _: &str, valid: &dyn Fn() -> bool) -> Attempt {
+                if let Some(reply) = &self.1 {
+                    std::thread::sleep(Duration::from_millis(2100));
+                    reply.send(valid()).unwrap();
+                }
+                Attempt {
+                    dispatched: true,
+                    result: Err(self.0),
+                }
+            }
+        }
+        let settings = Config {
+            auto_send: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for (reason, late) in [
+            (Reason::Secure, false),
+            (Reason::Unknown, false),
+            (Reason::Changed, false),
+            (Reason::Changed, true),
+        ] {
+            let (tx, _rx, f) = channel();
+            tx.emit(Event::Toggle);
+            let target = Ok(Target {
+                pid: 1,
+                focus: 1,
+                window: 1,
+            });
+            let mut transcript = Transcript::default();
+            let (notify, observed) = std::sync::mpsc::channel();
+            let result = insert(
+                Readback(reason, late.then_some(notify)),
+                target,
+                "全文",
+                f.clone(),
+                1,
+            )
+            .await;
+            if late {
+                assert!(!observed.recv_timeout(Duration::from_secs(1)).unwrap());
+            }
+            let card = transcript.record_attempt("全文", result).unwrap();
+            assert!(card.possible_prefix && card.message().contains("部分"));
+            assert_eq!(card.reason, if late { Reason::Unknown } else { reason });
+            assert_eq!(card.text, "全文");
+            assert!(transcript.clipboard(true, false).is_none());
+            let status = finalize(
+                1,
+                &f,
+                &settings,
+                &transcript,
+                true,
+                &Readback(reason, None),
+                |_| panic!("copy"),
+            )
+            .unwrap();
+            assert!(status.contains("未发送"));
+        }
+    }
+    #[tokio::test]
+    async fn gap_invalidates_http_even_before_reader_polls() {
+        let (events, _rx, f) = channel();
+        events.emit(Event::Toggle);
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Asr::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+        let job = Job::new(
+            Key {
+                session: 1,
+                number: 0,
+            },
+            (vec![1; 44], Err(Reason::Unknown), Source::Automatic),
+        );
+        let mut tasks = JoinSet::new();
+        dispatch(
+            &mut tasks,
+            &api,
+            &Config::default().snapshot(false, false),
+            job,
+            &f,
+        );
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(2), server.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        f.interrupt(1, "采集断流");
+        let _ =
+            socket.try_write(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"text\":\"late\"}");
+        let (_, reply) = tokio::time::timeout(Duration::from_secs(1), tasks.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, Err(Failure::Invalid));
+        assert!(!f.commit(1));
     }
     #[tokio::test]
     async fn hanging_tail_expires_and_next_session_starts() {

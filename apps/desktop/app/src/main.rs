@@ -44,7 +44,7 @@ struct Args {
     /// Start microphone immediately.
     #[arg(long)]
     listen: bool,
-    /// Stop after the specified number of seconds.
+    /// Stop after the specified number of seconds. Requires explicit --stdout.
     #[arg(long, requires = "listen")]
     seconds: Option<u64>,
     /// Timed microphone capture to stdout only. No insertion or clipboard.
@@ -79,6 +79,16 @@ fn pipeline(settings: &Settings) -> Result<Pipeline> {
     }
     Ok(pipe)
 }
+const TEXT_LIMIT: usize = 16 * 1024 * 1024;
+fn text_budget(used: usize, next: usize) -> Result<usize> {
+    let size = used.saturating_add(next);
+    ensure!(
+        size <= TEXT_LIMIT,
+        "转写文本超过 16 MiB，已停止，请分段处理"
+    );
+    Ok(size)
+}
+
 async fn file(args: &Args, cfg: &Config) -> Result<()> {
     let settings = cfg.snapshot(false, false);
     let mut pipe = pipeline(&settings)?;
@@ -121,7 +131,9 @@ async fn file(args: &Args, cfg: &Config) -> Result<()> {
                         }
                         other => anyhow::anyhow!("ASR 请求失败 {other:?}"),
                     })?;
-                full.push_str(&settings.clean(&result))
+                let clean = settings.clean(&result);
+                text_budget(full.len(), clean.len())?;
+                full.push_str(&clean)
             }
         }
     }
@@ -168,7 +180,14 @@ fn terminal(tx: lingnan_platform::desktop::Events) -> Result<Raw> {
     if enhanced {
         eprintln!("终端 F8 双击原文、三击请求 AI，F9 按住说话，短按锁定\r")
     }
+    use lingnan_platform::desktop::Surface;
+    let lease = tx.attach(if std::io::stderr().is_terminal() {
+        Surface::Terminal
+    } else {
+        Surface::CopyTerminal
+    });
     std::thread::spawn(move || {
+        let _lease = lease;
         let mut keys = gestures::Keys::default();
         let start = std::time::Instant::now();
         while !tx.is_closed() {
@@ -220,6 +239,10 @@ async fn main() -> Result<()> {
             || !(args.dry_run || args.self_check || args.wav.is_some() || args.list_devices),
         "麦克风模式与文件或离线检查不能同时启用"
     );
+    ensure!(
+        args.seconds.is_none() || args.stdout,
+        "定时录音需要显式指定 --stdout，否则请使用交互听写"
+    );
     if args.list_devices {
         for (id, name) in capture::inputs()? {
             println!("{id}\t{name}")
@@ -259,19 +282,31 @@ async fn main() -> Result<()> {
         cards: Default::default(),
     };
     let key = args.key.to_ascii_uppercase();
-    if args.listen {
-        tx.emit(Event::Toggle)
-    }
     if args.seconds.is_none() {
         controls(tx.clone(), key, updates);
         eprintln!(
             "长按和多击受限，使用 Ctrl+Shift+{key} 或托盘切换。终端空格切换，p 请求本次 AI 润色，Esc 取消，c 复制最近未插入文字，v 查看卡片，q 退出\r"
         );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !fence.capabilities().ready() {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "没有可用控制入口或卡片交付通道，请在终端启动或启用托盘"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await
+        }
+    }
+    if args.listen {
+        tx.emit(Event::Toggle)
     }
     // Only actual controls keep the channel alive. Timed capture has its own stop.
     let _timer = args.seconds.map(|_| tx.clone());
     drop(tx);
     loop {
+        ensure!(
+            args.stdout || fence.capabilities().ready(),
+            "没有可用控制入口或卡片交付通道，请重新启用托盘或终端"
+        );
         if fence.quitting() {
             break;
         }
@@ -315,4 +350,11 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn text_limit_precedes_partial_output() {
+    assert_eq!(text_budget(TEXT_LIMIT - 1, 1).unwrap(), TEXT_LIMIT);
+    assert!(text_budget(TEXT_LIMIT, 1).is_err());
+    assert!(text_budget(usize::MAX, 1).is_err());
 }

@@ -192,7 +192,8 @@ impl Energy {
     }
 }
 fn rms(frame: &[f32]) -> f32 {
-    (frame.iter().map(|x| x * x).sum::<f32>() / frame.len().max(1) as f32).sqrt()
+    (frame.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / frame.len().max(1) as f64).sqrt()
+        as f32
 }
 
 pub struct Pipeline {
@@ -297,21 +298,26 @@ impl Pipeline {
             };
             // Transport boundary only: retain the final second and keep the
             // detector state, so a long utterance is not treated as a pause.
-            if self.buffer.len() > 300 * 16000 {
-                let tail = self.buffer.split_off(299 * 16000);
-                segments.push(std::mem::replace(&mut self.buffer, tail));
-                self.last_partial = 0;
-            }
+            self.transport(&mut segments);
             if commit && let Some(segment) = self.flush(false) {
                 segments.push(segment)
             }
         }
-        if self.buffer.len() + self.pending.len() > 300 * 16000 {
-            let tail = self.buffer.split_off(299 * 16000);
-            segments.push(std::mem::replace(&mut self.buffer, tail));
-            self.last_partial = 0;
-        }
+        self.transport(&mut segments);
         segments
+    }
+    fn transport(&mut self, segments: &mut Vec<Vec<f32>>) {
+        if self.buffer.len() + self.pending.len() <= 300 * 16000 {
+            return;
+        }
+        let tail = self.buffer.split_off(299 * 16000);
+        let prefix = std::mem::replace(&mut self.buffer, tail);
+        self.last_partial = 0;
+        if self.accepts(&prefix, false) {
+            segments.push(prefix)
+        } else {
+            self.discarded += 1
+        }
     }
     // Swift evaluates the energy guard over the candidate prefix only.
     fn trim_idle(&mut self) {
@@ -359,7 +365,7 @@ impl Pipeline {
         self.buffer.append(&mut self.pending);
         self.flush(true)
     }
-    fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
+    fn accepts(&self, data: &[f32], manual: bool) -> bool {
         let min = if manual || self.settings.mode == Mode::Standard {
             500
         } else {
@@ -370,6 +376,15 @@ impl Pipeline {
         } else {
             0.005
         };
+        let confirmed = if self.model.is_some() {
+            self.speech.voiced > 0
+        } else {
+            self.energy.heard
+        };
+        (manual || confirmed) && data.len() > min && rms(data) > threshold
+    }
+    fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
+        let accept = self.accepts(&self.buffer, manual);
         self.speech = Activity {
             smooth: self.speech.smooth,
             ..Activity::default()
@@ -377,7 +392,7 @@ impl Pipeline {
         self.energy.reset();
         self.last_partial = 0;
         let data = std::mem::take(&mut self.buffer);
-        if data.len() > min && rms(&data) > threshold {
+        if accept {
             Some(data)
         } else {
             self.discarded += usize::from(!data.is_empty());
@@ -392,4 +407,27 @@ fn runtime_load_errors_need_no_ort_api() {
     let exe = std::env::current_exe().unwrap();
     assert!(install_runtime(&exe.with_extension("missing-runtime")).is_err());
     assert!(install_runtime(&exe).is_err());
+}
+
+#[test]
+fn strict_rms_boundaries() {
+    struct Confirmed;
+    impl Probability for Confirmed {
+        fn step(&mut self, _: &[f32; 512]) -> Result<f32> {
+            Ok(1.)
+        }
+        fn reset(&mut self) {}
+    }
+    for (silero, limit) in [(true, 0.002_f32), (false, 0.005_f32)] {
+        let model = silero.then(|| Box::new(Confirmed) as Box<dyn Probability>);
+        let mut p = Pipeline::new(
+            crate::config::Config::default().snapshot(false, false),
+            model,
+        );
+        assert!(!p.accepts(&[0.1; 8000], false));
+        p.push(&[0.1; 16000]);
+        for level in [limit.next_down(), limit, limit.next_up()] {
+            assert_eq!(p.accepts(&vec![level; 4784000], false), level > limit);
+        }
+    }
 }

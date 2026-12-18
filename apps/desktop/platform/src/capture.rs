@@ -1,3 +1,4 @@
+use crate::desktop::Fence;
 use anyhow::{Context, Result, bail, ensure};
 use cpal::{
     FromSample, SampleFormat as F, SizedSample, Stream, StreamConfig,
@@ -22,12 +23,20 @@ pub fn inputs() -> Result<Vec<(String, String)>> {
         .collect())
 }
 use std::time::{Duration, Instant};
-#[derive(Default)]
 struct Health {
+    fence: Fence,
+    id: u64,
     frames: AtomicUsize,
     error: AtomicU8,
 }
 impl Health {
+    fn fail(&self) {
+        self.error.store(1, Ordering::Release);
+        self.fence.interrupt(
+            self.id,
+            "录音不完整，设备失效、时钟异常或队列溢出，请重新开始",
+        );
+    }
     fn backlog(&self, rate: u32) -> usize {
         (self.frames.load(Ordering::Acquire) * 16000).div_ceil(rate as usize)
     }
@@ -38,7 +47,18 @@ struct Block {
     at: Instant,
     capture: cpal::StreamInstant,
 }
+fn continuous(a: Instant, b: Instant) -> bool {
+    a.max(b).duration_since(a.min(b)) < Duration::from_millis(100)
+}
+/// Never let a rejected input frame contribute to the resampler's tail.
+fn prefix(at: Instant, frames: usize, rate: u32, cutoff: Option<Instant>) -> usize {
+    cutoff.map_or(frames, |until| {
+        let ns = until.saturating_duration_since(at).as_nanos();
+        (ns * u128::from(rate) / 1_000_000_000).min(frames as u128) as usize
+    })
+}
 pub struct Chunk {
+    pub end: Option<Instant>,
     pub samples: Vec<f32>,
     pub at: Instant,
     pub backlog: usize,
@@ -60,13 +80,15 @@ where
         move |data: &[T], info| {
             let frames = data.len() / channels;
             let timestamp = info.timestamp();
-            let delay = timestamp
+            let received = Instant::now();
+            let Some(at) = timestamp
                 .callback
                 .duration_since(&timestamp.capture)
-                .unwrap_or_default();
-            let at = Instant::now()
-                .checked_sub(delay)
-                .unwrap_or_else(Instant::now);
+                .and_then(|delay| received.checked_sub(delay))
+            else {
+                lost.fail();
+                return;
+            };
             lost.frames.fetch_add(frames, Ordering::Release);
             let raw = data.to_vec();
             if tx
@@ -78,22 +100,10 @@ where
                 })
                 .is_err()
             {
-                lost.error.store(2, Ordering::Release)
+                lost.fail()
             }
         },
-        move |err| {
-            failed.error.fetch_max(
-                if matches!(
-                    err,
-                    cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated
-                ) {
-                    1
-                } else {
-                    2
-                },
-                Ordering::Release,
-            );
-        },
+        move |_| failed.fail(),
         None,
     )?)
 }
@@ -108,9 +118,18 @@ pub struct Mic {
     follow_default: bool,
     previous: Option<(cpal::StreamInstant, usize)>,
     pub fallback: bool,
+    opened: Instant,
+    last_end: Option<Instant>,
+    prior_stream: Option<Instant>,
 }
 impl Mic {
-    pub fn start_if(uid: Option<&str>, active: impl Fn() -> bool) -> Result<Option<Self>> {
+    pub fn start_if(
+        uid: Option<&str>,
+        fence: Fence,
+        id: u64,
+        prior_stream: Option<Instant>,
+        active: impl Fn() -> bool,
+    ) -> Result<Option<Self>> {
         let host = cpal::default_host();
         let saved = uid
             .and_then(|s| s.parse().ok())
@@ -143,7 +162,12 @@ impl Mic {
         let config = input.config();
         let resampler = Resampler::new(config.sample_rate, config.channels as usize)?;
         let (tx, rx) = mpsc::channel(256);
-        let lost = Arc::new(Health::default());
+        let lost = Arc::new(Health {
+            fence,
+            id,
+            frames: AtomicUsize::default(),
+            error: AtomicU8::default(),
+        });
         macro_rules! formats {
             ($($f:ident: $t:ty),*) => {
                 match input.sample_format() {
@@ -175,11 +199,11 @@ impl Mic {
             device: device.id()?,
             follow_default,
             previous: None,
+            opened: Instant::now(),
+            last_end: None,
+            prior_stream,
             fallback,
         }))
-    }
-    pub fn invalidated(&self) -> bool {
-        self.lost.error.load(Ordering::Acquire) == 1
     }
     pub fn default_changed(&self) -> bool {
         self.follow_default
@@ -189,8 +213,22 @@ impl Mic {
                 .is_some_and(|id| id != self.device)
     }
     pub fn check(&self) -> Result<()> {
+        let until = self
+            .lost
+            .fence
+            .stop(self.lost.id)
+            .map_or_else(Instant::now, |(_, at)| at);
+        if self.rx.is_empty()
+            && until.saturating_duration_since(self.last_end.unwrap_or(self.opened))
+                >= Duration::from_millis(1800)
+        {
+            self.lost
+                .fence
+                .interrupt(self.lost.id, "录音不完整，采集断流，请重新开始");
+            bail!("录音不完整，采集断流，请重新开始")
+        }
         ensure!(
-            self.lost.error.load(Ordering::Acquire) < 2,
+            self.lost.error.load(Ordering::Acquire) == 0,
             "录音不完整，权限、设备错误或队列溢出"
         );
         Ok(())
@@ -198,12 +236,30 @@ impl Mic {
     // A new physical stream always gets its own receiver and resampler.
     // Dropping the old receiver fences callbacks even if the device fires late.
     pub fn read(&mut self) -> Result<Option<Chunk>> {
+        let result = self.read_block();
+        if result.is_err() {
+            self.lost.fail()
+        }
+        result
+    }
+    fn read_block(&mut self) -> Result<Option<Chunk>> {
         self.check()?;
         let Ok(block) = self.rx.try_recv() else {
             return Ok(None);
         };
         let backlog = self.lost.backlog(self.rate);
         self.lost.frames.fetch_sub(block.frames, Ordering::AcqRel);
+        let cutoff = self.lost.fence.stop(self.lost.id).map(|(_, at)| at);
+        let keep = prefix(block.at, block.frames, self.rate, cutoff);
+        if keep == 0 {
+            return Ok(None);
+        }
+        if let Some(end) = self.prior_stream.take() {
+            ensure!(
+                continuous(end, block.at),
+                "录音不完整，切换设备时音频断裂，请重新开始"
+            );
+        }
         if let Some((prev, n)) = self.previous {
             let elapsed = block
                 .capture
@@ -216,14 +272,21 @@ impl Mic {
             );
         }
         self.previous = Some((block.capture, block.frames));
-        let samples = self.resampler.push(&(block.convert)())?;
+        let end = block.at + Duration::from_secs_f64(keep as f64 / self.rate as f64);
+        self.last_end = Some(end);
+        let raw = (block.convert)();
+        let samples = self
+            .resampler
+            .push(&raw[..keep * (raw.len() / block.frames)])?;
         Ok(Some(Chunk {
             at: block.at,
+            end: self.last_end,
             samples,
             backlog,
         }))
     }
     pub fn stop(mut self) -> Result<Chunk> {
+        self.check()?;
         drop(self.stream.take());
         self.check()?;
         let backlog = self.lost.backlog(self.rate);
@@ -233,8 +296,21 @@ impl Mic {
             at = at.min(block.at);
             samples.extend(block.samples)
         }
+        self.check()?;
+        if let Some(end) = self.last_end.or(self.prior_stream) {
+            let cutoff = self
+                .lost
+                .fence
+                .stop(self.lost.id)
+                .map_or_else(Instant::now, |(_, at)| at);
+            ensure!(
+                cutoff.saturating_duration_since(end) < Duration::from_millis(1800),
+                "录音不完整，末块超时，请重新开始"
+            );
+        }
         samples.extend(self.resampler.drain());
         Ok(Chunk {
+            end: self.last_end.or(self.prior_stream),
             samples,
             backlog,
             at,
@@ -243,7 +319,12 @@ impl Mic {
 }
 #[test]
 fn variable_blocks_and_retired_stream() {
-    let state = Health::default();
+    let state = Health {
+        fence: Fence::default(),
+        id: 0,
+        frames: AtomicUsize::default(),
+        error: AtomicU8::default(),
+    };
     for n in std::iter::once(160).chain(std::iter::repeat_n(512, 100)) {
         state.frames.fetch_add(n, Ordering::Release);
     }
@@ -255,4 +336,179 @@ fn variable_blocks_and_retired_stream() {
     let (_new, mut next) = mpsc::channel::<u8>(1);
     assert!(old.try_send(1).is_err());
     assert!(next.try_recv().is_err())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Event, channel};
+    use lingnan_core::{audio::wav, insertion::Reason};
+    fn fake(fence: Fence, rate: u32) -> (Sender<Block>, Mic) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            tx,
+            Mic {
+                rx,
+                stream: None,
+                lost: Arc::new(Health {
+                    fence,
+                    id: 1,
+                    frames: AtomicUsize::new(0),
+                    error: AtomicU8::new(0),
+                }),
+                resampler: Resampler::new(rate, 2).unwrap(),
+                name: "mock".into(),
+                rate,
+                device: cpal::DeviceId(cpal::available_hosts()[0], "mock".into()),
+                follow_default: false,
+                previous: None,
+                fallback: false,
+                opened: Instant::now(),
+                last_end: None,
+                prior_stream: None,
+            },
+        )
+    }
+    async fn assert_upload(samples: &[f32]) {
+        use lingnan_core::{
+            asr::{Asr, Source},
+            config::Mode,
+        };
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = Asr::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = vec![];
+            let mut buf = [0; 4096];
+            while !(request.ends_with(b"--\r\n") && request.windows(4).any(|s| s == b"RIFF")) {
+                let n = stream.read(&mut buf).unwrap();
+                assert!(n > 0 && request.len() < 32768);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let start = request.windows(4).position(|s| s == b"RIFF").unwrap();
+            let expected = wav(&[0.25; 960]).unwrap();
+            assert_eq!(&request[start..start + expected.len()], expected.as_slice());
+            assert!(request[start + expected.len()..].starts_with(b"\r\n--"));
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\n{\"text\":\"ok\"}")
+                .unwrap();
+        });
+        assert_eq!(
+            api.transcribe(&wav(samples).unwrap(), None, Mode::Standard, Source::Manual)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        peer.join().unwrap();
+    }
+    #[tokio::test]
+    async fn cutoff_visible_during_lookup_and_raw_crossing_frames_never_reach_wav() {
+        for rate in [16000, 44100, 48000] {
+            let (events, _rx, f) = channel();
+            events.emit(Event::Toggle);
+            let (tx, mic) = fake(f.clone(), rate);
+            let health = mic.lost.clone();
+            let (release, resume) = std::sync::mpsc::channel();
+            let delayed = f.clone();
+            let query = std::thread::spawn(move || {
+                delayed.capture_stop(1, || {
+                    resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Err(Reason::Secure)
+                })
+            });
+            let until = Instant::now() + Duration::from_secs(1);
+            let cutoff = loop {
+                if let Some((_, at)) = f.stop(1) {
+                    break at;
+                }
+                assert!(Instant::now() < until);
+                std::thread::yield_now()
+            };
+            // 40 ms queued, a block straddling stop by 20 ms, then entirely new audio.
+            let frames = rate as usize / 25;
+            for i in 0..3 {
+                let at = cutoff - Duration::from_millis(60) + Duration::from_millis(40 * i);
+                let mut raw = vec![0.25; 2 * frames];
+                if i == 1 {
+                    raw[frames..].fill(0.75)
+                }
+                if i == 2 {
+                    raw.fill(0.75)
+                }
+                health.frames.fetch_add(frames, Ordering::Release);
+                tx.try_send(Block {
+                    frames,
+                    at,
+                    capture: cpal::StreamInstant::new(1, (40_000_000 * i) as u32),
+                    convert: Box::new(move || raw),
+                })
+                .ok()
+                .unwrap();
+            }
+            let chunk = mic.stop().unwrap();
+            assert_eq!(chunk.backlog, 1920);
+            assert_eq!(wav(&chunk.samples).unwrap(), wav(&[0.25; 960]).unwrap());
+            release.send(()).unwrap();
+            query.join().unwrap();
+            assert_upload(&chunk.samples).await;
+            assert_eq!(f.stop(1), Some((Err(Reason::Secure), cutoff)));
+        }
+    }
+    #[test]
+    fn real_stall_blocks_drain_and_inflight_work() {
+        let (events, _rx, f) = channel();
+        events.emit(Event::Toggle);
+        let (tx, mut mic) = fake(f.clone(), 16000);
+        mic.lost.frames.store(1024, Ordering::Release);
+        tx.try_send(Block {
+            at: Instant::now() - Duration::from_millis(64),
+            frames: 1024,
+            capture: cpal::StreamInstant::new(1, 0),
+            convert: Box::new(|| vec![0.1; 2048]),
+        })
+        .ok()
+        .unwrap();
+        let mut pipe = lingnan_core::vad::Pipeline::new(
+            lingnan_core::config::Config::default().snapshot(false, false),
+            None,
+        );
+        assert!(pipe.push(&mic.read().unwrap().unwrap().samples).is_empty());
+        std::thread::sleep(Duration::from_millis(1810));
+        assert!(mic.check().is_err());
+        assert!(!f.valid(1) && f.fault(1).is_some());
+        assert!(mic.stop().is_err());
+        assert!(!f.commit(1));
+    }
+    #[test]
+    fn invalidation_wins_over_stop_and_late_callback() {
+        for during_stop in [true, false] {
+            let (events, _rx, f) = channel();
+            events.emit(Event::Toggle);
+            let (_tx, mic) = fake(f.clone(), 16000);
+            let old = mic.lost.clone();
+            if during_stop {
+                f.capture_stop(1, || {
+                    old.fail();
+                    Err(Reason::Unknown)
+                })
+            } else {
+                old.fail();
+                events.emit(Event::Toggle)
+            }
+            assert!(mic.stop().is_err());
+            assert!(f.fault(1).is_some() && !f.valid(1) && !f.commit(1));
+            events.emit(Event::Toggle);
+            old.fail();
+            assert!(f.valid(2));
+        }
+        let now = Instant::now();
+        assert!(!continuous(now, now + Duration::from_millis(100)));
+    }
 }

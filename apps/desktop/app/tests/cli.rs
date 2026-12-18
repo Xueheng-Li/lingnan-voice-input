@@ -136,3 +136,13 @@ fn invalid_runtime_cannot_deadlock() {
         )
     }
 }
+
+#[test]
+fn timed_mode_needs_explicit_delivery_before_start() {
+    let out = client()
+        .args(["--listen", "--seconds", "1"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--stdout"));
+}

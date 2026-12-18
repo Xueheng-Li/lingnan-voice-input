@@ -170,3 +170,21 @@ fn long_idle_and_transport_budget() {
     assert!(parts.iter().all(|c| c.len() <= 300 * 16000));
     assert_eq!(parts.concat(), vec![0.1; 301 * 16000]);
 }
+
+#[test]
+fn transport_rejects_weak_prefix_even_at_partial_window() {
+    for extra in [1, 512, 16000] {
+        let mut p = make(Mode::Standard, 0.8, 10000);
+        let data = vec![0.001; 300 * 16000 + extra];
+        assert!(p.push(&data).is_empty());
+        assert_eq!(p.discarded, 1);
+        assert!(p.finish().is_none());
+        let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+        let mut data = vec![0.; 300 * 16000 + extra];
+        for frame in data.chunks_mut(512).skip(10).step_by(46) {
+            frame.fill(0.031)
+        }
+        assert!(p.push(&data).is_empty());
+        assert_eq!(p.discarded, 1);
+    }
+}

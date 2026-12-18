@@ -43,8 +43,19 @@ pub fn check(bound: Bound, current: Bound) -> Bound {
 pub fn secure(pid: u32, active: bool, holder: Option<u32>) -> bool {
     active && holder.is_none_or(|p| p == pid)
 }
+/// Foreground/privacy evidence is independent of possible delivery.
+pub struct Attempt {
+    pub result: Bound,
+    pub dispatched: bool,
+}
+impl Attempt {
+    pub fn unconfirmed(&self) -> bool {
+        (self.dispatched && self.result.is_err()) || self.result == Err(Reason::Partial)
+    }
+}
 #[derive(Clone)]
 pub struct Card {
+    pub possible_prefix: bool,
     pub text: String,
     pub reason: Reason,
 }
@@ -55,6 +66,15 @@ pub struct Cards {
     remaining: u64,
     running: Option<u64>,
     hover: bool,
+}
+impl Card {
+    pub fn message(&self) -> &'static str {
+        if self.possible_prefix {
+            Reason::Partial.message()
+        } else {
+            self.reason.message()
+        }
+    }
 }
 impl Cards {
     pub fn add(&mut self, c: Card, now: u64) {
@@ -110,18 +130,36 @@ pub struct Transcript {
     pub inserted: usize,
     pub withheld: usize,
     full: String,
+    uncertain: bool,
     pub last: Option<Target>,
 }
 impl Transcript {
+    pub fn uncertain(&self) -> bool {
+        self.uncertain
+    }
     pub fn record(&mut self, text: &str, result: Bound) -> Option<Card> {
+        self.record_attempt(
+            text,
+            Attempt {
+                result,
+                dispatched: false,
+            },
+        )
+    }
+    pub fn record_attempt(&mut self, text: &str, attempt: Attempt) -> Option<Card> {
+        let result = attempt.result;
+        let possible_prefix = attempt.unconfirmed();
+        self.uncertain |= possible_prefix;
         use unicode_segmentation::UnicodeSegmentation;
         if text.is_empty() {
             return None;
         }
-        if !matches!(
-            result,
-            Err(Reason::Secure | Reason::Unknown | Reason::Incomplete)
-        ) {
+        if !possible_prefix
+            && !matches!(
+                result,
+                Err(Reason::Secure | Reason::Unknown | Reason::Incomplete)
+            )
+        {
             self.full.push_str(text)
         }
         match result {
@@ -134,6 +172,7 @@ impl Transcript {
                 self.withheld += 1;
                 self.last = None;
                 Some(Card {
+                    possible_prefix,
                     text: text.into(),
                     reason,
                 })
@@ -142,7 +181,7 @@ impl Transcript {
     }
     pub fn clipboard(&self, enabled: bool, cancelled: bool) -> Option<&str> {
         let s = self.full.trim();
-        (enabled && !cancelled && !s.is_empty()).then_some(s)
+        (enabled && !cancelled && !self.uncertain && !s.is_empty()).then_some(s)
     }
 }
 #[test]
@@ -172,6 +211,7 @@ fn card_timers() {
     for _ in 0..21 {
         c.add(
             Card {
+                possible_prefix: false,
                 text: "甲".into(),
                 reason: Reason::Changed,
             },
@@ -213,7 +253,11 @@ fn privacy_dominates_all_insertion_errors() {
             let private = [a, b].iter().any(|t| matches!(t, Err(Unknown | Secure)));
             assert_eq!(
                 transcript.clipboard(true, false),
-                Some(if private { "AB" } else { "AXB" }),
+                if check(a, b) == Err(Partial) {
+                    None
+                } else {
+                    Some(if private { "AB" } else { "AXB" })
+                },
                 "{a:?} {b:?}"
             );
         }
@@ -225,6 +269,7 @@ fn failed_copy_keeps_card_and_allows_retry() {
     let mut cards = Cards::default();
     cards.add(
         Card {
+            possible_prefix: false,
             text: "保留".into(),
             reason: Reason::Unknown,
         },

@@ -3,6 +3,17 @@ use lingnan_core::insertion::{Bound, Reason, Target, check};
 use std::time::Duration;
 
 pub trait Desktop {
+    fn deliver(
+        &self,
+        bound: Bound,
+        text: &str,
+        valid: &dyn Fn() -> bool,
+    ) -> lingnan_core::insertion::Attempt {
+        lingnan_core::insertion::Attempt {
+            result: self.guarded(bound, Some(text), valid),
+            dispatched: false,
+        }
+    }
     fn target(&self) -> Bound;
     fn insert(&self, bound: Bound, text: &str) -> Bound;
     fn enter(&self, bound: Bound) -> Bound;
@@ -35,22 +46,83 @@ use std::{
     time::Instant,
 };
 use tokio::sync::mpsc;
+/// Each control surface owns one lease for its actual lifetime. A registered
+/// toggle alone cannot deliver a fallback card.
+#[derive(Clone, Copy)]
+pub enum Surface {
+    Terminal,
+    Tray,
+    Hotkey,
+    Escape,
+    CopyTerminal,
+}
+#[derive(Default, Clone, Copy)]
+pub struct Capabilities {
+    pub stop: bool,
+    pub cancel: bool,
+    pub review: bool,
+    pub copy: bool,
+}
+impl Capabilities {
+    pub fn ready(self) -> bool {
+        self.stop && self.cancel && (self.review || self.copy)
+    }
+}
+pub struct Lease(Fence, Surface, mpsc::WeakSender<Event>);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let f = &self.0;
+        let mut s = f.0.lock().unwrap();
+        let before = s.capabilities().ready();
+        s.users[self.1 as usize] -= 1;
+        if !before || s.capabilities().ready() {
+            return;
+        }
+        if s.active && !s.cancelled {
+            s.fault = Some("卡片交付入口已关闭，录音已停止");
+            s.cancelled = true;
+            f.1.notify_waiters();
+        }
+        drop(s);
+        if let Some(tx) = self.2.upgrade() {
+            let _ = tx.try_send(Event::Wake);
+        }
+    }
+}
 #[derive(Default)]
 struct State {
+    users: [usize; 5],
     generation: u64,
     active: bool,
     cancelled: bool,
     quit: bool,
     silent: bool,
     locked: bool,
-    stopping: bool,
+    cutoff: Option<Instant>,
+    fault: Option<&'static str>,
     stop: Option<(Bound, Instant)>,
+}
+impl State {
+    fn capabilities(&self) -> Capabilities {
+        let attached = |kind: Surface| self.users[kind as usize] > 0;
+        let terminal = attached(Surface::Terminal);
+        let manual = terminal || attached(Surface::Tray) || attached(Surface::CopyTerminal);
+        Capabilities {
+            stop: manual || attached(Surface::Hotkey),
+            cancel: manual || attached(Surface::Escape),
+            review: terminal,
+            copy: manual,
+        }
+    }
 }
 /// One control epoch per admitted start. Cancel and stop are level-triggered:
 /// the bounded queue only wakes the reader, it does not own these transitions.
 #[derive(Default, Clone)]
 pub struct Fence(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
 impl Fence {
+    pub fn capabilities(&self) -> Capabilities {
+        self.0.lock().unwrap().capabilities()
+    }
     pub fn active(&self) -> Option<u64> {
         let s = self.0.lock().unwrap();
         s.active.then_some(s.generation)
@@ -81,17 +153,44 @@ impl Fence {
     }
     pub fn stop(&self, id: u64) -> Option<(Bound, Instant)> {
         let s = self.0.lock().unwrap();
-        if s.generation == id { s.stop } else { None }
+        if s.generation != id {
+            return None;
+        }
+        s.stop
+            .or_else(|| s.cutoff.map(|t| (Err(Reason::Unknown), t)))
+    }
+    /// Called only after capture was stopped. The target may still be
+    /// resolving on the event thread, while the sampling cutoff is final.
+    pub fn tail_target(&self, id: u64) -> Bound {
+        loop {
+            {
+                let s = self.0.lock().unwrap();
+                if s.generation != id || s.cancelled || !s.active {
+                    return Err(Reason::Unknown);
+                }
+                if let Some((bound, _)) = s.stop {
+                    return bound;
+                }
+                if s.cutoff
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(150))
+                {
+                    return Err(Reason::Unknown);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     pub fn capture_stop(&self, id: u64, capture: impl FnOnce() -> Bound) {
-        let at = Instant::now();
-        {
+        let at = {
             let mut s = self.0.lock().unwrap();
-            if !s.active || s.generation != id || s.stopping || s.stop.is_some() {
+            if !s.active || s.generation != id || s.cutoff.is_some() || s.stop.is_some() {
                 return;
             }
-            s.stopping = true;
-        }
+            // Publish the immutable sampling boundary before native focus I/O.
+            let at = Instant::now();
+            s.cutoff = Some(at);
+            at
+        };
         let target = capture();
         self.request_stop(
             id,
@@ -103,24 +202,38 @@ impl Fence {
             at,
         );
     }
-    /// A native focus lookup may itself overlap stop. Prefer its snapshot
-    /// or fail closed while the event thread is still obtaining it.
-    pub fn binding(&self, id: u64, current: Bound) -> Bound {
-        let s = self.0.lock().unwrap();
-        if s.generation != id || !s.active || s.cancelled {
+    /// Only manual drain may use the stop snapshot. An automatic lookup
+    /// overlapping stop cannot prove its original focus, even if HWNDs match.
+    pub fn binding(&self, id: u64, lookup: impl FnOnce() -> Bound) -> Bound {
+        if !self.valid(id) || self.stop(id).is_some() {
             return Err(Reason::Unknown);
         }
-        if let Some((bound, _)) = s.stop {
-            bound
-        } else if s.stopping {
+        let current = lookup();
+        let s = self.0.lock().unwrap();
+        if current == Err(Reason::Secure) {
+            return current;
+        }
+        if s.generation != id || !s.active || s.cancelled || s.cutoff.is_some() {
             Err(Reason::Unknown)
         } else {
             current
         }
     }
+    pub fn interrupt(&self, id: u64, message: &'static str) {
+        let mut s = self.0.lock().unwrap();
+        if s.active && s.generation == id && !s.cancelled {
+            s.fault = Some(message);
+            s.cancelled = true;
+            self.1.notify_waiters();
+        }
+    }
+    pub fn fault(&self, id: u64) -> Option<&'static str> {
+        let s = self.0.lock().unwrap();
+        if s.generation == id { s.fault } else { None }
+    }
     fn request_stop(&self, id: u64, target: Bound, at: Instant) {
         let mut s = self.0.lock().unwrap();
-        if s.active && s.generation == id && s.stop.is_none() {
+        if s.active && s.generation == id && s.cutoff == Some(at) && s.stop.is_none() {
             s.stop = Some((target, at))
         }
     }
@@ -174,6 +287,13 @@ pub fn channel() -> (Events, mpsc::Receiver<Event>, Fence) {
     )
 }
 impl Events {
+    pub fn valid(&self, id: u64) -> bool {
+        self.fence.valid(id)
+    }
+    pub fn attach(&self, kind: Surface) -> Lease {
+        self.fence.0.lock().unwrap().users[kind as usize] += 1;
+        Lease(self.fence.clone(), kind, self.tx.downgrade())
+    }
     pub fn is_closed(&self) -> bool {
         self.tx.is_closed()
     }
@@ -229,6 +349,7 @@ impl Events {
                         .is_ok()
                     {
                         *s = State {
+                            users: s.users,
                             generation: id,
                             active: true,
                             ..State::default()
@@ -264,10 +385,10 @@ fn stop_snapshot_and_cancel_survive_full_queue() {
     };
     let b = Target { focus: 4, ..a };
     tx.emit_with(Event::Toggle, || {
-        assert_eq!(f.binding(id, Ok(b)), Err(Reason::Unknown));
+        assert_eq!(f.binding(id, || Ok(b)), Err(Reason::Unknown));
         Ok(a)
     });
-    assert_eq!(f.binding(id, Ok(b)), Ok(a));
+    assert_eq!(f.binding(id, || Ok(b)), Err(Reason::Unknown));
     let (bound, _) = f.stop(id).unwrap();
     for _ in 0..3 {
         assert_eq!(check(bound, Ok(b)), Err(Reason::Changed))
@@ -466,4 +587,22 @@ async fn interrupt_inflight_without_polling_queue() {
         .unwrap()
         .unwrap();
     fence.invalidated(1).await;
+}
+
+#[test]
+fn hotkey_without_delivery_and_loss_of_tray() {
+    let (tx, _rx, f) = channel();
+    let _key = tx.attach(Surface::Hotkey);
+    let _esc = tx.attach(Surface::Escape);
+    assert!(f.capabilities().stop && f.capabilities().cancel && !f.capabilities().ready());
+    let tray = tx.attach(Surface::Tray);
+    assert!(f.capabilities().ready() && !f.capabilities().review);
+    tx.emit(Event::Toggle);
+    drop(tray);
+    assert!(!f.valid(1) && f.fault(1).is_some() && !f.commit(1));
+    let _terminal = tx.attach(Surface::Terminal);
+    assert!(f.capabilities().review);
+    tx.emit(Event::Toggle);
+    drop(tx.attach(Surface::Tray));
+    assert!(f.valid(2))
 }

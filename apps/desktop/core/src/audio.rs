@@ -135,3 +135,19 @@ fn device_clocks_and_antiphase() {
         assert!(resampler.drain().is_none());
     }
 }
+
+#[test]
+fn measure_mono_stopband() {
+    for rate in [44100, 48000] {
+        let gain = |hz: f64| {
+            let input: Vec<_> = (0..rate)
+                .map(|n| (std::f64::consts::TAU * hz * f64::from(n) / f64::from(rate)).sin() as f32)
+                .collect();
+            let output = Resampler::new(rate, 1).unwrap().push(&input).unwrap();
+            (output.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() / 8000.).sqrt()
+        };
+        let db = 20. * (gain(12000.) / gain(1000.)).log10();
+        eprintln!("{rate} Hz, 12 kHz vs 1 kHz: {db:.2} dB");
+        assert!(db < -8.);
+    }
+}
