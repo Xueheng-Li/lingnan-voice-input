@@ -162,8 +162,9 @@ fn noise_floor_never_reaches_http() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    for n in [80000, 81536, 81537, 81600, 81919, 81920, 90000] {
-        std::fs::write(&path, lingnan_core::audio::wav(&samples[..n]).unwrap()).unwrap();
+    let check = |data: &[f32]| {
+        let n = data.len();
+        std::fs::write(&path, lingnan_core::audio::wav(data).unwrap()).unwrap();
         let out = client()
             .env_remove("SILERO_MODEL")
             .env_remove("ORT_DYLIB_PATH")
@@ -181,5 +182,14 @@ fn noise_floor_never_reaches_http() {
             String::from_utf8_lossy(&out.stdout).trim().is_empty(),
             "{n} samples"
         );
+    };
+    for n in [80000, 81536, 81537, 81600, 81919, 81920, 90000] {
+        check(&samples[..n]);
     }
+    // The last two correlated samples must not convert a steady noise
+    // floor into speech when digital silence completes the 32nd frame.
+    let mut padded: Vec<_> = samples[..31 * 512].iter().map(|v| v * 2.5).collect();
+    padded.extend([-54. / 32768., -99. / 32768.]);
+    padded.resize(32 * 512, 0.);
+    check(&padded);
 }

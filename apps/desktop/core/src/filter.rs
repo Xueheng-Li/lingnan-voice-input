@@ -27,6 +27,42 @@ fn repetition_threshold() {
     assert!(!hallucination(&"ai ai ai 嗯 ".repeat(3)))
 }
 
+/// Guard remote and older ASR servers that report long Chinese loops as EOS.
+/// Return a reviewable draft instead of deleting the text during cleanup.
+pub fn chinese_loop(text: &str) -> bool {
+    use unicode_categories::UnicodeCategories;
+    // Keep group numbers and letters, as in the CPU backend.
+    let chars: Vec<_> = text
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_punctuation())
+        .collect();
+    let n = chars.len();
+    if chars
+        .iter()
+        .filter(|&c| ('\u{3400}'..='\u{9fff}').contains(c))
+        .count()
+        < 32
+    {
+        return false;
+    }
+    for period in 1..=12.min(n / 6) {
+        // One substitution breaks two lag comparisons. Track the longest
+        // suffix allowing zero, one and two mismatches respectively.
+        let (mut exact, mut one, mut two) = (period, period, period);
+        for i in period..n {
+            (exact, one, two) = if chars[i] == chars[i - period] {
+                (exact + 1, one + 1, two + 1)
+            } else {
+                (period, exact + 1, one + 1)
+            };
+            if two >= period * 6 && two * 5 >= n * 4 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn han(c: &str) -> bool {
     c.chars().count() == 1
         && matches!(c.chars().next().unwrap() as u32,0x4e00..=0x9fff|0x3400..=0x4dbf|0xf900..=0xfaff|0x20000..=0x2fa1f)

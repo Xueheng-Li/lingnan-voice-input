@@ -222,6 +222,88 @@ fn unsegmented_speech_suppresses_silence_without_starting_failover() {
     }
 }
 
+#[test]
+fn energy_preserves_full_low_gain_mandarin_and_rejects_white_noise() {
+    let samples: Vec<_> = hound::WavReader::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ios/Voice2TextiOSTests/Fixtures/vad_zh_speech_16k.wav"
+    ))
+    .unwrap()
+    .into_samples::<i16>()
+    .map(|v| f64::from(v.unwrap()))
+    .collect();
+    let rms = (samples.iter().map(|x| x * x).sum::<f64>() / samples.len() as f64).sqrt();
+    for level in [0.005, 0.006, 0.008] {
+        let weak: Vec<_> = samples.iter().map(|x| (x * level / rms) as f32).collect();
+        for auto in [false, true] {
+            let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+            let mut parts = p.push(&weak);
+            if auto {
+                parts.extend(p.push(&[0.; 40000]));
+                assert_eq!(parts.len(), 1);
+            }
+            parts.extend(p.finish());
+            assert!(
+                parts.concat().starts_with(&weak),
+                "level={level}, auto={auto}"
+            );
+        }
+    }
+    for level in [0., 0.005, 0.006, 0.008, 0.02] {
+        let mut seed = 17u32;
+        let noise: Vec<_> = (0..samples.len())
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32 / i32::MAX as f32) * 3f32.sqrt() * level
+            })
+            .collect();
+        let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+        assert!(p.push(&noise).is_empty());
+        assert!(p.finish().is_none(), "level={level}");
+    }
+}
+
+#[test]
+fn short_white_noise_and_noise_before_silence_stay_local() {
+    let mut state = 17_u32;
+    let mut random = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (f64::from(state) + 1.) / 4294967296.
+    };
+    let gaussian: Vec<_> = (0..80000)
+        .map(|_| ((-2. * random().ln()).sqrt() * (std::f64::consts::TAU * random()).cos()) as f32)
+        .collect();
+    for level in [0.005, 0.006, 0.008] {
+        let mut noise: Vec<_> = gaussian
+            .iter()
+            .map(|s| (s * level * 32768.).round() / 32768.)
+            .collect();
+        // Reproduce the correlated two-sample tail of the seed-17 PCM16
+        // probe. The 510th zero completes an otherwise nearly silent frame.
+        let scale = level / 0.008 / 32768.;
+        noise[15872..15874].copy_from_slice(&[-54. * scale, -99. * scale]);
+        for silence in [0, 509, 510, 1024] {
+            let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+            assert!(p.push(&noise[..15874]).is_empty());
+            assert!(p.push(&vec![0.; silence]).is_empty());
+            assert!(p.finish().is_none(), "rms={level} silence={silence}");
+        }
+        for len in [
+            501, 512, 1023, 1024, 1600, 2048, 4096, 16000, 24000, 31744, 32000, 32512, 80000,
+        ] {
+            for silence in [0, 1, 511, 1024] {
+                let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+                assert!(p.push(&noise[..len]).is_empty());
+                assert!(p.push(&vec![0.; silence]).is_empty());
+                assert!(
+                    p.finish().is_none(),
+                    "rms={level} samples={len} silence={silence}"
+                );
+            }
+        }
+    }
+}
+
 fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),

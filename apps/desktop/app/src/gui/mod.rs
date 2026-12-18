@@ -24,7 +24,76 @@ const HUD: Color32 = Color32::from_rgb(38, 39, 43);
 const BLUE: Color32 = Color32::from_rgb(0, 112, 227);
 const AMBER: Color32 = Color32::from_rgb(255, 177, 59);
 
+#[cfg(target_os = "linux")]
+use lingnan_platform::desktop::{Event, Events, Lease, Surface};
+
+#[cfg(target_os = "linux")]
+struct Controls {
+    panel: Panel,
+    tx: Events,
+    status: tokio::sync::watch::Receiver<String>,
+    _lease: Lease,
+    english: bool,
+}
+#[cfg(target_os = "linux")]
+impl Controls {
+    fn event(&mut self, event: &WindowEvent) -> Result<()> {
+        let Self {
+            panel,
+            tx,
+            status,
+            english,
+            ..
+        } = self;
+        match event {
+            WindowEvent::CloseRequested => tx.emit(Event::Quit),
+            WindowEvent::RedrawRequested => {
+                let active = tx.active().is_some();
+                let label = if *english {
+                    if active { "Dictation active" } else { "Ready" }.to_owned()
+                } else {
+                    status.borrow().clone()
+                };
+                panel.draw(|ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.heading("Voice2Text");
+                        ui.label(&label);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            for (cn, en, action, enabled) in [
+                                ("开始 / 停止", "Start / Stop", Event::Toggle, true),
+                                ("取消", "Cancel", Event::Cancel, active),
+                                ("查看 / 复制", "Review / Copy", Event::Review, true),
+                                ("设置", "Settings", Event::Settings(false), !active),
+                                ("退出", "Quit", Event::Quit, true),
+                            ] {
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(if *english { en } else { cn }),
+                                    )
+                                    .clicked()
+                                {
+                                    tx.emit(action);
+                                }
+                            }
+                        });
+                    });
+                })?;
+            }
+            _ => {
+                if panel.input.on_window_event(&panel.window, event).repaint {
+                    panel.window.request_redraw();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub enum Message {
+    #[cfg(target_os = "linux")]
+    Controls(Events, tokio::sync::watch::Receiver<String>),
     State(Face),
     Level(f32),
     Slot(String, bool),
@@ -100,6 +169,8 @@ struct App {
     manual_only: bool,
     demo: Option<(u64, u64)>,
     capsule: capsule::Capsule,
+    #[cfg(target_os = "linux")]
+    controls: Option<Controls>,
     hud: Option<Panel>,
     view: card::View,
     card: Option<Panel>,
@@ -122,6 +193,8 @@ impl App {
             manual_only,
             demo: None,
             capsule: Default::default(),
+            #[cfg(target_os = "linux")]
+            controls: None,
             hud: None,
             view: Default::default(),
             card: None,
@@ -140,7 +213,25 @@ impl App {
     fn message(&mut self, el: &ActiveEventLoop, m: Message) -> Result<()> {
         let now = self.now();
         match m {
+            #[cfg(target_os = "linux")]
+            Message::Controls(tx, status) => {
+                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 130), None)?;
+                let english = panel.missing_font;
+                // This window provides its own English fallback.
+                panel.missing_font = false;
+                self.controls = Some(Controls {
+                    panel,
+                    english,
+                    status,
+                    _lease: tx.attach(Surface::ControlWindow),
+                    tx,
+                });
+            }
             Message::State(face) => {
+                #[cfg(target_os = "linux")]
+                if let Some(controls) = &self.controls {
+                    controls.panel.window.request_redraw();
+                }
                 self.demo = None;
                 self.capsule.set(face, now);
             }
@@ -237,6 +328,7 @@ impl App {
             if stage == 8 && self.standalone {
                 self.view.show(
                     Some(Card {
+                        scope: Default::default(),
                         text: "岭南语音输入，今天我们一起测试专有名词和长句听写。".into(),
                         reason: Reason::Secure,
                         possible_prefix: false,
@@ -286,6 +378,12 @@ impl App {
     }
     fn event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) -> Result<()> {
         let now = self.now();
+        #[cfg(target_os = "linux")]
+        if let Some(controls) = &mut self.controls
+            && controls.panel.window.id() == id
+        {
+            return controls.event(&event);
+        }
         if let Some(panel) = &mut self.hud
             && panel.window.id() == id
         {
@@ -406,6 +504,7 @@ fn render_all_surfaces_without_a_display() {
     for reason in [Reason::Elevated, Reason::Secure, Reason::Changed] {
         view.show(
             Some(Card {
+                scope: Default::default(),
                 text: "听写正文".repeat(40),
                 reason,
                 possible_prefix: false,

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use lingnan_core::{
     asr::{Asr, Failure, Source},
     config::{Config, Mode, Settings},
-    insertion::{Attempt, Bound, Card, Cards, Reason, Transcript},
+    insertion::{Attempt, Bound, Card, CardScope, Cards, Reason, Transcript},
     session::{Job, Key, Ordered, Phase, Session},
 };
 use lingnan_platform::{
@@ -229,7 +229,7 @@ fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> Stri
     }
     let head = if t.withheld > 0 {
         format!(
-            "已插入 {} 字 · {} 段未插入，可从终端或托盘复制",
+            "已插入 {} 字 · {} 段未插入，请核对卡片后复制",
             t.inserted, t.withheld
         )
     } else if t.inserted > 0 {
@@ -308,8 +308,26 @@ struct SessionCard {
     reason: Option<Reason>,
     inserted: bool,
     uncertain: bool,
+    pending_focus: Option<usize>,
 }
 impl SessionCard {
+    // Do not supersede an unconfirmed selection in this field. This guard
+    // belongs to the dictation, never to the process-wide AT-SPI monitor.
+    fn blocked(&self, target: Bound) -> bool {
+        target.is_ok_and(|t| self.pending_focus == Some(t.focus))
+    }
+    fn observe_attempt(&mut self, target: Bound, attempt: &Attempt) {
+        if cfg!(target_os = "linux") && attempt.unconfirmed() {
+            self.pending_focus = target.ok().map(|t| t.focus);
+        }
+    }
+    fn segment(&mut self, session: u64, text: &str, mut card: Option<Card>) -> Option<Card> {
+        self.record(text, card.as_ref());
+        if let Some(item) = &mut card {
+            item.scope = CardScope::Segment(session);
+        }
+        card
+    }
     fn record(&mut self, text: &str, card: Option<&Card>) {
         self.text.push_str(text);
         if let Some(card) = card {
@@ -326,7 +344,7 @@ impl SessionCard {
             self.inserted = true
         }
     }
-    fn finish(mut self) -> Option<Card> {
+    fn finish(mut self, session: u64) -> Option<Card> {
         if !self.waiting.is_empty() {
             self.reason = Some(Reason::Incomplete);
             for text in self.waiting.into_values() {
@@ -334,12 +352,15 @@ impl SessionCard {
             }
         }
         Some(Card {
+            scope: CardScope::Session(session),
             text: self.text,
             reason: self.reason?,
             possible_prefix: self.uncertain || self.inserted,
         })
     }
 }
+const AUTO_INSERT_WINDOW: Duration = Duration::from_secs(15);
+
 struct Completion {
     copied: bool,
     status: String,
@@ -375,7 +396,7 @@ fn finalize_at(
     failed: bool,
     desktop: &impl Desktop,
     copy: impl FnOnce(&str) -> bool,
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> Instant + Sync,
 ) -> Option<Completion> {
     if !fence.valid(id) {
         return None;
@@ -383,16 +404,16 @@ fn finalize_at(
     let within_deadline = || {
         fence
             .stop(id)
-            .is_some_and(|(_, at)| now().saturating_duration_since(at) < Duration::from_secs(15))
+            .is_some_and(|(_, at)| now().saturating_duration_since(at) < AUTO_INSERT_WINDOW)
     };
     // Enter and clipboard share a commit. Native guarded() invokes this
     // after its own checks, immediately before submitting Enter.
-    let decision = std::cell::OnceCell::new();
+    let decision = std::sync::OnceLock::new();
     let commit = || *decision.get_or_init(|| fence.commit(id));
     // A pending stop query is Unknown. Missing/failed snapshots never
     // authorize Enter or a clipboard write, even if ASR returned no tail.
     let stop = fence.stop(id).and_then(|(bound, _)| bound.ok());
-    let eligible = !failed && !t.private_target && !t.uncertain() && stop.is_some();
+    let eligible = !failed && !t.late && !t.private_target && !t.uncertain() && stop.is_some();
     let enter = if eligible && settings.send && t.withheld == 0 && t.last == stop {
         Some(desktop.guarded(Ok(stop.unwrap()), None, &|| within_deadline() && commit()))
     } else {
@@ -449,7 +470,7 @@ async fn insert(
                 && fence.valid(id)
                 && fence
                     .stop(id)
-                    .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+                    .is_none_or(|(_, at)| at.elapsed() < AUTO_INSERT_WINDOW)
         });
         let _ = tx.send(result);
     });
@@ -495,7 +516,7 @@ pub async fn run(
         && !ui.stdout
         && !ui.fence.quitting()
         && (ui.fence.valid(id) || ui.fence.fault(id).is_some() || rx.is_closed())
-        && let Some(mut card) = recovery.finish()
+        && let Some(mut card) = recovery.finish(id)
     {
         card.reason = Reason::Incomplete;
         ui.add_card(card, false);
@@ -554,12 +575,10 @@ async fn run_inner(
     let mut text_bytes = 0;
     let mut failed = false;
     let mut done = false;
-    let mut tail = None;
-    let mut manual = false;
     let mut discarded = 0;
     let mut last_status = String::new();
     let mut long_until = 0;
-    let mut pending = std::collections::BTreeMap::<u64, Bound>::new();
+    let mut pending = std::collections::BTreeSet::new();
     let route = |backup: bool| endpoint(primary, fallback, backup);
     loop {
         ensure!(!rx.is_closed(), "没有可用控制入口，已停止录音");
@@ -599,37 +618,17 @@ async fn run_inner(
                 ui.status.send_replace("识别中…".into());
                 eprintln!("\r【识别中…】\r");
             }
-            if at.elapsed() >= Duration::from_secs(15) {
-                failed = true;
-                active.abort_all();
-                eprintln!("停止超时，转写不完整\r");
-                break;
-            }
-            if !manual && at.elapsed() >= Duration::from_secs(12) && !pending.is_empty() {
-                active = JoinSet::new();
-                retries.clear();
-                failed = true;
-                for (number, target) in std::mem::take(&mut pending) {
-                    ready.extend(ordered.submit(
-                        Key {
-                            session: id,
-                            number,
-                        },
-                        (target, Err(Failure::Network)),
-                    ))
-                }
-            }
+            // Only capture has a stop watchdog. Each HTTP job owns its
+            // recognition deadline, independent of permission to paste.
+            ensure!(
+                done || last_audio.max(at).elapsed() < Duration::from_secs(15),
+                "停止采集超时"
+            );
         }
-        if done && active.is_empty() && retries.is_empty() && ready.is_empty() {
-            if let Some(job) = tail.take() {
-                manual = true;
-                dispatch(&mut active, route(session.fallback), &settings, job, &fence)
-            } else {
-                break;
-            }
+        if done && active.is_empty() && retries.is_empty() {
+            break;
         }
-        let signal = if ready.is_empty() {
-            tokio::select! {
+        let signal = tokio::select! {
             biased;
             command=rx.recv()=>Signal::Command(command),
             _=tick.tick()=>Signal::Clock,
@@ -639,9 +638,6 @@ async fn run_inner(
                 if !fence.valid(id){continue}
                 Signal::Audio(data.context("音频线程已退出")??)
             }
-            }
-        } else {
-            Signal::Clock
         };
         if !fence.valid(id) {
             continue;
@@ -653,7 +649,7 @@ async fn run_inner(
             Signal::Command(None) => anyhow::bail!("没有可用控制入口，已停止录音"),
             Signal::Command(_) => (),
             Signal::Clock => {
-                let mut pump = session.phase == Phase::Draining && !manual;
+                let mut pump = session.phase == Phase::Draining;
                 let mut backup = session.fallback;
                 if session.phase != Phase::Draining {
                     let timeout = if session.phase == Phase::Starting {
@@ -753,14 +749,13 @@ async fn run_inner(
                     continue;
                 }
                 pending.remove(&key.number);
-                let result = if stale {
-                    Err(Failure::Network)
-                } else {
-                    result.map(|s| settings.clean(&s))
-                };
+                // Preserve overdue retry text for review without authorizing
+                // a stale automatic action.
+                let target = if stale { Err(Reason::Late) } else { target };
+                let result = result.map(|s| settings.clean(&s));
                 if let Ok(text) | Err(Failure::Incomplete(text)) = &result {
                     text_bytes = super::text_budget(text_bytes, text.len())?;
-                    if cfg!(target_os = "linux") && !ui.stdout && !text.is_empty() {
+                    if !ui.stdout && !text.is_empty() {
                         recovery.waiting.insert(key.number, text.clone());
                     }
                 }
@@ -830,70 +825,58 @@ async fn run_inner(
                             (bytes, target, source),
                         );
                         number += 1;
-                        if final_part {
-                            tail = Some(job)
-                        } else {
-                            pending.insert(job.key.number, target);
-                            dispatch(&mut active, route(session.fallback), &settings, job, &fence)
-                        }
+                        // Ordered already serializes output. Give the tail its
+                        // own HTTP budget even if an earlier reply is slow.
+                        pending.insert(job.key.number);
+                        dispatch(&mut active, route(session.fallback), &settings, job, &fence)
                     }
                 }
             }
         }
         for (target, result) in ready {
-            if fence
-                .stop(id)
-                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(15))
-            {
-                failed = true;
-                break;
-            }
             if !fence.valid(id) || rx.is_closed() {
                 break;
             }
-            if cfg!(target_os = "linux") && !ui.stdout {
+            if !ui.stdout {
                 recovery.waiting.remove(&recovery.next);
                 recovery.next += 1;
             }
-            let text = match result {
-                Ok(text) => text,
+            let (text, incomplete) = match result {
+                Ok(text) => (text, false),
                 Err(e) => {
                     failed = true;
                     eprintln!("有段落转写不完整\r");
-                    if let Failure::Incomplete(text) = e
-                        && !text.is_empty()
-                    {
-                        let card = Card {
-                            text,
-                            reason: Reason::Incomplete,
-                            possible_prefix: false,
-                        };
-                        if cfg!(target_os = "linux") {
-                            if !ui.stdout {
-                                recovery.record(&card.text, Some(&card))
-                            }
-                        } else {
-                            ui.add_card(card, false)
-                        }
-                    }
-                    continue;
+                    let Failure::Incomplete(text) = e else {
+                        continue;
+                    };
+                    (text, true)
                 }
             };
             if text.is_empty() {
                 continue;
             }
             if ui.stdout {
-                output.push_str(&text);
+                if !incomplete {
+                    output.push_str(&text);
+                }
                 continue;
             }
-            let attempt = insert(Native, target, &text, fence.clone(), id).await;
-            let card = transcript.record_attempt(&text, attempt);
-            if cfg!(target_os = "linux") {
-                recovery.record(&text, card.as_ref());
-            }
-            if let Some(card) = card {
+            let expired = fence
+                .stop(id)
+                .is_some_and(|(_, at)| at.elapsed() >= AUTO_INSERT_WINDOW)
+                || target == Err(Reason::Late);
+            let card = if expired || incomplete {
+                transcript.record_draft(&text, expired, incomplete)
+            } else if recovery.blocked(target) {
+                transcript.record(&text, Err(Reason::Unsupported))
+            } else {
+                let attempt = insert(Native, target, &text, fence.clone(), id).await;
+                recovery.observe_attempt(target, &attempt);
+                transcript.record_attempt(&text, attempt)
+            };
+            if let Some(card) = recovery.segment(id, &text, card) {
                 failed |= card.possible_prefix;
-                if cfg!(target_os = "linux") {
+                if cfg!(target_os = "linux") || transcript.late {
                     continue;
                 }
                 let status = format!("{} · 可手动核对全文", card.message());
@@ -923,7 +906,9 @@ async fn run_inner(
         ui.clipboard.write(s).is_ok()
     }) {
         eprintln!("【{status}】\r");
-        if let Some(card) = std::mem::take(recovery).finish() {
+        if (cfg!(target_os = "linux") || transcript.late)
+            && let Some(card) = std::mem::take(recovery).finish(id)
+        {
             ui.add_card(card, copied);
         }
         ui.show(Message::State(face));
@@ -943,6 +928,28 @@ mod tests {
     use super::*;
     use lingnan_core::insertion::Target;
     use lingnan_platform::desktop::{Events, channel};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unconfirmed_paste_is_scoped_to_session_and_focus() {
+        let mut session = SessionCard::default();
+        let mut transcript = Transcript::default();
+        let attempt = Attempt {
+            result: Err(Reason::Partial),
+            dispatched: true,
+        };
+        session.observe_attempt(Ok(SAFE), &attempt);
+        let card = transcript.record_attempt("未确认", attempt);
+        session.record("未确认", card.as_ref());
+        assert!(session.blocked(Ok(SAFE)));
+        assert!(!session.blocked(Ok(Target {
+            focus: SAFE.focus + 1,
+            ..SAFE
+        })));
+        assert!(!SessionCard::default().blocked(Ok(SAFE)));
+        let card = session.finish(1).unwrap();
+        assert!(card.possible_prefix && card.text == "未确认");
+        assert!(transcript.clipboard(true, false).is_none());
+    }
     #[test]
     fn session_card_is_merged_once_and_copy_requires_clean_commit() {
         for reason in [
@@ -988,7 +995,7 @@ mod tests {
                 .unwrap();
                 let allowed = enabled && reason == Reason::Unsupported;
                 assert_eq!(result.copied, allowed);
-                let card = recovery.finish().unwrap();
+                let card = recovery.finish(1).unwrap();
                 assert_eq!(card.text, "第一段，第二段。");
                 assert_eq!(card.possible_prefix, reason == Reason::Partial);
                 if allowed {
@@ -1000,12 +1007,59 @@ mod tests {
         }
     }
     #[test]
+    fn windows_session_recovery_replaces_segments_in_view_and_history() {
+        for abort in [false, true] {
+            let mut cards = Cards::default();
+            let mut t = Transcript::default();
+            let mut recovery = SessionCard::default();
+            let mut old = t.record("上次", Err(Reason::Changed)).unwrap();
+            old.scope = CardScope::Segment(1);
+            cards.add(old, 0);
+            let first = t.record("甲", Err(Reason::Changed));
+            cards.add(recovery.segment(2, "甲", first).unwrap(), 1);
+            if abort {
+                // Capture failed while a later result waited for a missing segment.
+                recovery.waiting.insert(2, "乙".into());
+            } else {
+                let last = t.record_draft("乙", true, false);
+                recovery.segment(2, "乙", last);
+                assert!(t.late);
+            }
+            let full = recovery.finish(2).unwrap();
+            if abort {
+                assert_eq!(full.reason, Reason::Incomplete);
+            }
+            cards.add(full, 2);
+            assert_eq!(cards.combined(), "上次甲乙");
+            cards.batch.clear();
+            cards.reopen(3);
+            assert_eq!(cards.combined(), "上次甲乙");
+            assert_eq!(cards.batch.len(), 2);
+        }
+    }
+
+    #[test]
+    fn windows_late_incomplete_tail_includes_successful_prefix_once() {
+        let mut t = Transcript::default();
+        let mut recovery = SessionCard::default();
+        let first = t.record("甲", Ok(SAFE));
+        assert!(recovery.segment(1, "甲", first).is_none());
+        let last = t.record_draft("乙", true, true);
+        recovery.segment(1, "乙", last);
+        assert!(t.late && t.clipboard(true, false).is_none());
+        let full = recovery.finish(1).unwrap();
+        assert_eq!(full.reason, Reason::Incomplete);
+        assert!(full.possible_prefix);
+        assert_eq!(full.text, "甲乙");
+    }
+
+    #[test]
     fn preserve_out_of_order_results_when_an_earlier_segment_is_lost() {
         let mut card = SessionCard::default();
         card.record("甲", None);
         card.waiting.insert(3, "丁".into());
         card.waiting.insert(2, "丙".into());
-        let card = card.finish().unwrap();
+        let card = card.finish(1).unwrap();
         assert_eq!(card.text, "甲丙丁");
         assert_eq!(card.reason, Reason::Incomplete);
         assert!(card.possible_prefix);
@@ -1014,18 +1068,19 @@ mod tests {
     fn silent_delivery_and_mixed_session_recovery() {
         let mut recovery = SessionCard::default();
         recovery.record("成功", None);
-        assert!(recovery.finish().is_none());
+        assert!(recovery.finish(1).is_none());
         let mut recovery = SessionCard::default();
         recovery.record("成功", None);
         recovery.record(
             "后段",
             Some(&Card {
+                scope: CardScope::Segment(1),
                 text: "后段".into(),
                 reason: Reason::Changed,
                 possible_prefix: false,
             }),
         );
-        let card = recovery.finish().unwrap();
+        let card = recovery.finish(1).unwrap();
         assert!(card.possible_prefix);
         assert_eq!(card.text, "成功后段");
     }
@@ -1053,14 +1108,15 @@ mod tests {
     };
     #[derive(Default)]
     struct TimedDesktop {
-        elapsed_ms: std::cell::Cell<u64>,
+        elapsed_ms: std::sync::atomic::AtomicU64,
         enters: std::cell::Cell<u32>,
         delay_ms: u64,
         changed: bool,
     }
     impl Desktop for TimedDesktop {
         fn target(&self) -> Bound {
-            self.elapsed_ms.set(self.elapsed_ms.get() + self.delay_ms);
+            self.elapsed_ms
+                .fetch_add(self.delay_ms, std::sync::atomic::Ordering::Relaxed);
             Ok(if self.changed {
                 Target { focus: 4, ..SAFE }
             } else {
@@ -1135,7 +1191,9 @@ mod tests {
                 changed,
                 ..Default::default()
             };
-            desktop.elapsed_ms.set(start_ms);
+            desktop
+                .elapsed_ms
+                .store(start_ms, std::sync::atomic::Ordering::Relaxed);
             let result = finalize_at(
                 (1, &fence),
                 &settings,
@@ -1143,11 +1201,22 @@ mod tests {
                 false,
                 &desktop,
                 |_| panic!("unexpected copy"),
-                || at + Duration::from_millis(desktop.elapsed_ms.get()),
+                || {
+                    at + Duration::from_millis(
+                        desktop
+                            .elapsed_ms
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                },
             )
             .unwrap();
             assert_eq!(desktop.enters.get(), u32::from(sent));
-            assert_eq!(desktop.elapsed_ms.get(), start_ms + delay_ms);
+            assert_eq!(
+                desktop
+                    .elapsed_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                start_ms + delay_ms
+            );
             let expected = if sent {
                 "已插入 5 字并发送"
             } else {
@@ -1398,7 +1467,12 @@ mod tests {
             fn enter(&self, _: Bound) -> Bound {
                 panic!("unexpected enter")
             }
-            fn guarded(&self, _: Bound, _: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+            fn guarded(
+                &self,
+                _: Bound,
+                _: Option<&str>,
+                valid: &(dyn Fn() -> bool + Sync),
+            ) -> Bound {
                 self.0.emit(Event::Cancel);
                 assert!(!valid());
                 Err(Reason::Unknown)
@@ -1447,7 +1521,7 @@ mod tests {
             fn enter(&self, _: Bound) -> Bound {
                 panic!("send")
             }
-            fn deliver(&self, _: Bound, _: &str, valid: &dyn Fn() -> bool) -> Attempt {
+            fn deliver(&self, _: Bound, _: &str, valid: &(dyn Fn() -> bool + Sync)) -> Attempt {
                 if let Some(reply) = &self.1 {
                     std::thread::sleep(Duration::from_millis(2100));
                     reply.send(valid()).unwrap();
@@ -1624,6 +1698,78 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn late_http_tail_joins_full_session_card_without_pasting() {
+        fn mock(
+            id: u64,
+            f: Fence,
+            _: Settings,
+            _: Option<String>,
+            _: bool,
+        ) -> Receiver<Result<Audio>> {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            f.capture_stop(id, || Ok(SAFE));
+            for last in [false, true] {
+                tx.try_send(Ok(Audio::Segment(vec![u8::from(last); 44], Ok(SAFE), last)))
+                    .ok()
+                    .unwrap();
+            }
+            tx.try_send(Ok(Audio::Done(0))).ok().unwrap();
+            rx
+        }
+        let (events, mut rx, fence) = channel();
+        let _lease = events.attach(lingnan_platform::desktop::Surface::ControlWindow);
+        let mut ui = Ui {
+            gui: None,
+            capture: mock,
+            recover_local: false,
+            fence,
+            status: tokio::sync::watch::channel(String::new()).0,
+            clipboard: Clipboard::default(),
+            stdout: false,
+            cards: Cards::default(),
+        };
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Asr::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+        events.emit(Event::Toggle);
+        // Both replies arrive after the insert window, in reverse order.
+        let responder = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut sockets = vec![];
+            for _ in 0..2 {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut data = vec![];
+                while !data.ends_with(b"--\r\n") {
+                    assert!(socket.read_buf(&mut data).await.unwrap() > 0);
+                }
+                sockets.push((data.windows(44).any(|w| w == [1; 44]), socket));
+            }
+            sockets.sort_by_key(|(tail, _)| !tail);
+            tokio::time::sleep(AUTO_INSERT_WINDOW + Duration::from_millis(100)).await;
+            for (tail, mut socket) in sockets {
+                let body = if tail {
+                    r#"{"text":"尾段。"}"#
+                } else {
+                    r#"{"text":"首段。"}"#
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let cfg = Config::default();
+        let work = run((1, false), &cfg, &api, None, &mut ui, &mut rx, None);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(22), async {
+            tokio::join!(work, responder)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        ui.cards.reopen(0);
+        assert_eq!(ui.cards.batch.len(), 1);
+        assert_eq!(ui.cards.combined(), "首段。尾段。");
+        assert_eq!(ui.cards.batch[0].reason, Reason::Late);
+        assert!(!ui.cards.batch[0].possible_prefix);
+    }
+
+    #[tokio::test]
     async fn hanging_tail_expires_and_next_session_starts() {
         fn mock(
             id: u64,
@@ -1661,7 +1807,7 @@ mod tests {
             let (res, connection) = tokio::join!(work, server.accept());
             connection.unwrap();
             assert!(res.is_err());
-            assert!(start.elapsed() >= Duration::from_secs(9));
+            assert!(start.elapsed() >= Duration::from_secs(19));
             assert!(
                 tokio::time::timeout(Duration::from_millis(100), server.accept())
                     .await
@@ -1670,7 +1816,7 @@ mod tests {
             events.emit(Event::Toggle);
             assert!(matches!(rx.recv().await, Some(Event::Start(2, false))));
         };
-        tokio::time::timeout(Duration::from_secs(13), test)
+        tokio::time::timeout(Duration::from_secs(23), test)
             .await
             .unwrap();
     }

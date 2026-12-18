@@ -128,7 +128,10 @@ impl View {
         let Some(item) = self.cards.batch.last() else {
             return 160;
         };
-        let (title, detail) = if cfg!(target_os = "linux") && item.possible_prefix {
+        let (title, detail) = if item.possible_prefix
+            && (cfg!(target_os = "linux")
+                || matches!(item.scope, lingnan_core::insertion::CardScope::Session(_)))
+        {
             let reason = match item.reason {
                 Reason::Secure => "涉及安全输入，仅可手动复制",
                 Reason::Incomplete => "转写不完整，请核对残稿",
@@ -221,6 +224,7 @@ impl View {
 #[test]
 fn new_private_text_does_not_inherit_copy_feedback() {
     let item = Card {
+        scope: Default::default(),
         text: "甲".into(),
         reason: Reason::Secure,
         possible_prefix: false,

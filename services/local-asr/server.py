@@ -23,7 +23,7 @@ import uvicorn
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-from backends import mlx_backend, select_backend
+from backends import cpu_backend, mlx_backend, select_backend
 from backends.base import Backend, InvalidAudio, Transcript, pcm_seconds
 
 # MLX remains importable through the original contract-test hooks.
@@ -55,6 +55,8 @@ def _env_float(key: str, default: float) -> float:
 # tokens), while a 4.34 s runaway is cut at 54 tokens (11.75 units/s, under the
 # 12/s runaway line). 8/s left that clip at 14.75 units/s.
 ASR_TOKENS_PER_SEC = _env_float("ASR_TOKENS_PER_SEC", 5.0)
+# Whisper's multilingual tokenizer can use multiple tokens per CJK character.
+CPU_TOKENS_PER_SEC = _env_float("ASR_TOKENS_PER_SEC", 12.0)
 ASR_TOKENS_BASE = int(_env_float("ASR_TOKENS_BASE", 32))
 ASR_TOKENS_CAP = int(_env_float("ASR_TOKENS_CAP", 8192))
 # Meeting jobs (/v1/jobs, 60 s chunks of continuous speech) are denser.
@@ -70,6 +72,10 @@ ASR_DISCONNECT_POLL_S = _env_float("ASR_DISCONNECT_POLL_S", 0.2)
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 _LATIN = re.compile(r"[A-Za-zÀ-ỹ]+")
+
+
+def sync_rate() -> float:
+    return CPU_TOKENS_PER_SEC if _backend is cpu_backend else ASR_TOKENS_PER_SEC
 
 
 def max_tokens_for(seconds: float, rate: float = ASR_TOKENS_PER_SEC,
@@ -642,7 +648,7 @@ async def lifespan(app: FastAPI):
               f"falling back to generate_transcription(max_tokens=...) without "
               f"deadline / disconnect stop")
     print(f"[LocalASR] Runaway guard: max_tokens=min({ASR_TOKENS_CAP}, "
-          f"ceil({ASR_TOKENS_PER_SEC:g}*s)+{ASR_TOKENS_BASE}) sync, "
+          f"ceil({sync_rate():g}*s)+{ASR_TOKENS_BASE}) sync, "
           f"{ASR_JOB_TOKENS_PER_SEC:g}/s jobs; deadline max({ASR_SYNC_DEADLINE_S:g}s, audio) "
           f"sync, {ASR_JOB_CHUNK_DEADLINE_S:g}s job chunk; bounded={'on' if _guard_ok else 'off'}; "
           f"inference thread=dedicated")
@@ -703,7 +709,7 @@ async def transcribe(
     as the Qwen3-ASR *system prompt* to bias recognition toward proper nouns.
     Backward compatible: when both are absent, behaves exactly as before.
 
-    Extra response fields (additive): `stopped` (eos / max_tokens / deadline /
+    Extra response fields (additive): `stopped` (eos / max_tokens / repetition / deadline /
     cancelled), `generation_tokens`, `max_tokens`.
     """
     global _busy, _queued
@@ -743,7 +749,7 @@ async def transcribe(
             secs = pcm_seconds(tmp_path)
             if secs > ASR_SYNC_MAX_SECONDS:
                 return JSONResponse(status_code=413, content=too_long)
-        mt = max_tokens_for(secs)
+        mt = max_tokens_for(secs, rate=sync_rate())
         deadline = max(ASR_SYNC_DEADLINE_S, secs * 1.0)
         cancel = threading.Event()
 

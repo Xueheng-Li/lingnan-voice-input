@@ -15,6 +15,7 @@ pub enum Reason {
     Unsupported,
     Partial,
     Incomplete,
+    Late,
 }
 impl Reason {
     pub fn message(self) -> &'static str {
@@ -24,6 +25,7 @@ impl Reason {
             Self::Changed => "目标已改变",
             Self::Elevated => "目标权限较高",
             Self::Unsupported => "请手动粘贴",
+            Self::Late => "已超过自动粘贴时限，请手动复制",
             Self::Incomplete => "转写不完整，仅供手动核对",
             Self::Partial => "可能已输入部分文字，请核对后手动补齐",
         }
@@ -53,8 +55,17 @@ impl Attempt {
         (self.dispatched && self.result.is_err()) || self.result == Err(Reason::Partial)
     }
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum CardScope {
+    #[default]
+    Standalone,
+    Segment(u64),
+    Session(u64),
+}
+
 #[derive(Clone)]
 pub struct Card {
+    pub scope: CardScope,
     pub possible_prefix: bool,
     pub text: String,
     pub reason: Reason,
@@ -78,6 +89,13 @@ impl Card {
 }
 impl Cards {
     pub fn remember(&mut self, c: Card) {
+        // A full recovery replaces only cards from this dictation. Apply
+        // the same rule to the visible batch and to reopened history.
+        if let CardScope::Session(id) = c.scope {
+            let keep = |prior: &Card| !matches!(prior.scope, CardScope::Segment(n) | CardScope::Session(n) if n == id);
+            self.batch.retain(keep);
+            self.recent.retain(keep);
+        }
         self.recent.push_back(c);
         if self.recent.len() > 20 {
             self.recent.pop_front();
@@ -132,6 +150,7 @@ impl Cards {
 pub struct Transcript {
     pub inserted: usize,
     pub withheld: usize,
+    pub late: bool,
     full: String,
     uncertain: bool,
     pub private_target: bool,
@@ -148,6 +167,18 @@ impl Transcript {
             Err(Reason::Secure | Reason::Elevated | Reason::Unknown)
         );
     }
+    pub fn record_draft(&mut self, text: &str, late: bool, incomplete: bool) -> Option<Card> {
+        // A late draft must trigger session recovery and retain the warning.
+        self.late |= late;
+        self.record(
+            text,
+            Err(if incomplete {
+                Reason::Incomplete
+            } else {
+                Reason::Late
+            }),
+        )
+    }
     pub fn record(&mut self, text: &str, result: Bound) -> Option<Card> {
         self.record_attempt(
             text,
@@ -161,6 +192,7 @@ impl Transcript {
         let result = attempt.result;
         let possible_prefix = attempt.unconfirmed();
         self.uncertain |= possible_prefix;
+        self.late |= result == Err(Reason::Late);
         self.observe(result);
         use unicode_segmentation::UnicodeSegmentation;
         if text.is_empty() {
@@ -184,6 +216,7 @@ impl Transcript {
                 self.withheld += 1;
                 self.last = None;
                 Some(Card {
+                    scope: CardScope::Standalone,
                     possible_prefix,
                     text: text.into(),
                     reason,
@@ -193,7 +226,7 @@ impl Transcript {
     }
     pub fn clipboard(&self, enabled: bool, cancelled: bool) -> Option<&str> {
         let s = self.full.trim();
-        (enabled && !cancelled && !self.uncertain && !s.is_empty()).then_some(s)
+        (enabled && !cancelled && !self.late && !self.uncertain && !s.is_empty()).then_some(s)
     }
 }
 #[test]
@@ -224,6 +257,7 @@ fn visible_batch_preserves_order_beyond_recent_limit() {
         c.tick(n * 2000, false);
         c.add(
             Card {
+                scope: CardScope::Standalone,
                 possible_prefix: false,
                 text: format!("[{n}]"),
                 reason: Reason::Unknown,
@@ -244,6 +278,7 @@ fn card_timers() {
     for _ in 0..21 {
         c.add(
             Card {
+                scope: CardScope::Standalone,
                 possible_prefix: false,
                 text: "甲".into(),
                 reason: Reason::Changed,
@@ -316,6 +351,7 @@ fn failed_copy_keeps_card_and_allows_retry() {
     let mut cards = Cards::default();
     cards.add(
         Card {
+            scope: CardScope::Standalone,
             possible_prefix: false,
             text: "保留".into(),
             reason: Reason::Unknown,

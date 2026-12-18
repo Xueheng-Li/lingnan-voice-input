@@ -60,8 +60,8 @@
 1. `cpal` 回调只拷贝样本入队。队列溢出要提示录音不完整，禁止阻塞采集。单一消费者将样本归一化到 [-1,1]，有状态地转成 16 kHz mono Float32。采样率变化时排空旧重采样器后重建。
 2. 发行时从 `silero-vad==6.2.3` 固定 `silero_vad.onnx`，记录下载来源和完整 SHA-256，随包带上 [MIT 声明](../shared/vad/LICENSE-silero-vad.txt)。不在首次录音时联网下载。以 [现有转换脚本](../shared/vad/Tools/convert_silero_coreml.py) 的 ONNX 参照实现为准。每流独立保存 64 个历史样本及形状 [2,1,128] 的 Float32 状态。每步输入 `input` 为 [1,576]（64+512），`state` 和标量 int64 `sr=16000`，成功后更新概率、状态和历史。新会话全部清零。
 3. 听写切段以 [DictationSegmentation.swift](../apps/macos/Voice2Text/DictationSegmentation.swift) 的 `SileroActivityTracker`、`SileroSegmentationPolicy` 和 [AudioRecorder.swift](../apps/macos/Voice2Text/AudioRecorder.swift) 的实际送段路径为准。每 512 样本 32 ms，首窗取原值，随后为 0.35 × 前值 + 0.65 × 当前值。达到 0.5 进入，连续语音至少 0.25 秒确认，确认后大于 0.35 保持。段间保留概率平滑。尚无确认语音、无活跃语音串且尾静音达到 0.5 秒时可裁前缀，保留至少 0.5 秒尾音及未处理样本。累计响声达到 0.4 秒时保护疑似轻声，缓冲达 12 秒再允许裁剪。
-4. 按下表判定。`shared/vad` 通用分段器的 15 秒软切和 20 秒硬切均不应用于 macOS 听写。Silero 加载或推理失败、积压超过 2 秒、处理满 3 秒音频后耗时占比超过 0.5 时，本次会话改用能量法，保留缓冲且不重复提交，提示「本次已回退能量法」，下次重新尝试。能量法沿用 `SpeechActivityDetector` 与 `NoiseFloorEstimator`，RMS 平滑系数 0.4，动态静音阈值 `clamp(噪声底 × 1.8, 0.006, 0.045)`，起音阈值 `max(静音阈值 × 1.6, 0.012)`。
-5. 小端 RIFF/WAV 16 kHz mono PCM16。自动提交要求原始 PCM 字节数标准 >1000，实时和混合 >9600。已确认 Silero 段 RMS >0.002，能量法 >0.005。手动停止单独判定尾段，各模式均须 >1000 字节且 RMS >0.002。弱音丢弃计入诊断，避免静音幻觉。不得套用通用分段器的 flush 丢尾逻辑。
+4. 按下表判定。`shared/vad` 通用分段器的 15 秒软切和 20 秒硬切均不应用于 macOS 听写。Silero 加载或推理失败、积压超过 2 秒、处理满 3 秒音频后耗时占比超过 0.5 时，本次会话改用能量法，保留缓冲且不重复提交，提示「本次已回退能量法」，下次重新尝试。桌面能量法用 0.4 的系数平滑 RMS，数字静音立即归零。保持阈值为 `clamp(噪声底 × 1.35, 0.0018, 0.045)`，起音阈值为 `max(保持阈值 × 1.35, 0.003)`，低自相关帧不能单独触发起音。
+5. 小端 RIFF/WAV 16 kHz mono PCM16。自动提交要求原始 PCM 字节数标准 >1000，实时和混合 >9600。已确认 Silero 段和语音占比至少 10% 的能量法段 RMS >0.002，其余能量法段 RMS >0.005。手动停止单独判定尾段，各模式均须 >1000 字节且 RMS >0.002。弱音丢弃计入诊断，避免静音幻觉。不得套用通用分段器的 flush 丢尾逻辑。
 
 | 模式 | 触发与文本处理 |
 | --- | --- |
@@ -110,7 +110,7 @@ Gate 4、5 分平台验证历史查看、会议窗口与记录列表，Gate 6 �
 ### HTTP 兼容清单
 
 - `POST /v1/audio/transcriptions` 用 multipart 的 `file`、`model`、可选 `context` / `prompt`。保留同步热词表达式 `(context or prompt or "").strip() or None`，包括全空格 context 会遮住 prompt 的原有行为。模型字段兼容旧客户端，不能触发换模。新后端校验非空 PCM16 WAV 头，错误返回 400。默认同步上限为 16 MiB 和 300 秒，超过任一上限返回 413 并提示使用任务接口。MLX 保留原解码格式和时长估算。未加载 503，断连 499，推理失败 500，错误体含 `error`。
-- 同步成功返回 `text`、`segments[{start,end,text}]`（秒）、`stopped`（`eos|max_tokens|deadline|cancelled`）、`generation_tokens`、`max_tokens`。保留 runaway_guard 默认预算 `min(8192, ceil(5 × 秒数) + 32)`，时长来自文件，期限为 max(10 秒, 音频时长)。排队时每 0.2 秒及拿到槽位后复查断连，解码中断连则发出取消信号并等待推理返回。协程取消时回收排队请求占用的槽位。推理已启动时，必须等专用线程结束本次调用才释放槽位并删除临时 WAV。
+- 同步成功返回 `text`、`segments[{start,end,text}]`（秒）、`stopped`（`eos|max_tokens|repetition|deadline|cancelled`）、`generation_tokens`、`max_tokens`。同步默认预算 `min(8192, ceil(速率 × 秒数) + 32)`，CPU 速率为 12，其余后端为 5。CPU 触及预算或检测到中文短周期复读时保留已解出的片段供核对。音频时长来自文件，期限为 max(10 秒, 音频时长)。排队时每 0.2 秒及拿到槽位后复查断连，解码中断连则发出取消信号并等待推理返回。协程取消时回收排队请求占用的槽位。推理已启动时，必须等专用线程结束本次调用才释放槽位并删除临时 WAV。
 - `GET /v1/models` 返回 `object=list`、`data` 中的逻辑模型 ID 和归属。MLX 维持 `Qwen3-ASR-1.7B` / `local-mlx`。模型 ID 为兼容别名，不暴露自定义模型目录。`GET /health` 保留 `status, engine, busy, queued`，解码期间仍可响应。异步 worker 意外退出时健康检查返回 503 和 `status=degraded`，新任务入口拒收并返回 503。
 - `POST /v1/jobs` 按原字段上传，热词分别去空白后优先 context。缺 ffmpeg 返回 503。建目录、写入音频或保存初始状态遇存储错误统一返回 JSON 503（`job storage unavailable`），仅清理本次已成功创建的目录。默认超过 2 GiB 返回 413。上传完成即返回 `job_id`、`queued` 及尚未知的空元数据。后台 ffmpeg 归一化后按默认 60 秒切块，每块以 16 token/s 加 32、上限 8192，期限 90 秒。逐块释放推理槽、累加时间偏移、原子写入 schema v1 的 `state.json`，重启时从已完成块之后继续。
 - `GET /v1/jobs/{job_id}` 提供 `queued → processing → done/failed`、进度、部分段落和最终文本或错误。`DELETE` 清理任务，处理中写持久化取消标记，并向后端发出停止事件。worker 在推理返回后、提交检查点和终态前检查取消，即使是末块或推理抛错也优先清理。收到 DELETE 确认时原生调用可能仍在退出，清理完成后再查返回 404。处理中的 `was_processing=true` 只确认接收取消。先删音频和暂存文件，末尾再删状态、标记和目录。占用导致清理受阻时返回 503，`deleted=false`，解除占用后重试 DELETE。既有目录即使状态缺失、损坏或不可读也返回 503，仍可重试删除。有效 ID 仅目录不存在时返回 404。已结束任务默认保留七天。任务文件含原音频和热词，需使用用户私有目录。
