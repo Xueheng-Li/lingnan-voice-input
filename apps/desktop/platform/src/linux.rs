@@ -57,17 +57,19 @@ impl Desktop for Native {
                 return Err(Reason::Unsupported);
             }
             let current = || valid() && self.target() == b;
-            let receipt = focus::arm(target.focus, text)?;
+            let transfer = clipboard::Transfer::new(target.pid);
+            let receipt = focus::arm(target.focus, text, transfer.clone())?;
             let result = clipboard::transaction(
+                &transfer,
                 text,
                 &current,
                 || receipt.confirmed(),
                 |guard| {
-                    receipt.begin();
                     if wayland() {
-                        remote::paste(target.window, guard)
+                        remote::paste(target.window, guard, || transfer.begin())
                     } else if guard() {
-                        paste_guarded(target.window as u32, guard).map_err(|_| Reason::Partial)
+                        paste_guarded(target.window as u32, guard, || transfer.begin())
+                            .map_err(|_| Reason::Partial)
                     } else {
                         Err(Reason::Changed)
                     }
@@ -247,9 +249,9 @@ fn x11(tx: Events, key: char, display: Option<&str>) -> Result<()> {
 }
 /// Low-level adapter for a verified X11 paste transaction. Never used under XWayland.
 pub fn simulate_paste(focus: u32) -> Result<()> {
-    paste_guarded(focus, &|| true)
+    paste_guarded(focus, &|| true, || {})
 }
-fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool) -> Result<()> {
+fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool, begin: impl FnOnce()) -> Result<()> {
     ensure!(!wayland(), "Wayland 禁止注入");
     let (c, _) = x11rb::connect(None)?;
     let ctrl = code(&c, 0xffe3)?;
@@ -266,6 +268,7 @@ fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool) -> Result<()> {
     emit(KEY_PRESS_EVENT, ctrl)?;
     let result = (|| {
         ensure!(valid(), "已取消");
+        begin();
         let down = emit(KEY_PRESS_EVENT, v);
         let up = emit(KEY_RELEASE_EVENT, v);
         down.and(up)
@@ -377,6 +380,7 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     let mut server = Server(
         Command::new("Xvfb")
             .args([
+                "-noreset",
                 "-displayfd",
                 "1",
                 "-nolisten",
@@ -406,6 +410,10 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     ensure!(status.success(), "X11 粘贴回归失败");
     let (c, screen) = x11rb::connect(Some(&display))?;
     let root = c.setup().roots[screen].root;
+    // The child deliberately leaves focus at None. With -noreset, restore
+    // the root explicitly before exercising passive key grabs.
+    c.set_input_focus(InputFocus::POINTER_ROOT, root, 0u32)?
+        .check()?;
     let masks = lock_masks(&c)?;
     assert_eq!(masks.len(), 4);
     let (tx, rx, f) = crate::desktop::channel();
@@ -517,11 +525,13 @@ fn paste_on_isolated_display() -> Result<()> {
     for concurrent in [false, true] {
         let (ack, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
+            let transfer = clipboard::Transfer::new(std::process::id());
             clipboard::transaction(
+                &transfer,
                 "新文字",
                 &|| true,
                 || rx.recv_timeout(Duration::from_secs(2)).is_ok(),
-                |guard| paste_guarded(w, guard).map_err(|_| Reason::Partial),
+                |guard| paste_guarded(w, guard, || transfer.begin()).map_err(|_| Reason::Partial),
             )
         });
         let until = Instant::now() + Duration::from_secs(2);

@@ -3,6 +3,10 @@
 use super::*;
 use std::{
     io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -13,10 +17,45 @@ use wl_clipboard_rs::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 const LIMIT: usize = 16 * 1024 * 1024;
-// Only an acknowledgement from the bound text object permits restoration.
-fn delivered(result: Result<(), Reason>, confirmed: impl FnOnce() -> bool) -> Result<(), Reason> {
+// One per paste. Never reuse evidence from a previous selection, even for
+// identical text. The PID comes from the bound AT-SPI bus connection.
+#[derive(Clone)]
+pub(super) struct Transfer {
+    pub pid: u32,
+    started: Arc<AtomicBool>,
+    sent: Arc<AtomicBool>,
+}
+impl Transfer {
+    pub fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            started: Arc::default(),
+            sent: Arc::default(),
+        }
+    }
+    // Only requests observed from the V keydown onwards count.
+    pub fn begin(&self) {
+        self.started.store(true, Ordering::Release);
+    }
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+    pub fn complete(&self) {
+        self.sent.store(true, Ordering::Release);
+    }
+    pub fn sent(&self) -> bool {
+        self.sent.load(Ordering::Acquire)
+    }
+}
+// Matching AT-SPI events are accepted only after the transfer. Require
+// both proofs here too, even if an acknowledgement callback is replaced.
+fn delivered(
+    transfer: &Transfer,
+    result: Result<(), Reason>,
+    confirmed: impl FnOnce() -> bool,
+) -> Result<(), Reason> {
     result?;
-    if confirmed() {
+    if confirmed() && transfer.sent() {
         Ok(())
     } else {
         Err(Reason::Partial)
@@ -24,6 +63,7 @@ fn delivered(result: Result<(), Reason>, confirmed: impl FnOnce() -> bool) -> Re
 }
 
 pub(super) fn transaction(
+    transfer: &Transfer,
     text: &str,
     valid: &dyn Fn() -> bool,
     confirmed: impl FnOnce() -> bool,
@@ -39,7 +79,7 @@ pub(super) fn transaction(
     if wayland()
         && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)?
     {
-        return wayland_transaction(seat, text, valid, confirmed, send);
+        return wayland_transaction(seat, transfer, text, valid, confirmed, send);
     }
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
@@ -48,11 +88,11 @@ pub(super) fn transaction(
     x.claim().map_err(|_| Reason::Unsupported)?;
     let current = || valid() && x.owns();
     // Serve requests while the portal is processing NotifyKeyboardKeycode.
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
-        let worker = scope.spawn(|| x.serve(Some(text), Some(&done)));
-        let result = delivered(send(&current), confirmed);
-        done.store(true, std::sync::atomic::Ordering::Release);
+        let worker = scope.spawn(|| x.serve(Some(text), Some((&done, transfer))));
+        let result = delivered(transfer, send(&current), confirmed);
+        done.store(true, Ordering::Release);
         let _ = worker.join();
         result
     });
@@ -134,6 +174,7 @@ fn snapshot(name: &str, mimes: &[String]) -> Result<Vec<MimeSource>> {
 }
 fn wayland_transaction(
     mut seat: seat::Seat,
+    transfer: &Transfer,
     text: &str,
     valid: &dyn Fn() -> bool,
     confirmed: impl FnOnce() -> bool,
@@ -149,25 +190,22 @@ fn wayland_transaction(
             .unwrap_or_default()
             .as_nanos()
     );
+    let owner = seat::Seat::open()
+        .ok()
+        .flatten()
+        .filter(|s| s.name == seat.name)
+        .ok_or(Reason::Unsupported)?;
     if !valid() || !seat.current(0) {
         return Err(Reason::Changed);
     }
     let scope = copy::Seat::Specific(seat.name.clone());
-    let mut temp = copy::Options::new();
-    temp.seat(scope.clone());
-    temp.copy_multi(vec![
-        source(MimeType::Text, text.as_bytes().to_vec()),
-        source(MimeType::Specific(marker.clone()), vec![1]),
-        source(
-            MimeType::Specific("x-kde-passwordManagerHint".into()),
-            b"secret".to_vec(),
-        ),
-    ])
-    .map_err(|_| Reason::Unsupported)?;
+    owner
+        .serve(transfer, &marker, text)
+        .map_err(|_| Reason::Unsupported)?;
     let name = seat.name.clone();
     let seat = std::cell::RefCell::new(seat);
     let ours = || types(&name).is_ok_and(|t| t.contains(&marker)) && seat.borrow_mut().current(1);
-    let result = delivered(send(&|| ours() && valid()), confirmed);
+    let result = delivered(transfer, send(&|| ours() && valid()), confirmed);
     if result != Err(Reason::Partial) && ours() {
         let restored = if saved.is_empty() {
             copy::clear(copy::ClipboardType::Regular, scope)
@@ -298,27 +336,56 @@ impl Selection {
         ensure!(self.owns(), "未取得剪贴板");
         Ok(())
     }
-    fn serve(
-        &self,
-        text: Option<&str>,
-        done: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<()> {
-        while !done.is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
-            let event = if done.is_some() {
+    fn serve(&self, text: Option<&str>, active: Option<(&AtomicBool, &Transfer)>) -> Result<()> {
+        while !active.is_some_and(|(d, _)| d.load(Ordering::Acquire)) {
+            let event = if active.is_some() {
                 self.c.poll_for_event()?
             } else {
                 Some(self.c.wait_for_event()?)
             };
             match event {
                 Some(XEvent::SelectionClear(_)) => break,
-                Some(XEvent::SelectionRequest(r)) => self.reply(r, text)?,
+                Some(XEvent::SelectionRequest(r)) => {
+                    self.reply(r, text, active.map(|(_, transfer)| transfer))?
+                }
                 None => thread::sleep(Duration::from_millis(3)),
                 _ => (),
             }
         }
         Ok(())
     }
-    fn reply(&self, r: SelectionRequestEvent, text: Option<&str>) -> Result<()> {
+    fn reader_pid(&self, client: Window) -> Option<u32> {
+        // GTK requests through a hidden selection window, not the focus XID.
+        // Ask the server for that resource's client, never trust a PID property
+        // supplied by the requestor.
+        use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt};
+        let mask = ClientIdMask::LOCAL_CLIENT_PID;
+        let reply = self
+            .c
+            .res_query_client_ids(&[ClientIdSpec { client, mask }])
+            .ok()?
+            .reply()
+            .ok()?;
+        let [id] = reply.ids.as_slice() else {
+            return None;
+        };
+        (id.spec.mask == mask)
+            .then(|| id.value.first().copied())
+            .flatten()
+    }
+    fn reply(
+        &self,
+        r: SelectionRequestEvent,
+        text: Option<&str>,
+        transfer: Option<&Transfer>,
+    ) -> Result<()> {
+        // Only serve conversions routed by the server for this selection.
+        if r.response_type != SELECTION_REQUEST_EVENT
+            || r.owner != self.window
+            || r.selection != self.atoms.CLIPBOARD
+        {
+            return Ok(());
+        }
         let a = self.atoms;
         let mut p = if r.property == 0 {
             r.target
@@ -340,13 +407,22 @@ impl Selection {
             && formats.contains(&r.target)
         {
             let read = r.target != a.HINT;
-            self.c.change_property8(
-                PropMode::REPLACE,
-                r.requestor,
-                p,
-                r.target,
-                if read { s.as_bytes() } else { b"secret" },
-            )?;
+            let transfer = transfer
+                .filter(|t| t.started() && read && self.reader_pid(r.requestor) == Some(t.pid));
+            self.c
+                .change_property8(
+                    PropMode::REPLACE,
+                    r.requestor,
+                    p,
+                    r.target,
+                    if read { s.as_bytes() } else { b"secret" },
+                )?
+                .check()?;
+            // The server has placed these bytes on the requestor. Arm before
+            // SelectionNotify allows that client to process the paste.
+            if let Some(t) = transfer {
+                t.complete();
+            }
         } else if text.is_none()
             && let Some((_, v)) = self.saved.iter().find(|v| v.0 == r.target)
         {
@@ -396,6 +472,7 @@ fn isolated_wayland_selection() -> Result<()> {
     // The offer identity must change even if both versions offer HTML/text.
     let checked = std::cell::Cell::new(false);
     let result = transaction(
+        &Transfer::new(std::process::id()),
         "跳过",
         &|| {
             if checked.replace(true) {
@@ -413,7 +490,9 @@ fn isolated_wayland_selection() -> Result<()> {
     assert_eq!(clip.get_text()?, "更新");
     clip.set_html("<b>原文</b>", Some("原文"))?;
     for change in [false, true] {
+        let transfer = Transfer::new(std::process::id());
         let r = transaction(
+            &transfer,
             "临时文字",
             &|| true,
             || {
@@ -428,7 +507,10 @@ fn isolated_wayland_selection() -> Result<()> {
             },
             |valid| {
                 assert!(valid());
+                transfer.begin();
+                assert!(!transfer.sent());
                 assert_eq!(clip.get_text().unwrap(), "临时文字");
+                assert!(transfer.sent());
                 if change {
                     clip.set_text("用户复制").unwrap();
                 }
@@ -441,38 +523,50 @@ fn isolated_wayland_selection() -> Result<()> {
             assert_eq!(clip.get().html()?, "<b>原文</b>");
         }
     }
+    let unrelated = Transfer::new(u32::MAX);
     let result = transaction(
+        &unrelated,
         "未确认",
         &|| true,
-        || false,
+        || true,
         |valid| {
             assert!(valid());
+            unrelated.begin();
+            assert_eq!(clip.get_text().unwrap(), "未确认");
             Ok(())
         },
     );
     assert_eq!(result, Err(Reason::Partial));
+    assert!(!unrelated.sent());
     assert_eq!(clip.get_text()?, "未确认");
     Ok(())
 }
 
 #[test]
 fn dispatch_or_read_alone_never_authorizes_restore() {
-    assert_eq!(delivered(Ok(()), || false), Err(Reason::Partial));
+    let transfer = Transfer::new(std::process::id());
+    transfer.begin();
+    assert_eq!(delivered(&transfer, Ok(()), || true), Err(Reason::Partial));
+    transfer.complete();
+    assert_eq!(delivered(&transfer, Ok(()), || false), Err(Reason::Partial));
     assert_eq!(
-        delivered(Err(Reason::Partial), || true),
+        delivered(&transfer, Err(Reason::Partial), || true),
         Err(Reason::Partial)
     );
-    assert_eq!(delivered(Ok(()), || true), Ok(()));
+    assert_eq!(delivered(&transfer, Ok(()), || true), Ok(()));
 }
 
 #[cfg(test)]
 pub(super) fn targets_without_consumption() -> Result<()> {
     let reader = Selection::snapshot()?;
+    let transfer = Transfer::new(std::process::id());
     let result = transaction(
+        &transfer,
         "仍在粘贴",
         &|| true,
-        || false,
+        || transfer.sent(),
         |_| {
+            transfer.begin();
             reader
                 .get(
                     reader.atoms.TARGETS,

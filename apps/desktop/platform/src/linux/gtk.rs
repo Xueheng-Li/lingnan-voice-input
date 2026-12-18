@@ -41,7 +41,7 @@ fn existing_password_and_slow_entry() -> Result<()> {
             "-u",
             "-c",
             r#"
-import sys,time,gi
+import sys,gi
 gi.require_version('Gtk','3.0')
 from gi.repository import Gtk,Gdk,GLib
 win=Gtk.Window()
@@ -49,7 +49,14 @@ box=Gtk.Box()
 secret=Gtk.Entry()
 secret.set_visibility(False)
 normal=Gtk.Entry()
-normal.connect('paste-clipboard',lambda entry:time.sleep(.5))
+def delay(entry):
+    entry.stop_emission_by_name('paste-clipboard')
+    print('queued')
+    def paste():
+        with entry.handler_block(handler):
+            entry.paste_clipboard()
+    GLib.timeout_add(500,paste)
+handler=normal.connect('paste-clipboard',delay)
 box.add(secret)
 box.add(normal)
 win.add(box)
@@ -61,11 +68,15 @@ clip.set_text('OLD',-1)
 def ready():
     print('password' if secret.has_focus() else 'error')
 def command(*args):
-    if sys.stdin.readline().strip()=='switch':
+    cmd=sys.stdin.readline().strip()
+    if cmd=='switch':
         print('private' if not secret.get_text() and clip.wait_for_text()=='OLD' else 'error')
         normal.grab_focus()
         return True
     print(normal.get_text())
+    if cmd=='next':
+        normal.set_text('')
+        return True
     Gtk.main_quit()
     return False
 GLib.timeout_add(650,ready)
@@ -97,12 +108,47 @@ Gtk.main()
     writeln!(input, "switch")?;
     assert_eq!(lines.next().unwrap()?, "private");
     let normal = wait(|t| t.is_ok());
-    let start = Instant::now();
-    assert_eq!(Native.insert(normal, "NEW"), normal);
-    assert!(start.elapsed() >= Duration::from_millis(500));
-    assert_eq!(arboard::Clipboard::new()?.get_text()?, "OLD");
-    writeln!(input, "check")?;
-    assert_eq!(lines.next().unwrap()?, "NEW");
+    // Keep servicing independent keystrokes while the real GTK paste is queued.
+    let cases = [
+        ("NEW", None, false, "NEW"),
+        ("1", Some(b'2'), false, "21"),
+        ("1", Some(b'1'), false, "11"),
+        ("1", Some(b'1'), true, "11"),
+    ];
+    for (i, (text, key, monitor, expected)) in cases.into_iter().enumerate() {
+        let start = Instant::now();
+        let elapsed = std::thread::scope(|scope| -> Result<Duration> {
+            let insert = scope.spawn(|| {
+                let result = Native.insert(normal, text);
+                (result, start.elapsed())
+            });
+            assert_eq!(lines.next().unwrap()?, "queued");
+            let queued = Instant::now();
+            if monitor {
+                assert_eq!(arboard::Clipboard::new()?.get_text()?, text);
+            }
+            if let Some(key) = key {
+                std::thread::sleep(Duration::from_millis(100).saturating_sub(queued.elapsed()));
+                let (c, _) = x11rb::connect(None)?;
+                let digit = code(&c, key.into())?;
+                for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                    xtest::fake_input(&c, kind, digit, 0, 0, 0, 0, 0)?.check()?;
+                }
+            }
+            let (result, elapsed) = insert.join().unwrap();
+            assert_eq!(result, normal, "expected {expected}, elapsed {elapsed:?}");
+            std::thread::sleep(Duration::from_millis(600).saturating_sub(queued.elapsed()));
+            Ok(elapsed)
+        })?;
+        writeln!(
+            input,
+            "{}",
+            if i + 1 == cases.len() { "stop" } else { "next" }
+        )?;
+        assert_eq!(lines.next().unwrap()?, expected);
+        assert!(elapsed >= Duration::from_millis(500));
+        assert_eq!(arboard::Clipboard::new()?.get_text()?, "OLD");
+    }
     ensure!(gtk.wait()?.success(), "GTK 控件异常退出");
     assert_eq!(Native.target(), Err(Reason::Unknown));
     Ok(())

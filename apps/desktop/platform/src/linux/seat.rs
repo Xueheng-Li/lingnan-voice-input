@@ -1,7 +1,13 @@
-//! wl-clipboard-rs handles the data pipes. Keep one independent protocol
-//! connection open across the transaction to observe offer replacement,
-//! including a new selection with exactly the same MIME list and contents.
+//! Monitor one seat independently of the temporary data source, including
+//! replacements with exactly the same MIME list and contents.
+use super::clipboard::Transfer;
 use anyhow::{Context, Result, ensure};
+use std::{
+    fs,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    thread,
+    time::{Duration, Instant},
+};
 use wayland_client::{
     Connection, Dispatch, EventQueue, QueueHandle, delegate_noop, event_created_child,
     globals::{GlobalListContents, registry_queue_init},
@@ -10,11 +16,13 @@ use wayland_client::{
 use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_device_v1 as ext, ext_data_control_manager_v1::ExtDataControlManagerV1 as Ext,
     ext_data_control_offer_v1::ExtDataControlOfferV1 as ExtOffer,
+    ext_data_control_source_v1 as ext_source,
 };
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1 as wlr,
     zwlr_data_control_manager_v1::ZwlrDataControlManagerV1 as Wlr,
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as WlrOffer,
+    zwlr_data_control_source_v1 as wlr_source,
 };
 
 #[derive(Default)]
@@ -57,29 +65,153 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
         }
     }
 }
-macro_rules! monitor {
-    ($manager:ident,$protocol:ident,$device:ident,$offer:ident)=>{
-        delegate_noop!(State:ignore $manager);
-        delegate_noop!(State:ignore $offer);
-        impl Dispatch<$protocol::$device,()> for State{
-            event_created_child!(State,$protocol::$device,[$protocol::EVT_DATA_OFFER_OPCODE=>($offer,())]);
-            fn event(s:&mut Self,_:&$protocol::$device,event:$protocol::Event,_:&(),_:&Connection,_:&QueueHandle<Self>){
-                match event{
-                    $protocol::Event::Selection{..}=>s.revision+=1,
-                    $protocol::Event::Finished=>s.invalid=true,
-                    _=>()
-                }
-            }
+const TEXT: &[&str] = &[
+    "text/plain;charset=utf-8",
+    "text/plain",
+    "UTF8_STRING",
+    "TEXT",
+    "STRING",
+];
+const HINT: &str = "x-kde-passwordManagerHint";
+
+// Data-control supplies a descriptor, not the reader's identity. Match only
+// the receiving end of this pipe in the bound process. A proxy, inaccessible
+// /proc, or a different client's clipboard manager cannot provide a receipt.
+fn target_pipe(pid: u32, fd: &OwnedFd) -> bool {
+    use rustix::fs::OFlags;
+    let Ok(pipe) = rustix::fs::fstat(fd) else {
+        return false;
+    };
+    if !rustix::fs::FileType::from_raw_mode(pipe.st_mode).is_fifo() {
+        return false;
+    }
+    let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for f in fds.flatten() {
+        if let Ok(meta) = fs::metadata(f.path())
+            && meta.dev() == pipe.st_dev
+            && meta.ino() == pipe.st_ino
+            && let Ok(info) = fs::read_to_string(format!(
+                "/proc/{pid}/fdinfo/{}",
+                f.file_name().to_string_lossy()
+            ))
+            && info.lines().any(|line| {
+                line.strip_prefix("flags:")
+                    .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+                    .is_some_and(|flags| {
+                        let flags = OFlags::from_bits_retain(flags);
+                        !flags.contains(OFlags::PATH) && flags & OFlags::ACCMODE == OFlags::RDONLY
+                    })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+struct Payload {
+    transfer: Transfer,
+    marker: String,
+    text: Vec<u8>,
+}
+impl Payload {
+    fn send(&self, mime: &str, fd: OwnedFd) {
+        let body = TEXT.contains(&mime);
+        let data: &[u8] = if body {
+            &self.text
+        } else if mime == HINT {
+            b"secret"
+        } else if mime == self.marker {
+            &[1]
+        } else {
+            return;
+        };
+        let target = body && self.transfer.started() && target_pipe(self.transfer.pid, &fd);
+        // The target may wait for EOF before inserting. Record a successful
+        // full transfer while the descriptor is still open.
+        if write_pipe(&fd, data).is_ok() && target {
+            self.transfer.complete();
         }
     }
 }
-monitor!(Wlr, wlr, ZwlrDataControlDeviceV1, WlrOffer);
-monitor!(Ext, ext, ExtDataControlDeviceV1, ExtOffer);
+
+// A stalled reader must not pin the source thread indefinitely.
+fn write_pipe(fd: &OwnedFd, mut bytes: &[u8]) -> Result<()> {
+    use rustix::{
+        fs::{OFlags, fcntl_getfl, fcntl_setfl},
+        io::{Errno, write},
+    };
+    fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+    let deadline = Instant::now() + Duration::from_millis(550);
+    while !bytes.is_empty() {
+        ensure!(Instant::now() < deadline, "写入剪贴板超时");
+        match write(fd, bytes) {
+            Ok(0) => anyhow::bail!("剪贴板未写入"),
+            Ok(n) => bytes = &bytes[n..],
+            Err(Errno::AGAIN) => thread::sleep(Duration::from_millis(2)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+macro_rules! monitor {
+    ($manager:ident, $protocol:ident, $device:ident, $offer:ident, $source:ident, $kind:ident) => {
+        impl Dispatch<$source::$kind, Payload> for State {
+            fn event(
+                s: &mut Self, _: &$source::$kind, event: $source::Event,
+                data: &Payload, _: &Connection, _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $source::Event::Send { mime_type, fd } => data.send(&mime_type, fd),
+                    $source::Event::Cancelled => s.invalid = true,
+                    _ => (),
+                }
+            }
+        }
+        delegate_noop!(State: ignore $manager);
+        delegate_noop!(State: ignore $offer);
+        impl Dispatch<$protocol::$device, ()> for State {
+            event_created_child!(State, $protocol::$device, [
+                $protocol::EVT_DATA_OFFER_OPCODE => ($offer, ())
+            ]);
+            fn event(
+                s: &mut Self, _: &$protocol::$device, event: $protocol::Event,
+                _: &(), _: &Connection, _: &QueueHandle<Self>,
+            ) {
+                match event {
+                    $protocol::Event::Selection { .. } => s.revision += 1,
+                    $protocol::Event::Finished => s.invalid = true,
+                    _ => (),
+                }
+            }
+        }
+    };
+}
+monitor!(
+    Wlr,
+    wlr,
+    ZwlrDataControlDeviceV1,
+    WlrOffer,
+    wlr_source,
+    ZwlrDataControlSourceV1
+);
+monitor!(
+    Ext,
+    ext,
+    ExtDataControlDeviceV1,
+    ExtOffer,
+    ext_source,
+    ExtDataControlSourceV1
+);
 
 pub(super) struct Seat {
     queue: EventQueue<State>,
     state: State,
     baseline: u64,
+    publish: Box<dyn FnOnce(Payload) + Send>,
     pub name: String,
 }
 fn single(ids: &[u32]) -> Result<u32> {
@@ -101,13 +233,29 @@ impl Seat {
         });
         let id = single(&ids)?;
         let seat = globals.bind::<wl_seat::WlSeat, _, _>(&handle, 2..=2, ())?;
-        if let Ok(manager) = globals.bind::<Ext, _, _>(&handle, 1..=1, ()) {
-            manager.get_data_device(&seat, &handle, ());
-        } else if let Ok(manager) = globals.bind::<Wlr, _, _>(&handle, 1..=2, ()) {
-            manager.get_data_device(&seat, &handle, ());
-        } else {
-            return Ok(None);
+        macro_rules! publisher {
+            ($manager:ident) => {{
+                let device = $manager.get_data_device(&seat, &handle, ());
+                Box::new(move |data: Payload| {
+                    let marker = data.marker.clone();
+                    let source = $manager.create_data_source(&handle, data);
+                    for mime in TEXT {
+                        source.offer((*mime).into());
+                    }
+                    source.offer(HINT.into());
+                    source.offer(marker);
+                    device.set_selection(Some(&source));
+                })
+            }};
         }
+        let publish: Box<dyn FnOnce(Payload) + Send> =
+            if let Ok(manager) = globals.bind::<Ext, _, _>(&handle, 1..=1, ()) {
+                publisher!(manager)
+            } else if let Ok(manager) = globals.bind::<Wlr, _, _>(&handle, 1..=2, ()) {
+                publisher!(manager)
+            } else {
+                return Ok(None);
+            };
         let mut state = State {
             id,
             ..Default::default()
@@ -120,10 +268,24 @@ impl Seat {
         );
         Ok(Some(Self {
             baseline: state.revision,
+            publish,
             queue,
             state,
             name,
         }))
+    }
+    pub fn serve(mut self, transfer: &Transfer, marker: &str, text: &str) -> Result<()> {
+        (self.publish)(Payload {
+            transfer: transfer.clone(),
+            marker: marker.into(),
+            text: text.as_bytes().to_vec(),
+        });
+        self.queue.roundtrip(&mut self.state)?;
+        // Continue serving even on an unconfirmed paste until superseded.
+        thread::spawn(move || {
+            while !self.state.invalid && self.queue.blocking_dispatch(&mut self.state).is_ok() {}
+        });
+        Ok(())
     }
     pub fn current(&mut self, writes: u64) -> bool {
         self.queue.roundtrip(&mut self.state).is_ok()
@@ -136,4 +298,35 @@ fn reject_missing_or_ambiguous_seats() {
     assert!(single(&[]).is_err());
     assert!(single(&[3, 5]).is_err());
     assert_eq!(single(&[5]).unwrap(), 5);
+}
+
+#[test]
+fn only_target_body_transfer_after_dispatch_counts() -> Result<()> {
+    use std::io::Read;
+    let transfer = Transfer::new(std::process::id());
+    let payload = Payload {
+        transfer: transfer.clone(),
+        marker: "marker".into(),
+        text: b"1".to_vec(),
+    };
+    let read = |mime: &str| -> Result<Vec<u8>> {
+        let (mut reader, writer) = std::io::pipe()?;
+        payload.send(mime, writer.into());
+        let mut data = vec![];
+        reader.read_to_end(&mut data)?;
+        Ok(data)
+    };
+    assert_eq!(read(TEXT[0])?, b"1");
+    transfer.begin();
+    assert!(!transfer.sent());
+    assert_eq!(read(HINT)?, b"secret");
+    assert_eq!(read("marker")?, [1]);
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    payload.send(TEXT[0], writer.into());
+    assert!(!transfer.sent());
+    assert_eq!(read(TEXT[0])?, b"1");
+    assert!(transfer.sent());
+    assert!(!Transfer::new(transfer.pid).sent());
+    Ok(())
 }

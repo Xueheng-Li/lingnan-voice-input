@@ -1,14 +1,11 @@
 //! Bind only to live, focused AT-SPI text objects. A keyboard grant alone
 //! provides neither privacy evidence nor a paste acknowledgement.
+use super::clipboard::Transfer;
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use lingnan_core::insertion::Reason;
 use std::{
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Mutex, OnceLock, mpsc},
     time::Duration,
 };
 use tokio::{runtime::Handle, time::timeout};
@@ -122,11 +119,8 @@ pub(super) fn snapshot() -> Result<(usize, u32), Reason> {
 }
 
 // A scoped signal match avoids reading unrelated applications' text.
-pub(super) struct Receipt(mpsc::Receiver<()>, Arc<AtomicBool>);
+pub(super) struct Receipt(mpsc::Receiver<()>);
 impl Receipt {
-    pub fn begin(&self) {
-        self.1.store(true, Ordering::Release)
-    }
     pub fn confirmed(&self) -> bool {
         self.0.recv_timeout(Duration::from_millis(1100)).is_ok()
     }
@@ -140,7 +134,7 @@ fn inserted(message: &zbus::Message, expected: &str) -> bool {
     };
     kind.starts_with("insert") && <&str>::try_from(&data) == Ok(expected)
 }
-pub(super) fn arm(generation: usize, text: &str) -> Result<Receipt, Reason> {
+pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<Receipt, Reason> {
     let (c, node) = {
         let f = CURRENT.lock().unwrap();
         if f.generation != generation {
@@ -167,15 +161,13 @@ pub(super) fn arm(generation: usize, text: &str) -> Result<Receipt, Reason> {
             .build();
         let mut events = MessageStream::for_match_rule(rule, &c, Some(16)).await?;
         let (tx, rx) = mpsc::channel();
-        let armed = Arc::new(AtomicBool::new(false));
-        let started = armed.clone();
         tokio::spawn(async move {
             let _ = timeout(Duration::from_secs(4), async {
                 while let Some(Ok(event)) = events.next().await {
                     if CURRENT.lock().unwrap().generation != generation {
                         break;
                     }
-                    if started.load(Ordering::Acquire) && inserted(&event, &expected) {
+                    if transfer.sent() && inserted(&event, &expected) {
                         let _ = tx.send(());
                         break;
                     }
@@ -183,7 +175,7 @@ pub(super) fn arm(generation: usize, text: &str) -> Result<Receipt, Reason> {
             })
             .await;
         });
-        Ok(Receipt(rx, armed))
+        Ok(Receipt(rx))
     })
 }
 pub(super) fn unconfirmed() {

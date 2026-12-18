@@ -295,7 +295,11 @@ impl Grant {
 
 // Called on live::insert's dedicated thread. Always release attempted keys,
 // including when a method timed out after the compositor accepted it.
-pub(super) fn paste(id: usize, valid: &dyn Fn() -> bool) -> Result<(), Reason> {
+pub(super) fn paste(
+    id: usize,
+    valid: &dyn Fn() -> bool,
+    begin: impl FnOnce(),
+) -> Result<(), Reason> {
     const CTRL: i32 = 29;
     const V: i32 = 47;
     let grant = {
@@ -312,6 +316,9 @@ pub(super) fn paste(id: usize, valid: &dyn Fn() -> bool) -> Result<(), Reason> {
         }
         let ctrl = grant.key(CTRL, KeyState::Pressed).await;
         let attempted = ctrl && valid() && epoch() == id;
+        if attempted {
+            begin();
+        }
         let down = attempted && grant.key(V, KeyState::Pressed).await;
         let up = !attempted || grant.key(V, KeyState::Released).await;
         let released = grant.key(CTRL, KeyState::Released).await;
