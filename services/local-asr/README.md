@@ -23,7 +23,27 @@ uv pip install "transformers>=5.27.1,<6"
 uv run --no-project python server.py --backend transformers
 ```
 
-两种新后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。所有后端的异步任务都需要另装 ffmpeg。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
+两种新后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。默认同步限制为 16 MiB 和 300 秒，可用 `ASR_SYNC_MAX_BYTES`、`ASR_SYNC_MAX_SECONDS` 调整。更长录音请使用 `/v1/jobs`。所有后端的异步任务都需要另装 ffmpeg。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
+
+## 任务隐私与恢复
+
+启动前建议指定独立的用户私有目录。任务包含音频、热词和转写，默认在当前工作目录的 `jobs/` 下保留，结束七天后由服务定期清理。请勿将目录放在同步盘、共享目录或版本库内。
+
+```sh
+# Linux / macOS
+export ASR_JOBS_DIR="$HOME/.local/state/lingnan-voice-input/jobs"
+uv run --no-project python server.py
+```
+
+```powershell
+# Windows，推荐 Python 3.13+。启动后可从另一终端检查 ACL。
+$env:ASR_JOBS_DIR = Join-Path $env:LOCALAPPDATA 'LingnanVoiceInput\jobs'
+uv run --no-project python server.py
+```
+
+新建任务目录使用 0700，POSIX 上新文件使用 0600。Windows 需 Python 3.11.10+（3.11 系列）、3.12.4+（3.12 系列）或 3.13+ 以支持受限目录 ACL。用 `icacls "$env:LOCALAPPDATA\LingnanVoiceInput\jobs"` 核查仅所有者、管理员及系统账户获准访问。既有目录沿用原权限。升级前停止服务，确认旧目录及文件权限，只在使用原后端和原模型时恢复，若更换任务目录需先迁移原任务。
+
+新任务恢复会校验后端和模型配置摘要。超时或新后端达到 token 上限时任务失败，仅保留上一个完整检查点。MLX 达到上限时沿用原有截断输出，`truncated_chunks` 标识受影响块。删除处理中任务后须等待在途调用退出，轮询至 404 即表示已清理。
 
 ## Apple Silicon 运行环境
 
@@ -56,6 +76,8 @@ LOCAL_ASR_HOST=0.0.0.0 ./start.sh
 ```
 
 ## 常用环境变量
+
+`LOCAL_ASR_HOST` 和 `LOCAL_ASR_PORT` 由 `start.sh` 读取。`python server.py` 固定监听 `127.0.0.1:19527`。直接使用 uvicorn 时通过 `--host` / `--port` 指定。
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |

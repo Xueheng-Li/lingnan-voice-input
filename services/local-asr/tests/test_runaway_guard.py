@@ -7,9 +7,9 @@ import urllib.request
 import uuid
 
 import pytest
+from conftest import FakeModel
 
 import server
-from conftest import FakeModel
 
 
 # ---------------------------------------------------------------- pure helpers
@@ -86,6 +86,7 @@ def test_feature_check():
 # ---------------------------------------------------------------- live server
 def _post(base, path, seconds, timeout):
     import io
+
     import numpy as np
     import soundfile as sf
     buf = io.BytesIO()

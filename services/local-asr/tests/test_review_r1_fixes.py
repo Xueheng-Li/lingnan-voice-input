@@ -103,17 +103,19 @@ def test_r1_02_connected_client_still_inferred_after_queue(monkeypatch):
 
 
 def test_r1_02_http_abandoned_queued_request_not_inferred(monkeypatch):
-    """Real uvicorn + HTTP (reviewer queue_http_probe order): first request holds the slot ~0.12 s,
+    """Real uvicorn + HTTP (reviewer queue_http_probe order): first request holds the slot until the
     second client times out at 0.04 s; the slot frees before the next 0.2 s poll."""
     import uvicorn
 
     started = threading.Event()
+    release = threading.Event()
     calls = []
 
     def infer(*a, **kw):
         calls.append(time.monotonic())
         started.set()
-        time.sleep(0.12 if len(calls) == 1 else 0.02)
+        if len(calls) == 1:
+            assert release.wait(5)
         return server.Transcript("ok", [], 1, "eos")
 
     monkeypatch.setattr(server, "_load_model", lambda repo: object())
@@ -145,6 +147,7 @@ def test_r1_02_http_abandoned_queued_request_not_inferred(monkeypatch):
         assert started.wait(3)
         with pytest.raises((TimeoutError, OSError)):
             post(0.04)
+        release.set()
         first.join(3)
         time.sleep(0.4)
         assert len(calls) == 1, calls
@@ -152,5 +155,6 @@ def test_r1_02_http_abandoned_queued_request_not_inferred(monkeypatch):
         assert post(3)["text"] == "ok"
         assert len(calls) == 2
     finally:
+        release.set()
         srv.should_exit = True
         th.join(10)

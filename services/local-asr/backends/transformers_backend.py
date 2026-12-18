@@ -35,6 +35,8 @@ def infer(loaded, path, *, max_tokens, deadline_s, cancel, system_prompt):
     from transformers import StoppingCriteriaList
 
     stop = StopCheck(deadline_s, cancel)
+    if stop():
+        return Transcript("", [], 0, stop.reason)
     processor, model = loaded
     samples, sr = sf.read(path, dtype="float32")
     inputs = processor.apply_transcription_request(

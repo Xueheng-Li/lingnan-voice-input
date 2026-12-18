@@ -2,18 +2,21 @@
 
 import asyncio
 import functools
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import UTC, datetime
+from typing import Annotated
 
 import uvicorn
 from fastapi import FastAPI, File, Form, Request, UploadFile
@@ -34,6 +37,7 @@ model = None
 inference_semaphore = asyncio.Semaphore(1)
 
 MODEL_REPO = os.getenv(mlx_backend.model_env, mlx_backend.default_repo)
+_model_key = hashlib.sha256(MODEL_REPO.encode()).hexdigest()
 
 
 def _env_float(key: str, default: float) -> float:
@@ -54,6 +58,9 @@ ASR_TOKENS_BASE = int(_env_float("ASR_TOKENS_BASE", 32))
 ASR_TOKENS_CAP = int(_env_float("ASR_TOKENS_CAP", 8192))
 # Meeting jobs (/v1/jobs, 60 s chunks of continuous speech) are denser.
 ASR_JOB_TOKENS_PER_SEC = _env_float("ASR_JOB_TOKENS_PER_SEC", 16.0)
+# New providers accept short PCM dictation. Keep legacy MLX input unchanged.
+ASR_SYNC_MAX_BYTES = int(os.getenv("ASR_SYNC_MAX_BYTES", str(16 * 1024**2)))
+ASR_SYNC_MAX_SECONDS = _env_float("ASR_SYNC_MAX_SECONDS", 300.0)
 # Wall-clock ceiling per sync request: max(this, audio seconds x 1.0).
 ASR_SYNC_DEADLINE_S = _env_float("ASR_SYNC_DEADLINE_S", 10.0)
 ASR_JOB_CHUNK_DEADLINE_S = _env_float("ASR_JOB_CHUNK_DEADLINE_S", 90.0)
@@ -67,7 +74,7 @@ _LATIN = re.compile(r"[A-Za-zÀ-ỹ]+")
 def max_tokens_for(seconds: float, rate: float = ASR_TOKENS_PER_SEC,
                    base: int = ASR_TOKENS_BASE, cap: int = ASR_TOKENS_CAP) -> int:
     """Output-token budget for `seconds` of audio: min(cap, ceil(rate*s) + base)."""
-    s = seconds if (seconds == seconds and seconds > 0) else 0.0  # NaN/neg -> 0
+    s = seconds if seconds > 0 else 0.0  # NaN/neg -> 0
     return int(max(1, min(cap, math.ceil(rate * s) + base)))
 
 
@@ -80,13 +87,11 @@ def count_units(text: str) -> int:
 def audio_seconds(path: str, nbytes: int | None = None) -> float:
     """Duration read from the file header (never trust the client); falls back
     to a 16 kHz mono PCM_16 byte estimate when the header is unreadable."""
-    try:
+    with suppress(ImportError, ValueError, RuntimeError, OSError):
         import soundfile as sf
         info = sf.info(path)
         if info.samplerate > 0 and info.frames >= 0:
             return info.frames / info.samplerate
-    except Exception:  # noqa: BLE001
-        pass
     if nbytes is None:
         try:
             nbytes = os.path.getsize(path)
@@ -103,9 +108,36 @@ def audio_seconds(path: str, nbytes: int | None = None) -> float:
 _mlx_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx-asr")
 
 
-async def _on_mlx(fn, *args, **kwargs):
+def _submit_on_mlx(fn, *args, **kwargs):
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_mlx_executor, functools.partial(fn, *args, **kwargs))
+    return loop.run_in_executor(_mlx_executor, functools.partial(fn, *args, **kwargs))
+
+
+async def _on_mlx(fn, *args, **kwargs):
+    return await _submit_on_mlx(fn, *args, **kwargs)
+
+
+async def _run_inference(current_model, path, *, cancel, request=None, **kwargs):
+    """Keep file and slot ownership until the actual executor call has finished."""
+    future = _submit_on_mlx(_infer, current_model, path, cancel=cancel, **kwargs)
+    try:
+        if request is None:
+            return await asyncio.shield(future), False
+        result, gone = await _wait_or_disconnect(future, request, ASR_DISCONNECT_POLL_S)
+        if gone:
+            cancel.set()
+            result = await asyncio.shield(future)
+        return result, gone
+    finally:
+        # asyncio cancellation does not stop a running executor thread. Also
+        # tolerate repeated shutdown cancellations while a native file is open.
+        if not future.done():
+            cancel.set()
+            while not future.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({future})
+        if not future.cancelled():
+            future.exception()  # observe a late exception without masking cancellation
 
 
 def _load_model(repo: str):
@@ -162,6 +194,30 @@ if not os.environ.get("HF_ENDPOINT"):
 
 # --- job path / state helpers ----------------------------------------------
 
+def _ensure_jobs_dir():
+    if os.name == "nt" and sys.version_info[:2] < (3, 13):
+        # Windows support for restricted mkdir was backported to patched Python.
+        if sys.version_info[:3] < (3, 11, 10) or (3, 12, 0) <= sys.version_info[:3] < (3, 12, 4):
+            raise RuntimeError("Use Python 3.13+ on Windows for private job directories")
+    os.makedirs(JOBS_DIR, mode=0o700, exist_ok=True)
+
+
+def _private_file(path, mode):
+    return open(path, mode, opener=lambda name, flags: os.open(name, flags, 0o600))
+
+
+@contextmanager
+def _job_temp(job_id, suffix):
+    # Close before libsndfile/ffmpeg opens the file, including on Windows.
+    with tempfile.NamedTemporaryFile(dir=_job_dir(job_id), suffix=suffix, delete=False) as f:
+        path = f.name
+    try:
+        yield path
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(path)
+
+
 def _job_dir(job_id: str) -> str:
     return os.path.join(JOBS_DIR, job_id)
 
@@ -179,21 +235,23 @@ def _decoded_path(job_id: str) -> str:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _save_state(job_id: str, st: dict) -> None:
     """Atomic write: tmp + os.replace (POSIX rename) so a crash never leaves a
     half-written state.json."""
     path = _state_path(job_id)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
-    os.replace(tmp, path)
+    with _job_temp(job_id, ".tmp") as tmp:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+        os.replace(tmp, path)
 
 
 def _load_state(job_id: str) -> dict:
-    with open(_state_path(job_id), "r", encoding="utf-8") as f:
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+        raise ValueError("invalid job ID")
+    with open(_state_path(job_id), encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -228,13 +286,13 @@ async def _ffmpeg_decode(src: str, dst: str) -> None:
     # loop and starve every queued job. On timeout kill + raise -> job failed.
     try:
         _, err = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT)
-    except asyncio.TimeoutError:
-        try:
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        with suppress(ProcessLookupError):
             proc.kill()
-        except ProcessLookupError:
-            pass
-        await proc.wait()
-        raise RuntimeError(f"ffmpeg decode timed out after {FFMPEG_TIMEOUT:.0f}s")
+        await proc.communicate()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise RuntimeError(f"ffmpeg decode timed out after {FFMPEG_TIMEOUT:.0f}s") from exc
     if proc.returncode != 0:
         raise RuntimeError(
             f"ffmpeg decode failed: {err.decode(errors='replace')[:500]}"
@@ -264,7 +322,7 @@ def _write_chunk_wav(src: str, dst: str, frame_start: int, frame_count: int) -> 
 def _mark_failed(job_id: str, err: str) -> None:
     try:
         st = _load_state(job_id)
-    except Exception:
+    except (OSError, ValueError):
         return
     st["status"] = "failed"
     st["error"] = err
@@ -279,14 +337,29 @@ def _mark_failed(job_id: str, err: str) -> None:
         pass
 
 
+# Only the event loop mutates this registry. DELETE also leaves a durable
+# marker so cancellation survives a crash or an interrupted shutdown.
+_active_jobs: dict[str, threading.Event] = {}
+
+
 async def _process_job(job_id: str) -> None:
     global _queued, _busy
     st = _load_state(job_id)
-    if st.get("status") == "done":
+    if st.get("status") in ("done", "failed"):
         return
 
+    cancel = _active_jobs[job_id]
     decoded = _decoded_path(job_id)
     src = os.path.join(_job_dir(job_id), st["audio_filename"])
+
+    # Only publish a complete normalized file. Interrupted ffmpeg runs must
+    # never become the source of a shorter, apparently successful resumed job.
+    if not os.path.exists(decoded):
+        with _job_temp(job_id, ".wav") as staging:
+            await _ffmpeg_decode(src, staging)
+            os.replace(staging, decoded)
+    if cancel.is_set():
+        return
 
     # Decode + probe happen HERE (moved out of POST) so a slow decode of a long
     # recording can never make the client's POST request time out into an
@@ -294,8 +367,6 @@ async def _process_job(job_id: str) -> None:
     # fills them in on first touch; GET tolerates the nulls (queued/processing).
     if st.get("total_frames") is None:
         # First real touch: normalise then probe duration metadata.
-        if not os.path.exists(decoded):
-            await _ffmpeg_decode(src, decoded)
         sr, ch, frames = _probe(decoded)
         if frames <= 0:
             raise RuntimeError("unreadable audio: zero-length")
@@ -309,11 +380,6 @@ async def _process_job(job_id: str) -> None:
         )
         st["updated_at"] = _now_iso()
         _save_state(job_id, st)
-    elif not os.path.exists(decoded):
-        # Resume after crash: metadata already known, only the normalised wav
-        # was lost -> re-decode (deterministic, frame count matches stored).
-        await _ffmpeg_decode(src, decoded)
-
     st["status"] = "processing"
     st["updated_at"] = _now_iso()
     _save_state(job_id, st)
@@ -327,20 +393,16 @@ async def _process_job(job_id: str) -> None:
 
     # Resume from processed_chunk_index; completed chunks are never recomputed.
     for i in range(st["processed_chunk_index"], st["total_chunks"]):
-        if os.path.exists(_cancel_path(job_id)):
-            _cleanup_job(job_id)
+        if cancel.is_set():
             return
 
         frame_start = i * chunk_frames
         offset = frame_start / sr
-        tmp = os.path.join(
-            tempfile.gettempdir(), f"asrjob_{job_id}_{i}.wav"
-        )
-        _write_chunk_wav(decoded, tmp, frame_start, chunk_frames)
         chunk_s = min(chunk_frames, max(0, st["total_frames"] - frame_start)) / sr
         mt = max_tokens_for(chunk_s, rate=ASR_JOB_TOKENS_PER_SEC)
 
-        try:
+        with _job_temp(job_id, ".wav") as tmp:
+            _write_chunk_wav(decoded, tmp, frame_start, chunk_frames)
             current_model = model
             if current_model is None:
                 raise RuntimeError("model not loaded")
@@ -355,19 +417,26 @@ async def _process_job(job_id: str) -> None:
             try:
                 _busy += 1
                 t_i = time.monotonic()
-                result = await _on_mlx(_infer, current_model, tmp, max_tokens=mt,
-                                       deadline_s=ASR_JOB_CHUNK_DEADLINE_S, cancel=None,
-                                       system_prompt=system_prompt)
+                if cancel.is_set():
+                    return
+                result, _ = await _run_inference(
+                    current_model, tmp, max_tokens=mt, cancel=cancel,
+                    deadline_s=ASR_JOB_CHUNK_DEADLINE_S, system_prompt=system_prompt)
                 _log_infer("job", audio_s=chunk_s, max_tokens=mt, r=result,
                            queue_s=t_i - t_q, infer_s=time.monotonic() - t_i)
             finally:
                 _busy -= 1
                 inference_semaphore.release()
-        finally:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+
+        # No await between this check and the atomic checkpoint. Never merge
+        # partial windows or charge the entire chunk on an interrupted decode.
+        if cancel.is_set() or os.path.exists(_cancel_path(job_id)):
+            return
+        if result.stopped == "max_tokens" and _backend is mlx_backend:
+            # Legacy MLX jobs deliver capped output. Make truncation observable.
+            st.setdefault("truncated_chunks", []).append(i)
+        elif result.stopped != "eos":
+            raise RuntimeError(f"incomplete chunk {i}: {result.stopped}")
 
         # Generic merge: add the chunk offset to every returned segment.
         # (MLX returns a single coarse [0, chunk_dur] segment; adding the
@@ -393,6 +462,8 @@ async def _process_job(job_id: str) -> None:
         st["updated_at"] = _now_iso()
         _save_state(job_id, st)  # per-chunk atomic checkpoint
 
+    if cancel.is_set() or os.path.exists(_cancel_path(job_id)):
+        return
     st["status"] = "done"
     st["progress"] = 1.0
     st["processed_seconds"] = st["total_seconds"]
@@ -415,14 +486,17 @@ async def _worker_loop() -> None:
     global _last_cleanup_ts
     while True:
         job_id = await job_queue.get()
+        _active_jobs[job_id] = threading.Event()
         try:
-            if os.path.exists(_cancel_path(job_id)):
-                _cleanup_job(job_id)
-            else:
+            if not os.path.exists(_cancel_path(job_id)):
                 await _process_job(job_id)
         except Exception as e:  # noqa: BLE001
-            _mark_failed(job_id, repr(e))
+            if not os.path.exists(_cancel_path(job_id)):
+                _mark_failed(job_id, repr(e))
         finally:
+            _active_jobs.pop(job_id)
+            if os.path.exists(_cancel_path(job_id)):
+                _cleanup_job(job_id)
             job_queue.task_done()
         # Opportunistic daily purge (LaunchAgent may run for weeks without a
         # restart, and startup-only cleanup would let done/failed jobs pile up).
@@ -430,8 +504,8 @@ async def _worker_loop() -> None:
             _last_cleanup_ts = time.time()
             try:
                 _cleanup_expired()
-            except Exception:  # noqa: BLE001
-                pass
+            except OSError as exc:
+                print(f"[LocalASR] Cleanup failed: {exc}")
 
 
 def _cleanup_expired() -> None:
@@ -439,17 +513,19 @@ def _cleanup_expired() -> None:
     for job_id in _scan_job_ids():
         try:
             st = _load_state(job_id)
-        except Exception:
+        except (OSError, ValueError):
+            print(f"[LocalASR] Cannot read job {job_id}")
             continue
-        if st.get("status") in ("done", "failed"):
-            if os.path.getmtime(_state_path(job_id)) < cutoff:
-                _cleanup_job(job_id)
+        if st.get("status") in ("done", "failed") and os.path.getmtime(_state_path(job_id)) < cutoff:
+            _cleanup_job(job_id)
     # Sweep orphan dirs with no state.json at all (crash between makedirs and
     # the first _save_state). _scan_job_ids requires state.json, so these would
     # otherwise never be scanned nor cleaned -> permanent leak. Age-gated by the
     # same retention cutoff so an in-flight POST is never clobbered.
     if os.path.isdir(JOBS_DIR):
         for d in os.listdir(JOBS_DIR):
+            if not re.fullmatch(r"[0-9a-f]{32}", d):
+                continue
             jd = _job_dir(d)
             if os.path.isdir(jd) and not os.path.exists(_state_path(d)):
                 try:
@@ -463,9 +539,20 @@ def _requeue_interrupted() -> None:
     for job_id in _scan_job_ids():
         try:
             st = _load_state(job_id)
-        except Exception:
+        except (OSError, ValueError):
+            print(f"[LocalASR] Cannot read job {job_id}")
             continue
-        if st.get("status") in ("queued", "processing"):
+        if os.path.exists(_cancel_path(job_id)):
+            _cleanup_job(job_id)
+        elif st.get("status") in ("queued", "processing"):
+            if "model_key" not in st:
+                # Schema v1 predates provider tracking. Keep legacy recovery
+                # possible, recording the chosen engine for future resumes.
+                print(f"[LocalASR] WARNING: legacy job {job_id} has no model identity")
+                st.update(engine=_backend.engine, model_key=_model_key)
+            elif st.get("engine") != _backend.engine or st["model_key"] != _model_key:
+                _mark_failed(job_id, "ASR backend/model changed. Resubmit the original audio.")
+                continue
             st["status"] = "queued"
             st["updated_at"] = _now_iso()
             _save_state(job_id, st)
@@ -474,7 +561,7 @@ def _requeue_interrupted() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global model, _backend, _guard_ok, inference_semaphore, job_queue
+    global model, _backend, _guard_ok, inference_semaphore, job_queue, _model_key
     # Bind loop-scoped primitives to this server's loop (tests start several).
     inference_semaphore = asyncio.Semaphore(1)
     job_queue = asyncio.Queue()
@@ -483,6 +570,7 @@ async def lifespan(app: FastAPI):
     repo = os.getenv(_backend.model_env, _backend.default_repo)
     print(f"[LocalASR] Loading {_backend.engine} model: {repo}")
     model = await _on_mlx(_load_model, repo)
+    _model_key = hashlib.sha256(repo.encode()).hexdigest()
     missing = _check_guard_features(model) if _backend is mlx_backend else []
     _guard_ok = not missing
     if missing:
@@ -497,7 +585,7 @@ async def lifespan(app: FastAPI):
 
     # Async-job worker: only active while jobs exist; idle cost = one suspended
     # `await queue.get()`. Recover crash orphans + purge expired before start.
-    os.makedirs(JOBS_DIR, exist_ok=True)
+    _ensure_jobs_dir()
     if not shutil.which(FFMPEG_BIN) and not os.path.isfile(FFMPEG_BIN):
         print(f"[LocalASR] WARNING: ffmpeg not found at '{FFMPEG_BIN}' — "
               f"async jobs will fail")
@@ -509,15 +597,14 @@ async def lifespan(app: FastAPI):
     print(f"[LocalASR] Async-job worker started (JOBS_DIR={JOBS_DIR}, "
           f"chunk={JOB_CHUNK_SECONDS}s)")
 
-    yield
-
-    worker_task.cancel()
     try:
-        await worker_task
-    except (asyncio.CancelledError, Exception):
-        pass
-    model = None
-    print("[LocalASR] Model unloaded")
+        yield
+    finally:
+        worker_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker_task
+        model = None
+        print("[LocalASR] Model unloaded")
 
 
 app = FastAPI(title="Local ASR Service", lifespan=lifespan)
@@ -537,7 +624,7 @@ async def _wait_or_disconnect(fut, request: Request | None, poll_s: float):
 @app.post("/v1/audio/transcriptions")
 async def transcribe(
     request: Request,
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     model_name: str = Form("Qwen3-ASR-1.7B", alias="model"),
     context: str | None = Form(None),
     prompt: str | None = Form(None),
@@ -558,7 +645,13 @@ async def transcribe(
     # Prefer `context`; fall back to OpenAI-style `prompt`. Empty/whitespace -> None.
     system_prompt = (context or prompt or "").strip() or None
 
-    audio_bytes = await file.read()
+    too_long = {"error": "Sync limit exceeded. Use /v1/jobs for long recordings."}
+    if _backend is mlx_backend:
+        audio_bytes = await file.read()
+    else:
+        audio_bytes = await file.read(ASR_SYNC_MAX_BYTES + 1)
+        if len(audio_bytes) > ASR_SYNC_MAX_BYTES:
+            return JSONResponse(status_code=413, content=too_long)
 
     suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -578,6 +671,8 @@ async def transcribe(
             secs = audio_seconds(tmp_path, len(audio_bytes))
         else:
             secs = pcm_seconds(tmp_path)
+            if secs > ASR_SYNC_MAX_SECONDS:
+                return JSONResponse(status_code=413, content=too_long)
         mt = max_tokens_for(secs)
         deadline = max(ASR_SYNC_DEADLINE_S, secs * 1.0)
         cancel = threading.Event()
@@ -586,39 +681,31 @@ async def transcribe(
         # soon as the client is gone (bridge 5 s / 10 s timeouts).
         t_q = time.monotonic()
         _queued += 1
+        acq = asyncio.create_task(inference_semaphore.acquire())
         try:
-            acq = asyncio.ensure_future(inference_semaphore.acquire())
             _, gone = await _wait_or_disconnect(acq, request, ASR_DISCONNECT_POLL_S)
             if not gone and request is not None and await request.is_disconnected():
                 # The slot freed up before the next disconnect poll, but the client
                 # already left (review R1-02): give the slot back, do not infer.
                 gone = True
             if gone:
-                if not acq.cancel():
-                    # acquired (between the poll and the cancel, or just above): give it back
-                    if not acq.cancelled() and acq.exception() is None:
-                        inference_semaphore.release()
                 _log_infer("sync", audio_s=secs, max_tokens=mt, r=None,
                            queue_s=time.monotonic() - t_q, infer_s=0.0, stopped="dropped")
                 return JSONResponse(status_code=499, content={"error": "client disconnected"})
             acquired = True
         finally:
             _queued -= 1
+            if not acquired:
+                acq.cancel()
+                if acq.done() and not acq.cancelled() and acq.exception() is None:
+                    inference_semaphore.release()
 
         _busy += 1
         t_i = time.monotonic()
         try:
-            fut = asyncio.ensure_future(_on_mlx(
-                _infer, current_model, tmp_path, max_tokens=mt, deadline_s=deadline,
-                cancel=cancel, system_prompt=system_prompt))
-            try:
-                result, gone = await _wait_or_disconnect(fut, request, ASR_DISCONNECT_POLL_S)
-            except asyncio.CancelledError:
-                cancel.set()  # handler cancelled (shutdown): stop the decode too
-                raise
-            if gone:
-                cancel.set()  # decode stops at the next token
-                result = await fut  # keep the slot until the MLX thread is free
+            result, gone = await _run_inference(
+                current_model, tmp_path, max_tokens=mt, deadline_s=deadline,
+                cancel=cancel, system_prompt=system_prompt, request=request)
         finally:
             _busy -= 1
         _log_infer("sync", audio_s=secs, max_tokens=mt, r=result,
@@ -646,10 +733,10 @@ async def transcribe(
             })
     except InvalidAudio as exc:
         return JSONResponse(status_code=400, content={"error": str(exc)})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - provider exceptions map to HTTP 500
         return JSONResponse(
             status_code=500,
-            content={"error": f"Transcription failed: {str(e)}"},
+            content={"error": f"Transcription failed: {e!s}"},
         )
     finally:
         if acquired:
@@ -688,7 +775,7 @@ async def health():
 
 @app.post("/v1/jobs")
 async def create_job(
-    file: UploadFile = File(...),
+    file: Annotated[UploadFile, File()],
     model_name: str = Form("Qwen3-ASR-1.7B", alias="model"),
     context: str | None = Form(None),
     prompt: str | None = Form(None),
@@ -712,14 +799,14 @@ async def create_job(
 
     job_id = uuid.uuid4().hex
     jd = _job_dir(job_id)
-    os.makedirs(jd, exist_ok=True)
+    os.mkdir(jd, mode=0o700)
 
     ext = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
     audio_filename = "audio" + ext
     audio_path = os.path.join(jd, audio_filename)
     size = 0
     try:
-        with open(audio_path, "wb") as out:
+        with _private_file(audio_path, "xb") as out:
             while True:
                 buf = await file.read(1024 * 1024)
                 if not buf:
@@ -732,6 +819,9 @@ async def create_job(
                         status_code=413, content={"error": "audio too large"}
                     )
                 out.write(buf)
+    except asyncio.CancelledError:
+        _cleanup_job(job_id)
+        raise
     except Exception as e:  # noqa: BLE001
         _cleanup_job(job_id)
         return JSONResponse(
@@ -746,6 +836,8 @@ async def create_job(
         "job_id": job_id,
         "status": "queued",
         "model": model_name,
+        "engine": _backend.engine,
+        "model_key": _model_key,
         "context": context.strip() if (context and context.strip()) else None,
         "prompt": prompt.strip() if (prompt and prompt.strip()) else None,
         "audio_filename": audio_filename,
@@ -785,7 +877,7 @@ async def get_job(job_id: str):
     """Poll job status + collect partial/full results (full state.json)."""
     try:
         st = _load_state(job_id)
-    except Exception:
+    except (OSError, ValueError):
         return JSONResponse(status_code=404, content={"error": "unknown job"})
     return st
 
@@ -794,13 +886,14 @@ async def get_job(job_id: str):
 async def delete_job(job_id: str):
     """Delete a finished/queued job, or cancel one in progress."""
     try:
-        st = _load_state(job_id)
-    except Exception:
+        _load_state(job_id)
+    except (OSError, ValueError):
         return JSONResponse(status_code=404, content={"error": "unknown job"})
-    if st.get("status") == "processing":
-        # Signal cancel; worker aborts + cleans at the next chunk boundary.
-        with open(_cancel_path(job_id), "w"):
+    if job_id in _active_jobs:
+        # The worker also owns the input during initial ffmpeg normalization.
+        with _private_file(_cancel_path(job_id), "wb"):
             pass
+        _active_jobs[job_id].set()
         return {"deleted": True, "was_processing": True}
     _cleanup_job(job_id)
     return {"deleted": True}

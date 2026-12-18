@@ -4,6 +4,7 @@ Most tests use a fake model (no GPU): it mimics the mlx-audio 0.5.1 Qwen3-ASR
 surface the server uses (stream_generate / _tokenizer / extract_language /
 sample_rate) and records which thread loaded and ran it.
 """
+import importlib
 import os
 import shutil
 import socket
@@ -19,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SERVICE = os.path.dirname(HERE)
 sys.path.insert(0, SERVICE)
 
-import server  # noqa: E402
+server = importlib.import_module("server")
 
 
 def pytest_configure(config):

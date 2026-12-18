@@ -31,6 +31,9 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
         while audio.tell() < audio.frames and total < max_tokens and not stop():
             offset = audio.tell() / audio.samplerate
             samples = audio.read(16000 * 15, dtype="float32")
+            # Only exact digital silence. Preserve quiet speech and offsets.
+            if not samples.any():
+                continue
             limit = min(216, max_tokens - total)
             stream, _ = model.transcribe(
                 samples, initial_prompt=system_prompt, max_new_tokens=limit,

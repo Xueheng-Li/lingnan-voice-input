@@ -96,13 +96,36 @@ def cpu(monkeypatch):
     return loader, model
 
 
-def test_cpu_http_errors_and_recovery(cpu, wav):
+@pytest.fixture
+def quiet_wav(tmp_path):
+    def make(seconds, leading_silence=0):
+        samples = np.ones(seconds * 16000, dtype=np.int16)
+        samples[:leading_silence * 16000] = 0
+        path = tmp_path / "quiet.wav"
+        sf.write(path, samples, 16000)
+        return str(path)
+
+    return make
+
+
+def test_cpu_skips_only_digital_silence(cpu, wav, quiet_wav):
+    with TestClient(server.app) as client:
+        out = upload(client, wav(15), context="岭南").json()
+        assert out["text"] == "" and out["segments"] == []
+        assert out["generation_tokens"] == 0 and out["stopped"] == "eos"
+        cpu[1].transcribe.assert_not_called()
+        out = upload(client, quiet_wav(16, leading_silence=15)).json()
+        assert out["segments"] == [{"start": 15, "end": 16, "text": "岭南"}]
+        cpu[1].transcribe.assert_called_once()
+
+
+def test_cpu_http_errors_and_recovery(cpu, quiet_wav):
     loader, model = cpu
     with TestClient(server.app) as client:
         loader.assert_called_once_with("tiny", device="cpu", compute_type="int8")
         assert client.get("/health").json()["engine"] == "faster-whisper"
         assert client.get("/v1/models").json()["data"][0]["id"] == "faster-whisper-tiny"
-        path = wav(1)
+        path = quiet_wav(1)
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(model.transcribe, "side_effect", RuntimeError("decode failed"))
             assert upload(client, path).status_code == 500
@@ -128,9 +151,9 @@ def test_invalid_audio_never_inferred(cpu, frames, channels, sr, subtype):
         cpu[1].transcribe.assert_not_called()
 
 
-def test_cpu_windows_share_budget(cpu, wav):
+def test_cpu_windows_share_budget(cpu, quiet_wav):
     _, model = cpu
-    result = cpu_backend.infer(model, wav(45), max_tokens=4, deadline_s=10,
+    result = cpu_backend.infer(model, quiet_wav(45), max_tokens=4, deadline_s=10,
                                cancel=None, system_prompt="岭南")
     assert result.generation_tokens == 4 and result.stopped == "max_tokens"
     assert [s["start"] for s in result.segments] == [0, 15]
@@ -148,13 +171,13 @@ def test_cpu_early_stop(cpu, wav, reason):
     cpu[1].transcribe.assert_not_called()
 
 
-def test_cpu_job_chunk_offsets_and_prompt(cpu, wav, wav_decoder, monkeypatch):
+def test_cpu_job_chunk_offsets_and_prompt(cpu, quiet_wav, wav_decoder, monkeypatch):
     monkeypatch.setattr(server, "JOB_CHUNK_SECONDS", 1)
     with TestClient(server.app) as client:
-        job = upload(client, wav(2), "/v1/jobs", context=" 广州 ", prompt="ignored").json()
+        job = upload(client, quiet_wav(2), "/v1/jobs", context=" 广州 ", prompt="ignored").json()
         assert job["status"] == "queued" and job["total_seconds"] is None
         url = "/v1/jobs/" + job["job_id"]
-        for _ in range(100):
+        for _ in range(500):
             state = client.get(url).json()
             if state["status"] in ("done", "failed"):
                 break
@@ -235,3 +258,23 @@ def test_transformers_stopping_criterion(gpu, wav, reason, monkeypatch):
     out = transformers_backend.infer((processor, model), wav(1), max_tokens=37,
                                      deadline_s=10, cancel=ev, system_prompt=None)
     assert out.stopped == reason and out.generation_tokens == 1
+
+
+@pytest.mark.parametrize("setting", ["ASR_SYNC_MAX_SECONDS", "ASR_SYNC_MAX_BYTES"])
+def test_sync_limits_redirect_long_audio(cpu, monkeypatch, setting, wav):
+    monkeypatch.setattr(server, setting, 1)
+    with TestClient(server.app) as client:
+        response = upload(client, wav(2))
+        assert response.status_code == 413 and "/v1/jobs" in response.json()["error"]
+        cpu[1].transcribe.assert_not_called()
+
+
+def test_gpu_cancel_before_preprocessing(gpu, wav):
+    _, processor, model = gpu
+    cancel = threading.Event()
+    cancel.set()
+    result = transformers_backend.infer((processor, model), wav(1), max_tokens=37,
+                                        deadline_s=10, cancel=cancel, system_prompt=None)
+    assert result.stopped == "cancelled"
+    processor.apply_transcription_request.assert_not_called()
+    model.generate.assert_not_called()
