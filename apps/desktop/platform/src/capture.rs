@@ -80,6 +80,27 @@ fn alsa_capture(ts: cpal::InputStreamTimestamp) -> cpal::StreamInstant {
     ts.capture
 }
 
+// WASAPI GetBuffer timestamps are QPC-based. CPAL 0.17 samples the
+// audio clock for callback time, which may still be zero or one device
+// period behind. Read QPC directly without changing any capture times.
+#[cfg(windows)]
+fn wasapi_delay(capture: cpal::StreamInstant) -> Option<Duration> {
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+    let (mut frequency, mut ticks) = (0, 0);
+    // SAFETY: both output pointers refer to live writable i64 values.
+    if unsafe { QueryPerformanceFrequency(&mut frequency) } == 0
+        || frequency <= 0
+        || unsafe { QueryPerformanceCounter(&mut ticks) } == 0
+        || ticks < 0
+    {
+        return None;
+    }
+    let nanos = (i128::from(ticks % frequency) * 1_000_000_000 / i128::from(frequency)) as u32;
+    cpal::StreamInstant::new(ticks / frequency, nanos).duration_since(&capture)
+}
+
 fn open<T: SizedSample + Send + Copy + 'static>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -100,12 +121,12 @@ where
             let capture = alsa_capture(timestamp);
             #[cfg(not(target_os = "linux"))]
             let capture = timestamp.capture;
+            #[cfg(windows)]
+            let delay = wasapi_delay(capture);
+            #[cfg(not(windows))]
+            let delay = timestamp.callback.duration_since(&capture);
             let received = Instant::now();
-            let Some(at) = timestamp
-                .callback
-                .duration_since(&capture)
-                .and_then(|delay| received.checked_sub(delay))
-            else {
+            let Some(at) = delay.and_then(|delay| received.checked_sub(delay)) else {
                 lost.fail();
                 return;
             };
