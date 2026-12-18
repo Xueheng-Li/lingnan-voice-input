@@ -296,10 +296,14 @@ fn terminal_status_preserves_uncertain_warning_before_partial_success_and_failur
     assert_eq!(tone(&t, true), Tone::Error);
 }
 
-// Only the committed Linux session can publish its recovery card. Keep
+// Publish once on stop or failure, never on explicit cancellation. Keep
 // display text separate from Transcript's privacy-filtered clipboard text.
 #[derive(Default)]
 struct SessionCard {
+    // Completed ASR replies may still be waiting behind a slower segment
+    // in Ordered when capture aborts. Keep them recoverable in speech order.
+    waiting: std::collections::BTreeMap<u64, String>,
+    next: u64,
     text: String,
     reason: Option<Reason>,
     inserted: bool,
@@ -322,7 +326,13 @@ impl SessionCard {
             self.inserted = true
         }
     }
-    fn finish(self) -> Option<Card> {
+    fn finish(mut self) -> Option<Card> {
+        if !self.waiting.is_empty() {
+            self.reason = Some(Reason::Incomplete);
+            for text in self.waiting.into_values() {
+                self.text.push_str(&text)
+            }
+        }
         Some(Card {
             text: self.text,
             reason: self.reason?,
@@ -470,6 +480,37 @@ pub async fn run(
     seconds: Option<u64>,
 ) -> Result<bool> {
     let (id, triple) = start_request;
+    let mut recovery = SessionCard::default();
+    let outcome = run_inner(
+        (id, triple, &mut recovery),
+        cfg,
+        primary,
+        fallback,
+        ui,
+        rx,
+        seconds,
+    )
+    .await;
+    if outcome.is_err()
+        && !ui.stdout
+        && !ui.fence.quitting()
+        && (ui.fence.valid(id) || ui.fence.fault(id).is_some() || rx.is_closed())
+        && let Some(mut card) = recovery.finish()
+    {
+        card.reason = Reason::Incomplete;
+        ui.add_card(card, false);
+    }
+    outcome
+}
+async fn run_inner(
+    (id, triple, recovery): (u64, bool, &mut SessionCard),
+    cfg: &Config,
+    primary: &Asr,
+    fallback: Option<&Asr>,
+    ui: &mut Ui,
+    rx: &mut Receiver<Event>,
+    seconds: Option<u64>,
+) -> Result<bool> {
     let fence = ui.fence.clone();
     ensure!(
         seconds.is_none() || ui.stdout,
@@ -484,7 +525,6 @@ pub async fn run(
     if cfg!(target_os = "linux") {
         settings.send = false;
     }
-    let mut recovery = SessionCard::default();
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
@@ -720,6 +760,9 @@ pub async fn run(
                 };
                 if let Ok(text) | Err(Failure::Incomplete(text)) = &result {
                     text_bytes = super::text_budget(text_bytes, text.len())?;
+                    if cfg!(target_os = "linux") && !ui.stdout && !text.is_empty() {
+                        recovery.waiting.insert(key.number, text.clone());
+                    }
                 }
                 ready.extend(ordered.submit(key, (target, result)));
             }
@@ -808,6 +851,10 @@ pub async fn run(
             if !fence.valid(id) || rx.is_closed() {
                 break;
             }
+            if cfg!(target_os = "linux") && !ui.stdout {
+                recovery.waiting.remove(&recovery.next);
+                recovery.next += 1;
+            }
             let text = match result {
                 Ok(text) => text,
                 Err(e) => {
@@ -876,7 +923,7 @@ pub async fn run(
         ui.clipboard.write(s).is_ok()
     }) {
         eprintln!("【{status}】\r");
-        if let Some(card) = recovery.finish() {
+        if let Some(card) = std::mem::take(recovery).finish() {
             ui.add_card(card, copied);
         }
         ui.show(Message::State(face));
@@ -951,6 +998,17 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn preserve_out_of_order_results_when_an_earlier_segment_is_lost() {
+        let mut card = SessionCard::default();
+        card.record("甲", None);
+        card.waiting.insert(3, "丁".into());
+        card.waiting.insert(2, "丙".into());
+        let card = card.finish().unwrap();
+        assert_eq!(card.text, "甲丙丁");
+        assert_eq!(card.reason, Reason::Incomplete);
+        assert!(card.possible_prefix);
     }
     #[test]
     fn silent_delivery_and_mixed_session_recovery() {
@@ -1450,6 +1508,86 @@ mod tests {
             .unwrap();
         assert_eq!(reply, Err(Failure::Invalid));
         assert!(!f.commit(1));
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn audio_error_recovers_transcribed_segments_once_but_cancel_discards() {
+        fn mock(
+            id: u64,
+            f: Fence,
+            _: Settings,
+            uid: Option<String>,
+            _: bool,
+        ) -> Receiver<Result<Audio>> {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                tx.send(Ok(Audio::Ready("mock".into()))).await.unwrap();
+                for _ in 0..2 {
+                    tx.send(Ok(Audio::Segment(vec![0; 44], Err(Reason::Unknown), false)))
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                if uid.is_some() {
+                    f.cancel(id)
+                }
+                let _ = tx.send(Err(anyhow::anyhow!("音频断流"))).await;
+            });
+            rx
+        }
+        for cancel in [false, true] {
+            let (events, mut rx, fence) = channel();
+            let _tray = events.attach(lingnan_platform::desktop::Surface::Tray);
+            let mut ui = Ui {
+                gui: None,
+                capture: mock,
+                recover_local: false,
+                fence: fence.clone(),
+                stdout: false,
+                status: tokio::sync::watch::channel(String::new()).0,
+                clipboard: Clipboard::default(),
+                cards: Cards::default(),
+            };
+            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = Asr::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+            let reply = tokio::spawn(async move {
+                for _ in 0..2 {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let (mut socket, _) = server.accept().await.unwrap();
+                    let mut buf = [0; 32768];
+                    let mut len = 0;
+                    loop {
+                        let n = socket.read(&mut buf[len..]).await.unwrap();
+                        assert!(n > 0);
+                        len += n;
+                        if buf[..len].ends_with(b"--\r\n") {
+                            break;
+                        }
+                    }
+                    let json = r#"{"text":"测试。"}"#;
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{json}",json.len()).as_bytes()).await.unwrap();
+                }
+            });
+            let cfg = Config {
+                input_uid: cancel.then(|| "cancel".to_owned()),
+                ..Default::default()
+            };
+            events.emit(Event::Toggle);
+            let res = run((1, false), &cfg, &api, None, &mut ui, &mut rx, None).await;
+            tokio::time::timeout(Duration::from_secs(1), reply)
+                .await
+                .unwrap()
+                .unwrap();
+            ui.cards.reopen(0);
+            if cancel {
+                assert!(ui.cards.batch.is_empty())
+            } else {
+                assert!(res.is_err());
+                assert_eq!(ui.cards.batch.len(), 1);
+                assert_eq!(ui.cards.batch[0].reason, Reason::Incomplete);
+                assert_eq!(ui.cards.combined(), "测试。测试。");
+            }
+        }
     }
     #[tokio::test]
     async fn hanging_tail_expires_and_next_session_starts() {

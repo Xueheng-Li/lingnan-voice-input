@@ -12,13 +12,17 @@ use x11rb::{
 
 mod clipboard;
 mod focus;
+#[cfg(test)]
+mod gtk;
+mod seat;
+pub(crate) use clipboard::write_wayland;
 pub mod remote;
 use lingnan_core::insertion::{Attempt, Target, check};
 
 pub struct Native;
 impl Desktop for Native {
     fn target(&self) -> Bound {
-        let generation = focus::snapshot()?;
+        let (generation, pid) = focus::snapshot()?;
         // Wayland has no global window handle. Bind to the grant generation
         // and observed focus epoch. Epoch zero supports copy only.
         let window = if wayland() {
@@ -31,10 +35,13 @@ impl Desktop for Native {
                 .reply()
                 .map_err(|_| Reason::Unknown)?
                 .focus;
-            if xid > 1 { xid as usize } else { 0 }
+            if xid <= 1 || x11_pid(&c, xid) != Some(pid) {
+                return Err(Reason::Unknown);
+            }
+            xid as usize
         };
         Ok(Target {
-            pid: 0,
+            pid,
             window,
             focus: generation,
         })
@@ -50,15 +57,25 @@ impl Desktop for Native {
                 return Err(Reason::Unsupported);
             }
             let current = || valid() && self.target() == b;
-            let result = clipboard::transaction(text, &current, |guard| {
-                if wayland() {
-                    remote::paste(target.window, guard)
-                } else if guard() {
-                    paste_guarded(target.window as u32, guard).map_err(|_| Reason::Partial)
-                } else {
-                    Err(Reason::Changed)
-                }
-            });
+            let receipt = focus::arm(target.focus, text)?;
+            let result = clipboard::transaction(
+                text,
+                &current,
+                || receipt.confirmed(),
+                |guard| {
+                    receipt.begin();
+                    if wayland() {
+                        remote::paste(target.window, guard)
+                    } else if guard() {
+                        paste_guarded(target.window as u32, guard).map_err(|_| Reason::Partial)
+                    } else {
+                        Err(Reason::Changed)
+                    }
+                },
+            );
+            if result == Err(Reason::Partial) {
+                focus::unconfirmed();
+            }
             dispatched = result.is_ok() || result == Err(Reason::Partial);
             check(b, self.target())?;
             result.map(|()| target)
@@ -74,6 +91,25 @@ impl Desktop for Native {
     fn enter(&self, _: Bound) -> Bound {
         Err(Reason::Unsupported)
     }
+}
+fn x11_pid(c: &RustConnection, mut window: Window) -> Option<u32> {
+    let atom = c.intern_atom(true, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
+    for _ in 0..16 {
+        let prop = c
+            .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        if let Some(pid) = prop.value32().and_then(|mut words| words.next()) {
+            return Some(pid);
+        }
+        let parent = c.query_tree(window).ok()?.reply().ok()?;
+        if parent.parent == parent.root {
+            return None;
+        }
+        window = parent.parent;
+    }
+    None
 }
 fn session_is_wayland(session: Option<&str>, display: bool) -> bool {
     match session {
@@ -191,10 +227,10 @@ fn x11(tx: Events, key: char, display: Option<&str>) -> Result<()> {
                     eprintln!("部分锁定键状态下 Esc 冲突，请通过托盘或终端取消")
                 }
             } else {
-                escape.take();
                 for mask in grabbed.drain(..) {
                     c.ungrab_key(esc, root, mask)?.check()?
                 }
+                escape.take();
             }
         }
         match c.poll_for_event()? {
@@ -471,14 +507,23 @@ fn paste_on_isolated_display() -> Result<()> {
     c.map_window(w)?.check()?;
     c.set_input_focus(InputFocus::PARENT, w, 0u32)?.check()?;
     let bound = Native.target();
-    assert_eq!(bound.unwrap().window, w as usize);
+    // Raw X11 input focus without AT-SPI evidence cannot authorize a paste.
+    assert_eq!(bound, Err(Reason::Unknown));
     let mut clipboard = arboard::Clipboard::new()?;
     clipboard.set_html("<b>原文</b>", Some("原文"))?;
     assert!(Native.deliver(bound, "取消", &|| false).result.is_err());
     let ctrl = code(&c, 0xffe3)?;
     let v = code(&c, 0x76)?;
     for concurrent in [false, true] {
-        let worker = std::thread::spawn(move || Native.insert(bound, "新文字"));
+        let (ack, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            clipboard::transaction(
+                "新文字",
+                &|| true,
+                || rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+                |guard| paste_guarded(w, guard).map_err(|_| Reason::Partial),
+            )
+        });
         let until = Instant::now() + Duration::from_secs(2);
         let mut keys = vec![];
         while keys.len() < 4 && Instant::now() < until {
@@ -489,14 +534,20 @@ fn paste_on_isolated_display() -> Result<()> {
                         assert_eq!(clipboard.get_text()?, "新文字");
                         if concurrent {
                             clipboard.set_text("用户复制")?;
+                        } else {
+                            // A background client read the text first. Only the
+                            // later target acknowledgement permits restoration.
+                            std::thread::sleep(Duration::from_millis(500));
+                            assert_eq!(clipboard.get_text()?, "新文字");
                         }
+                        ack.send(())?;
                     }
                 }
                 Some(XEvent::KeyRelease(event)) => keys.push((event.detail, false)),
                 _ => std::thread::sleep(Duration::from_millis(3)),
             }
         }
-        assert_eq!(worker.join().unwrap(), bound);
+        assert_eq!(worker.join().unwrap(), Ok(()));
         assert_eq!(keys, [(ctrl, true), (v, true), (v, false), (ctrl, false)]);
         assert_eq!(
             clipboard.get_text()?,
@@ -507,7 +558,7 @@ fn paste_on_isolated_display() -> Result<()> {
         }
     }
     c.set_input_focus(InputFocus::NONE, 0u32, 0u32)?.check()?;
-    assert_eq!(Native.insert(bound, "焦点改变"), Err(Reason::Changed));
+    assert!(simulate_paste(w).is_err());
     assert_eq!(clipboard.get_text()?, "用户复制");
-    Ok(())
+    clipboard::targets_without_consumption()
 }

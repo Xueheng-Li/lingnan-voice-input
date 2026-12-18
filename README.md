@@ -305,7 +305,7 @@ CPU 后端默认使用 tiny。若在启动前设置了 `CPU_ASR_MODEL`（如 `sm
 
 如需运行本地 ASR 单元测试，在 `services/local-asr` 下执行 `uv pip install -r requirements-test.txt`，再运行 `uv run --no-project python -m pytest tests/ -v`。
 
-按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI，仅对可核验的原生 Edit 控件尝试自动输入，遇到 UIPI 提权窗口、密码框或输入法开启或状态不明时，在终端按 `c` 手动复制。Wayland 全局快捷键需 Portal 授权，X11 使用原生快捷键，两者均需手动复制粘贴。
+按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI，仅对可核验的原生 Edit 控件尝试自动输入，遇到 UIPI 提权窗口、密码框或输入法开启或状态不明时，在终端按 `c` 手动复制。Wayland 的全局热键和自动粘贴分别需要 GlobalShortcuts 和 RemoteDesktop 授权，可从托盘或设置申请自动上屏。X11 使用原生热键和 XTest。Linux 仅向经 AT-SPI 核验的普通文本框尝试粘贴。未获授权或无法核验时，停止听写后显示一张全文卡片。密码框和安全状态不明时仅能手动复制。
 
 ---
 

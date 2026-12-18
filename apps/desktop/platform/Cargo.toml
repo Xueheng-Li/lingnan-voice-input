@@ -17,7 +17,10 @@ futures-util = "0.3"
 ksni = "0.3"
 tempfile = "3"
 wl-clipboard-rs = "0.9.5"
-rustix = { version = "1", features = ["fs"] }
+wayland-client = "0.31"
+wayland-protocols = {version="0.32",features=["client","staging"]}
+wayland-protocols-wlr = {version="0.3",features=["client"]}
+rustix = { version = "1", features = ["fs","process"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 x11rb = {version="0.13",features=["xtest"]}
 

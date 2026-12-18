@@ -96,7 +96,7 @@ impl Mock {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
-        let deny = self.0.lock().unwrap().options.len() == 2;
+        let deny = self.0.lock().unwrap().options.len() == 3;
         let result = Dict::from([
             ("devices".into(), 1u32.into()),
             (
@@ -154,7 +154,6 @@ async fn isolated_keyboard_portal() -> Result<()> {
     };
     wait(Status::Ready).await;
     assert_eq!(fs::read_to_string(&path)?, "rotated");
-    let session = log.lock().unwrap().session.clone().unwrap();
     assert_eq!(
         log.lock().unwrap().options,
         [(1, 2, Some("original".to_owned()))]
@@ -174,6 +173,23 @@ async fn isolated_keyboard_portal() -> Result<()> {
     .await?;
     assert_eq!(cancelled, Err(Reason::Changed));
     assert_eq!(&log.lock().unwrap().keys[4..], [(29, 1), (29, 0)]);
+    c.release_name(NAME).await?;
+    wait(Status::Unavailable).await;
+    assert_eq!(epoch(), 0);
+    assert_eq!(load(&path).as_deref(), Some("rotated"));
+    let c = zbus::connection::Builder::session()?
+        .name(NAME)?
+        .serve_at(BASE, Mock(log.clone()))?
+        .build()
+        .await?;
+    wait(Status::Ready).await;
+    assert_ne!(epoch(), id);
+    assert_eq!(log.lock().unwrap().keys.len(), 6);
+    assert_eq!(
+        log.lock().unwrap().options[1],
+        (1, 2, Some("rotated".into()))
+    );
+    let session = log.lock().unwrap().session.clone().unwrap();
     c.emit_signal(
         None::<&str>,
         &session,
@@ -187,6 +203,8 @@ async fn isolated_keyboard_portal() -> Result<()> {
     authorize();
     wait(Status::Unavailable).await;
     assert!(!path.exists());
-    assert_eq!(log.lock().unwrap().options[1], (1, 2, None));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(log.lock().unwrap().options.len(), 3);
+    assert_eq!(log.lock().unwrap().options[2], (1, 2, None));
     Ok(())
 }

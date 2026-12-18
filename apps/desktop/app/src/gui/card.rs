@@ -34,7 +34,7 @@ fn header(item: &Card, n: usize) -> (String, String) {
         Reason::Incomplete => ("转写不完整，没有粘贴", "以下为残稿，请先核对内容"),
         _ => ("这段没有插入", item.message()),
     };
-    let detail = if item.possible_prefix {
+    let detail = if item.possible_prefix && !cfg!(target_os = "linux") {
         Reason::Partial.message()
     } else {
         detail
@@ -128,18 +128,20 @@ impl View {
         let Some(item) = self.cards.batch.last() else {
             return 160;
         };
-        let (title, detail) = if self.auto_copied {
+        let (title, detail) = if cfg!(target_os = "linux") && item.possible_prefix {
+            let reason = match item.reason {
+                Reason::Secure => "涉及安全输入，仅可手动复制",
+                Reason::Incomplete => "转写不完整，请核对残稿",
+                Reason::Elevated | Reason::Unknown => "安全状态不明，仅可手动复制",
+                _ if self.auto_copied => "已复制全文",
+                _ => "听写全文",
+            };
+            (reason.into(), "请核对已插入的部分，避免重复粘贴".into())
+        } else if self.auto_copied {
             (
                 "听写全文".into(),
-                if item.possible_prefix {
-                    "已复制，请核对已插入的部分后再粘贴"
-                } else {
-                    "已复制，可直接 Ctrl+V"
-                }
-                .into(),
+                "已复制，可直接 Ctrl+V，终端通常用 Ctrl+Shift+V".into(),
             )
-        } else if item.possible_prefix && cfg!(target_os = "linux") {
-            ("听写全文".into(), "请核对已插入的部分，避免重复粘贴".into())
         } else {
             header(item, n)
         };

@@ -9,15 +9,24 @@ use std::{
 use wl_clipboard_rs::watch::{ClipboardEvent, Watcher};
 use wl_clipboard_rs::{
     copy::{self, MimeSource, MimeType, Source},
-    paste::{self, ClipboardType::Regular, Seat::Unspecified},
+    paste::{self, ClipboardType::Regular, Seat::Specific},
 };
 use x11rb::wrapper::ConnectionExt as _;
 const LIMIT: usize = 16 * 1024 * 1024;
-const SETTLE: Duration = Duration::from_millis(300);
+// Only an acknowledgement from the bound text object permits restoration.
+fn delivered(result: Result<(), Reason>, confirmed: impl FnOnce() -> bool) -> Result<(), Reason> {
+    result?;
+    if confirmed() {
+        Ok(())
+    } else {
+        Err(Reason::Partial)
+    }
+}
 
 pub(super) fn transaction(
     text: &str,
     valid: &dyn Fn() -> bool,
+    confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -25,14 +34,12 @@ pub(super) fn transaction(
     if !valid() {
         return Err(Reason::Changed);
     }
-    if wayland() {
-        match types() {
-            Ok(mimes) => return wayland_transaction(mimes, text, valid, send),
-            // GNOME without data-control can use the XWayland clipboard
-            // bridge. Keyboard injection always stays on the Portal.
-            Err(paste::Error::MissingProtocol { .. }) => (),
-            Err(_) => return Err(Reason::Unsupported),
-        }
+    // A compositor lacking data-control can use its XWayland bridge,
+    // after checking that the session has exactly one seat.
+    if wayland()
+        && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)?
+    {
+        return wayland_transaction(seat, text, valid, confirmed, send);
     }
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
@@ -42,26 +49,34 @@ pub(super) fn transaction(
     let current = || valid() && x.owns();
     // Serve requests while the portal is processing NotifyKeyboardKeycode.
     let done = std::sync::atomic::AtomicBool::new(false);
-    let (result, read) = thread::scope(|scope| {
-        let worker = scope.spawn(|| x.serve(Some((text, &done))).unwrap_or(false));
-        let result = send(&current);
+    let result = thread::scope(|scope| {
+        let worker = scope.spawn(|| x.serve(Some(text), Some(&done)));
+        let result = delivered(send(&current), confirmed);
         done.store(true, std::sync::atomic::Ordering::Release);
-        (result, worker.join().unwrap_or(false))
+        let _ = worker.join();
+        result
     });
-    if x.owns() && !x.saved.is_empty() {
+    let keep = (result == Err(Reason::Partial)).then(|| text.to_owned());
+    if x.owns() && (keep.is_some() || !x.saved.is_empty()) {
         thread::spawn(move || {
-            let _ = x.serve(None);
+            let _ = x.serve(keep.as_deref(), None);
         });
     }
-    result?;
-    if !read {
-        return Err(Reason::Partial);
-    }
-    Ok(())
+    result
 }
 
-fn types() -> Result<Vec<String>, paste::Error> {
-    match paste::get_mime_types_ordered(Regular, Unspecified) {
+pub(crate) fn write_wayland(text: &str) -> Result<bool> {
+    let Some(seat) = seat::Seat::open()? else {
+        return Ok(false);
+    };
+    let mut options = copy::Options::new();
+    options.seat(copy::Seat::Specific(seat.name));
+    options.copy(Source::Bytes(text.as_bytes().into()), MimeType::Text)?;
+    Ok(true)
+}
+
+fn types(name: &str) -> Result<Vec<String>, paste::Error> {
+    match paste::get_mime_types_ordered(Regular, Specific(name)) {
         Err(paste::Error::ClipboardEmpty) => Ok(vec![]),
         other => other,
     }
@@ -72,7 +87,7 @@ fn source(mime_type: MimeType, bytes: Vec<u8>) -> MimeSource {
         source: Source::Bytes(bytes.into_boxed_slice()),
     }
 }
-fn snapshot(mimes: &[String]) -> Result<Vec<MimeSource>> {
+fn snapshot(name: &str, mimes: &[String]) -> Result<Vec<MimeSource>> {
     ensure!(mimes.len() <= 64, "剪贴板格式过多");
     let mut budget = LIMIT;
     let mut saved = Vec::new();
@@ -81,7 +96,7 @@ fn snapshot(mimes: &[String]) -> Result<Vec<MimeSource>> {
     }
     // Read a single offer. Independent lookups can combine unrelated
     // selections if the user copies while another client is serving data.
-    let mut watcher = Watcher::new(Regular.into(), Unspecified)?;
+    let mut watcher = Watcher::new(Regular.into(), Specific(name))?;
     let Some(ClipboardEvent::Changed {
         mime_types,
         mut offer,
@@ -118,12 +133,14 @@ fn snapshot(mimes: &[String]) -> Result<Vec<MimeSource>> {
     Ok(saved)
 }
 fn wayland_transaction(
-    mimes: Vec<String>,
+    mut seat: seat::Seat,
     text: &str,
     valid: &dyn Fn() -> bool,
+    confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
-    let saved = snapshot(&mimes).map_err(|_| Reason::Unsupported)?;
+    let mimes = types(&seat.name).map_err(|_| Reason::Unsupported)?;
+    let saved = snapshot(&seat.name, &mimes).map_err(|_| Reason::Unsupported)?;
     let marker = format!(
         "application/x-voice2text-{}-{}",
         std::process::id(),
@@ -132,30 +149,31 @@ fn wayland_transaction(
             .unwrap_or_default()
             .as_nanos()
     );
-    if types().ok().as_ref() != Some(&mimes) || !valid() {
+    if !valid() || !seat.current(0) {
         return Err(Reason::Changed);
     }
-    copy::Options::new()
-        .copy_multi(vec![
-            source(MimeType::Text, text.as_bytes().to_vec()),
-            source(MimeType::Specific(marker.clone()), vec![1]),
-            source(
-                MimeType::Specific("x-kde-passwordManagerHint".into()),
-                b"secret".to_vec(),
-            ),
-        ])
-        .map_err(|_| Reason::Unsupported)?;
-    let ours = || types().is_ok_and(|t| t.contains(&marker));
-    let result = send(&|| ours() && valid());
-    if result.is_ok() || result == Err(Reason::Partial) {
-        thread::sleep(SETTLE)
-    }
-    if ours() {
+    let scope = copy::Seat::Specific(seat.name.clone());
+    let mut temp = copy::Options::new();
+    temp.seat(scope.clone());
+    temp.copy_multi(vec![
+        source(MimeType::Text, text.as_bytes().to_vec()),
+        source(MimeType::Specific(marker.clone()), vec![1]),
+        source(
+            MimeType::Specific("x-kde-passwordManagerHint".into()),
+            b"secret".to_vec(),
+        ),
+    ])
+    .map_err(|_| Reason::Unsupported)?;
+    let name = seat.name.clone();
+    let seat = std::cell::RefCell::new(seat);
+    let ours = || types(&name).is_ok_and(|t| t.contains(&marker)) && seat.borrow_mut().current(1);
+    let result = delivered(send(&|| ours() && valid()), confirmed);
+    if result != Err(Reason::Partial) && ours() {
         let restored = if saved.is_empty() {
-            copy::clear(copy::ClipboardType::Regular, copy::Seat::All)
+            copy::clear(copy::ClipboardType::Regular, scope)
         } else {
             let mut options = copy::Options::new();
-            options.omit_additional_text_mime_types(true);
+            options.seat(scope).omit_additional_text_mime_types(true);
             options.copy_multi(saved)
         };
         restored.map_err(|_| Reason::Partial)?;
@@ -280,31 +298,27 @@ impl Selection {
         ensure!(self.owns(), "未取得剪贴板");
         Ok(())
     }
-    fn serve(&self, temp: Option<(&str, &std::sync::atomic::AtomicBool)>) -> Result<bool> {
-        let mut read = false;
-        let mut until = None;
-        loop {
-            if let Some((_, done)) = temp
-                && done.load(std::sync::atomic::Ordering::Acquire)
-                && Instant::now() >= *until.get_or_insert_with(|| Instant::now() + SETTLE)
-            {
-                break;
-            }
-            let event = if temp.is_some() {
+    fn serve(
+        &self,
+        text: Option<&str>,
+        done: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        while !done.is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
+            let event = if done.is_some() {
                 self.c.poll_for_event()?
             } else {
                 Some(self.c.wait_for_event()?)
             };
             match event {
                 Some(XEvent::SelectionClear(_)) => break,
-                Some(XEvent::SelectionRequest(r)) => read |= self.reply(r, temp.map(|t| t.0))?,
+                Some(XEvent::SelectionRequest(r)) => self.reply(r, text)?,
                 None => thread::sleep(Duration::from_millis(3)),
                 _ => (),
             }
         }
-        Ok(read)
+        Ok(())
     }
-    fn reply(&self, r: SelectionRequestEvent, text: Option<&str>) -> Result<bool> {
+    fn reply(&self, r: SelectionRequestEvent, text: Option<&str>) -> Result<()> {
         let a = self.atoms;
         let mut p = if r.property == 0 {
             r.target
@@ -313,7 +327,6 @@ impl Selection {
         };
         let string = Atom::from(AtomEnum::STRING);
         let formats = [a.UTF8_STRING, a.UTF8, a.PLAIN, a.TEXT, string, a.HINT];
-        let mut read = false;
         if r.target == a.TARGETS {
             let mut list = if text.is_some() {
                 formats.to_vec()
@@ -326,7 +339,7 @@ impl Selection {
         } else if let Some(s) = text
             && formats.contains(&r.target)
         {
-            read = r.target != a.HINT;
+            let read = r.target != a.HINT;
             self.c.change_property8(
                 PropMode::REPLACE,
                 r.requestor,
@@ -364,7 +377,7 @@ impl Selection {
             },
         )?;
         self.c.flush()?;
-        Ok(read)
+        Ok(())
     }
 }
 
@@ -380,20 +393,96 @@ fn isolated_wayland_selection() -> Result<()> {
     assert!(std::env::var_os("DISPLAY").is_none());
     let mut clip = arboard::Clipboard::new()?;
     clip.set_html("<b>原文</b>", Some("原文"))?;
-    for change in [false, true] {
-        let r = transaction("临时文字", &|| true, |valid| {
-            assert!(valid());
-            assert_eq!(clip.get_text().unwrap(), "临时文字");
-            if change {
-                clip.set_text("用户复制").unwrap();
+    // The offer identity must change even if both versions offer HTML/text.
+    let checked = std::cell::Cell::new(false);
+    let result = transaction(
+        "跳过",
+        &|| {
+            if checked.replace(true) {
+                arboard::Clipboard::new()
+                    .unwrap()
+                    .set_html("<b>更新</b>", Some("更新"))
+                    .unwrap();
             }
-            Ok(())
-        });
+            true
+        },
+        || false,
+        |_| panic!("must not replace a newer offer"),
+    );
+    assert_eq!(result, Err(Reason::Changed));
+    assert_eq!(clip.get_text()?, "更新");
+    clip.set_html("<b>原文</b>", Some("原文"))?;
+    for change in [false, true] {
+        let r = transaction(
+            "临时文字",
+            &|| true,
+            || {
+                if !change {
+                    thread::sleep(Duration::from_millis(500));
+                    assert_eq!(
+                        arboard::Clipboard::new().unwrap().get_text().unwrap(),
+                        "临时文字"
+                    );
+                }
+                true
+            },
+            |valid| {
+                assert!(valid());
+                assert_eq!(clip.get_text().unwrap(), "临时文字");
+                if change {
+                    clip.set_text("用户复制").unwrap();
+                }
+                Ok(())
+            },
+        );
         assert_eq!(r, Ok(()));
         assert_eq!(clip.get_text()?, if change { "用户复制" } else { "原文" });
         if !change {
             assert_eq!(clip.get().html()?, "<b>原文</b>");
         }
     }
+    let result = transaction(
+        "未确认",
+        &|| true,
+        || false,
+        |valid| {
+            assert!(valid());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(Reason::Partial));
+    assert_eq!(clip.get_text()?, "未确认");
+    Ok(())
+}
+
+#[test]
+fn dispatch_or_read_alone_never_authorizes_restore() {
+    assert_eq!(delivered(Ok(()), || false), Err(Reason::Partial));
+    assert_eq!(
+        delivered(Err(Reason::Partial), || true),
+        Err(Reason::Partial)
+    );
+    assert_eq!(delivered(Ok(()), || true), Ok(()));
+}
+
+#[cfg(test)]
+pub(super) fn targets_without_consumption() -> Result<()> {
+    let reader = Selection::snapshot()?;
+    let result = transaction(
+        "仍在粘贴",
+        &|| true,
+        || false,
+        |_| {
+            reader
+                .get(
+                    reader.atoms.TARGETS,
+                    Instant::now() + Duration::from_millis(500),
+                )
+                .map_err(|_| Reason::Unsupported)?;
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(Reason::Partial));
+    assert_eq!(arboard::Clipboard::new()?.get_text()?, "仍在粘贴");
     Ok(())
 }

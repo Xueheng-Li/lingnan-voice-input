@@ -477,6 +477,10 @@ fn stop_snapshot_and_cancel_survive_full_queue() {
 pub struct Clipboard(Option<arboard::Clipboard>);
 impl Clipboard {
     pub fn write(&mut self, text: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if crate::linux::wayland() && crate::linux::write_wayland(text)? {
+            return Ok(());
+        }
         if self.0.is_none() {
             self.0 = Some(arboard::Clipboard::new()?)
         }

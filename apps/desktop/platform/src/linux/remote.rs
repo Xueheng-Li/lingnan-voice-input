@@ -105,6 +105,29 @@ fn path() -> Option<PathBuf> {
         .filter(|p| p.is_absolute())
         .map(|p| p.join("Voice2Text/remote-desktop.token"))
 }
+fn load(path: &Path) -> Option<String> {
+    use std::{
+        io::Read,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+        || meta.nlink() != 1
+        || meta.len() > 4096
+    {
+        return None;
+    }
+    let mut value = String::new();
+    file.read_to_string(&mut value).ok()?;
+    (!value.is_empty() && !value.contains('\0')).then_some(value)
+}
 fn save(path: &Path, token: &str) -> Result<()> {
     let dir = path.parent().unwrap();
     fs::create_dir_all(dir)?;
@@ -119,7 +142,7 @@ pub fn init(restore: bool) {
         return;
     }
     RUNTIME.get_or_init(Handle::current);
-    if restore && path().is_some_and(|p| p.is_file()) {
+    if restore && path().and_then(|p| load(&p)).is_some() {
         request(true)
     }
 }
@@ -144,29 +167,48 @@ fn request(restore: bool) {
         if let Some(old) = old {
             old.close().await
         }
-        let path = path();
-        let token = path.as_ref().and_then(|p| {
-            let value = fs::read_to_string(p).ok();
-            let _ = fs::remove_file(p);
-            value
-        });
-        let token = token.filter(|t| restore && !t.is_empty());
-        let result = timeout(Duration::from_secs(6), Grant::new()).await;
-        if let Ok(Ok(grant)) = result {
-            let grant = Arc::new(grant);
-            if grant
-                .run(id, token.as_deref(), path.as_deref())
-                .await
-                .is_ok()
-            {
-                return;
-            }
-            grant.close().await;
-        }
-        STATE.send_if_modified(|s| s.end(id, Status::Unavailable));
+        supervise(id, restore).await;
     });
 }
 
+// Only retry a transport failure with an unused persistent grant. A
+// rejected Start or an explicit Session.Closed ends the attempt.
+async fn supervise(mut id: usize, mut restoring: bool) {
+    let path = path();
+    for delay in [0, 250, 750, 2000, 4000] {
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            if !STATE.send_if_modified(|s| s.epoch == id && s.grant.is_none() && s.start()) {
+                return;
+            }
+            id = STATE.borrow().epoch;
+        }
+        let token = path.as_deref().and_then(load);
+        if restoring && token.is_none() {
+            STATE.send_if_modified(|s| s.end(id, Status::Unavailable));
+            return;
+        }
+        if let Ok(Ok(grant)) = timeout(Duration::from_secs(4), Grant::new()).await {
+            let grant = Arc::new(grant);
+            let outcome = grant.run(id, token.as_deref(), path.as_deref()).await;
+            if matches!(outcome, Ok(false)) {
+                return;
+            }
+            if outcome.is_err() {
+                grant.close().await;
+                STATE.send_if_modified(|s| s.end(id, Status::Unavailable));
+                return;
+            }
+        }
+        if !STATE.send_if_modified(|s| s.end(id, Status::Unavailable)) {
+            return;
+        }
+        if path.as_deref().and_then(load).is_none() {
+            return;
+        }
+        restoring = true;
+    }
+}
 impl Grant {
     async fn new() -> Result<Self> {
         let portal = RemoteDesktop::new().await?;
@@ -188,12 +230,21 @@ impl Grant {
         id: usize,
         token: Option<&str>,
         path: Option<&Path>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut owner = self.portal.receive_owner_changed().await?;
         let mut closed = timeout(Duration::from_secs(3), self.session.receive_closed()).await??;
         let response = tokio::select! {
+            biased;
+            _=owner.next()=>return Ok(true),
             _=closed.next()=>anyhow::bail!("会话已关闭"),
             r=timeout(Duration::from_secs(90),async {
-                self.portal.select_devices(&self.session,DeviceType::Keyboard.into(),token,PersistMode::ExplicitlyRevoked).await?.response()?;
+                let selected=self.portal.select_devices(&self.session,DeviceType::Keyboard.into(),token,PersistMode::ExplicitlyRevoked).await?;
+                // Consume only after SelectDevices has replied, never when
+                // merely probing connectivity or waiting for a new owner.
+                if let Some(p)=path && token.is_some() && load(p).as_deref()==token {
+                    let _=fs::remove_file(p);
+                }
+                selected.response()?;
                 self.portal.start(&self.session,None).await?.response()
             })=>r??,
         };
@@ -214,10 +265,20 @@ impl Grant {
         });
         let mut changes = subscribe();
         tokio::select! {
-            _=closed.next()=>{STATE.send_if_modified(|s|s.end(id,Status::Closed));},
-            _=changes.wait_for(|s|s.epoch!=id || s.grant.is_none())=>(),
+            biased;
+            _=owner.next()=>Ok(true),
+            _=closed.next()=>{
+                if STATE.send_if_modified(|s|s.end(id,Status::Closed)) && let Some(p)=path
+                    && saved && load(p).as_deref()==response.restore_token(){
+                    let _=fs::remove_file(p);
+                }
+                Ok(false)
+            },
+            _=changes.wait_for(|s|s.epoch!=id || s.grant.is_none())=>{
+                let state=STATE.borrow();
+                Ok(state.epoch==id && state.status==Status::Unavailable)
+            },
         }
-        Ok(())
     }
     async fn key(&self, code: i32, state: KeyState) -> bool {
         matches!(
@@ -257,7 +318,7 @@ pub(super) fn paste(id: usize, valid: &dyn Fn() -> bool) -> Result<(), Reason> {
         (attempted, ctrl && released && (!attempted || (down && up)))
     });
     if !ok {
-        STATE.send_if_modified(|s| s.end(id, Status::Closed));
+        STATE.send_if_modified(|s| s.end(id, Status::Unavailable));
         runtime.spawn(async move { grant.close().await });
         return Err(if attempted {
             Reason::Partial
@@ -301,3 +362,17 @@ fn token_rotates_privately() {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn reject_unsafe_restore_token_files() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    save(&file, "private").unwrap();
+    assert_eq!(load(&file).as_deref(), Some("private"));
+    let link = dir.path().join("alias");
+    symlink(&file, &link).unwrap();
+    assert_eq!(load(&link), None);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(load(&file), None);
+}
