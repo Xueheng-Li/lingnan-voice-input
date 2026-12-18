@@ -5,9 +5,9 @@ surface the server uses (stream_generate / _tokenizer / extract_language /
 sample_rate) and records which thread loaded and ran it.
 """
 import os
+import shutil
 import socket
 import sys
-import tempfile
 import threading
 import time
 
@@ -18,7 +18,6 @@ import soundfile as sf
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVICE = os.path.dirname(HERE)
 sys.path.insert(0, SERVICE)
-os.environ.setdefault("ASR_JOBS_DIR", tempfile.mkdtemp(prefix="asr-test-jobs-"))
 
 import server  # noqa: E402
 
@@ -34,6 +33,43 @@ def pytest_collection_modifyitems(config, items):
     for it in items:
         if "slow" in it.keywords:
             it.add_marker(skip)
+
+
+@pytest.fixture(autouse=True)
+def offline_runtime(request, tmp_path, monkeypatch):
+    """Run the original guard tests unchanged, including on non-Apple hosts."""
+    if request.node.get_closest_marker("slow"):
+        return
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("ASR_BACKEND", "mlx")
+    monkeypatch.setattr(server, "JOBS_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setattr(server, "_backend", server.mlx_backend)
+    monkeypatch.setattr(server, "_guard_ok", False)
+    core = SimpleNamespace(array=np.ndarray, clear_cache=lambda: None)
+    modules = {
+        "mlx": SimpleNamespace(core=core),
+        "mlx.core": core,
+        "mlx_audio.stt.utils": SimpleNamespace(load_audio=lambda path: sf.read(path)[0]),
+        "mlx_audio.lm.sample_utils": SimpleNamespace(make_sampler=lambda *a, **kw: None),
+        "mlx_audio.stt.models.qwen3_asr.qwen3_asr": SimpleNamespace(
+            split_audio_into_chunks=lambda audio, **kw: [(audio, 0.0)]
+        ),
+    }
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+@pytest.fixture
+def wav_decoder(monkeypatch):
+    """Only substitute ffmpeg for already-normalized job fixtures."""
+    async def decode(src, dst):
+        info = sf.info(src)
+        assert (info.samplerate, info.channels, info.subtype) == (16000, 1, "PCM_16")
+        shutil.copyfile(src, dst)
+
+    monkeypatch.setattr(server, "FFMPEG_BIN", sys.executable)
+    monkeypatch.setattr(server, "_ffmpeg_decode", decode)
 
 
 class _Tok:
@@ -99,7 +135,7 @@ def _free_port():
 
 
 @pytest.fixture
-def live(monkeypatch):
+def live(monkeypatch, wav_decoder):
     """Start the real FastAPI app under uvicorn in a thread with a fake model.
     Yields (base_url, set_model) where set_model(fake) swaps the loaded model."""
     import uvicorn

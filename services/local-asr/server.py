@@ -1,14 +1,4 @@
-"""
-Local ASR server using Qwen3-ASR-1.7B via mlx-audio (Apple Silicon MLX).
-Exposes OpenAI-compatible /v1/audio/transcriptions endpoint.
-
-Runaway-decode guard:
-- output length is capped by audio duration (``max_tokens_for``);
-- model load and every inference run on ONE dedicated MLX thread, so the event
-  loop keeps serving /health and queued requests while a decode is running;
-- tokens are iterated here (``_transcribe_bounded``) with a wall-clock deadline
-  and a cancel flag, so a client that gave up stops the decode at the next token.
-"""
+"""OpenAI-compatible ASR with one dedicated model thread for sync and jobs."""
 
 import asyncio
 import functools
@@ -29,15 +19,21 @@ import uvicorn
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import JSONResponse
 
-# Global model reference
+from backends import mlx_backend, select_backend
+from backends.base import Backend, InvalidAudio, Transcript, pcm_seconds
+
+# MLX remains importable through the original contract-test hooks.
+_check_guard_features = mlx_backend._check_guard_features
+_transcribe_bounded = mlx_backend.infer
+_backend: Backend = mlx_backend
+_guard_ok = False
+
 model = None
 # Serialize inference calls (MLX Metal concurrent safety unverified).
 # Re-created in lifespan so each server instance binds it to its own loop.
 inference_semaphore = asyncio.Semaphore(1)
 
-MODEL_REPO = os.environ.get(
-    "MLX_ASR_MODEL", "mlx-community/Qwen3-ASR-1.7B-8bit"
-)
+MODEL_REPO = os.getenv(mlx_backend.model_env, mlx_backend.default_repo)
 
 
 def _env_float(key: str, default: float) -> float:
@@ -113,115 +109,16 @@ async def _on_mlx(fn, *args, **kwargs):
 
 
 def _load_model(repo: str):
-    from mlx_audio.stt.utils import load_model
-    return load_model(repo)
-
-
-# mlx-audio internals used by the bounded path (checked once after load)
-_REQUIRED_ATTRS = ("stream_generate", "_tokenizer", "extract_language", "sample_rate")
-_guard_ok = False
-
-
-def _check_guard_features(m) -> list:
-    missing = [a for a in _REQUIRED_ATTRS if not hasattr(m, a)]
-    try:
-        from mlx_audio.lm.sample_utils import make_sampler  # noqa: F401
-        from mlx_audio.stt.models.qwen3_asr.qwen3_asr import split_audio_into_chunks  # noqa: F401
-        from mlx_audio.stt.utils import load_audio  # noqa: F401
-    except Exception as e:  # noqa: BLE001
-        missing.append(f"import:{type(e).__name__}")
-    return missing
-
-
-class Transcript:
-    """Result of one bounded transcription (same text/segments as mlx-audio)."""
-
-    def __init__(self, text, segments, generation_tokens, stopped, language=None):
-        self.text = text
-        self.segments = segments
-        self.generation_tokens = generation_tokens
-        self.stopped = stopped
-        self.language = language
-
-
-def _transcribe_bounded(m, audio, *, max_tokens: int, deadline_s: float | None = None,
-                        cancel: threading.Event | None = None,
-                        system_prompt: str | None = None,
-                        clock=time.monotonic) -> Transcript:
-    """Single-input path of mlx-audio 0.5.1 Qwen3ASRModel._generate_one
-    (temperature 0, no repetition penalty, 1200 s chunks, batch_size 1), but
-    iterating stream_generate here so a deadline / cancel stops the decode at
-    the next token. stopped in {eos, max_tokens, deadline, cancelled}."""
-    import mlx.core as mx
-    import numpy as np
-    from mlx_audio.lm.sample_utils import make_sampler
-    from mlx_audio.stt.models.qwen3_asr.qwen3_asr import split_audio_into_chunks
-    from mlx_audio.stt.utils import load_audio
-
-    started = clock()
-    if isinstance(audio, str):
-        audio = load_audio(audio)
-    audio_np = np.array(audio) if isinstance(audio, mx.array) else audio
-    chunks = split_audio_into_chunks(audio_np, sr=m.sample_rate,
-                                     chunk_duration=1200.0, min_chunk_duration=1.0)
-    sampler = make_sampler(0.0, 1.0, 0.0, min_tokens_to_keep=1, top_k=0)
-    language = None
-    texts, segments = [], []
-    remaining = max_tokens
-    total = 0
-    stopped = "eos"
-    for chunk_audio, offset_sec in chunks:
-        if remaining <= 0:
-            stopped = "max_tokens"
-            break
-        tokens = []
-        hit = None
-        gen = m.stream_generate(chunk_audio, max_tokens=remaining,
-                                sampler=sampler, system_prompt=system_prompt)
-        try:
-            for token, _ in gen:
-                tokens.append(int(token))
-                if cancel is not None and cancel.is_set():
-                    hit = "cancelled"
-                    break
-                if deadline_s is not None and clock() - started > deadline_s:
-                    hit = "deadline"
-                    break
-        finally:
-            close = getattr(gen, "close", None)
-            if callable(close):
-                close()
-        if hit is None and len(tokens) >= remaining:
-            hit = "max_tokens"
-        text = m._tokenizer.decode(tokens, skip_special_tokens=True)
-        if language is None:
-            language, text = m.extract_language(text)
-        texts.append(text)
-        total += len(tokens)
-        remaining -= len(tokens)
-        segments.append({"text": text, "language": language, "start": offset_sec,
-                         "end": offset_sec + len(chunk_audio) / m.sample_rate})
-        mx.clear_cache()
-        if hit is not None:
-            stopped = hit
-            break
-    return Transcript(" ".join(texts), segments, total, stopped, language)
+    return _backend.load(repo)
 
 
 def _infer(m, audio_path: str, *, max_tokens: int, deadline_s: float | None,
            cancel: threading.Event | None, system_prompt: str | None) -> Transcript:
-    """Runs on the MLX thread. Falls back to generate_transcription(max_tokens=)
-    (length cap only, no deadline/cancel) when mlx-audio internals are missing."""
-    if _guard_ok:
-        return _transcribe_bounded(m, audio_path, max_tokens=max_tokens, deadline_s=deadline_s,
-                                   cancel=cancel, system_prompt=system_prompt)
-    from mlx_audio.stt.generate import generate_transcription
-    kw = {"system_prompt": system_prompt} if system_prompt else {}
-    r = generate_transcription(model=m, audio=audio_path, max_tokens=max_tokens, **kw)
-    segs = [s if isinstance(s, dict) else getattr(s, "__dict__", {})
-            for s in (getattr(r, "segments", None) or [])]
-    n = int(getattr(r, "generation_tokens", 0) or 0)
-    return Transcript(r.text, segs, n, "max_tokens" if n >= max_tokens else "eos")
+    infer = _backend.infer
+    if _backend is mlx_backend and not _guard_ok:
+        infer = mlx_backend.infer_degraded
+    return infer(m, audio_path, max_tokens=max_tokens, deadline_s=deadline_s,
+                 cancel=cancel, system_prompt=system_prompt)
 
 
 # --- live counters for /health ------------------------------------------------
@@ -577,16 +474,16 @@ def _requeue_interrupted() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global model, _guard_ok, inference_semaphore, job_queue
+    global model, _backend, _guard_ok, inference_semaphore, job_queue
     # Bind loop-scoped primitives to this server's loop (tests start several).
     inference_semaphore = asyncio.Semaphore(1)
     job_queue = asyncio.Queue()
 
-    print(f"[LocalASR] Loading MLX model: {MODEL_REPO}")
-    # Loaded on the MLX thread that will run every inference.
-    model = await _on_mlx(_load_model, MODEL_REPO)
-    print(f"[LocalASR] Model loaded successfully: {MODEL_REPO}")
-    missing = _check_guard_features(model)
+    _backend = await _on_mlx(select_backend, os.getenv("ASR_BACKEND", "auto"))
+    repo = os.getenv(_backend.model_env, _backend.default_repo)
+    print(f"[LocalASR] Loading {_backend.engine} model: {repo}")
+    model = await _on_mlx(_load_model, repo)
+    missing = _check_guard_features(model) if _backend is mlx_backend else []
     _guard_ok = not missing
     if missing:
         print(f"[LocalASR] WARNING: runaway guard degraded (missing {missing}); "
@@ -596,14 +493,14 @@ async def lifespan(app: FastAPI):
           f"ceil({ASR_TOKENS_PER_SEC:g}*s)+{ASR_TOKENS_BASE}) sync, "
           f"{ASR_JOB_TOKENS_PER_SEC:g}/s jobs; deadline max({ASR_SYNC_DEADLINE_S:g}s, audio) "
           f"sync, {ASR_JOB_CHUNK_DEADLINE_S:g}s job chunk; bounded={'on' if _guard_ok else 'off'}; "
-          f"mlx thread=dedicated")
+          f"inference thread=dedicated")
 
     # Async-job worker: only active while jobs exist; idle cost = one suspended
     # `await queue.get()`. Recover crash orphans + purge expired before start.
     os.makedirs(JOBS_DIR, exist_ok=True)
     if not shutil.which(FFMPEG_BIN) and not os.path.isfile(FFMPEG_BIN):
         print(f"[LocalASR] WARNING: ffmpeg not found at '{FFMPEG_BIN}' — "
-              f"async jobs with non-WAV audio will fail")
+              f"async jobs will fail")
     global _last_cleanup_ts
     _cleanup_expired()
     _last_cleanup_ts = time.time()
@@ -623,7 +520,7 @@ async def lifespan(app: FastAPI):
     print("[LocalASR] Model unloaded")
 
 
-app = FastAPI(title="Local ASR Service (MLX)", lifespan=lifespan)
+app = FastAPI(title="Local ASR Service", lifespan=lifespan)
 
 
 async def _wait_or_disconnect(fut, request: Request | None, poll_s: float):
@@ -677,7 +574,10 @@ async def transcribe(
                 content={"error": "Model not loaded yet"},
             )
 
-        secs = audio_seconds(tmp_path, len(audio_bytes))
+        if _backend is mlx_backend:
+            secs = audio_seconds(tmp_path, len(audio_bytes))
+        else:
+            secs = pcm_seconds(tmp_path)
         mt = max_tokens_for(secs)
         deadline = max(ASR_SYNC_DEADLINE_S, secs * 1.0)
         cancel = threading.Event()
@@ -744,6 +644,8 @@ async def transcribe(
                 "end": float(end),
                 "text": (seg.get("text") or "").strip(),
             })
+    except InvalidAudio as exc:
+        return JSONResponse(status_code=400, content={"error": str(exc)})
     except Exception as e:
         return JSONResponse(
             status_code=500,
@@ -765,9 +667,9 @@ async def list_models():
         "object": "list",
         "data": [
             {
-                "id": "Qwen3-ASR-1.7B",
+                "id": _backend.model_id,
                 "object": "model",
-                "owned_by": "local-mlx",
+                "owned_by": _backend.owner,
             }
         ],
     }
@@ -777,7 +679,7 @@ async def list_models():
 async def health():
     """Simple health check (served by the event loop even while decoding).
     `busy` = inferences running, `queued` = requests waiting for the slot."""
-    return {"status": "ok", "engine": "mlx-audio", "busy": _busy, "queued": _queued}
+    return {"status": "ok", "engine": _backend.engine, "busy": _busy, "queued": _queued}
 
 
 # ---------------------------------------------------------------------------
@@ -905,8 +807,15 @@ async def delete_job(job_id: str):
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--backend", choices=("auto", "mlx", "transformers", "cpu"))
+    args = parser.parse_args()
+    if args.backend:
+        os.environ["ASR_BACKEND"] = args.backend
     uvicorn.run(
-        "server:app",
+        app,
         host="127.0.0.1",
         port=19527,
         log_level="info",

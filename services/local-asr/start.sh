@@ -44,7 +44,7 @@ if [ -z "$PYTHON_EXEC" ]; then
     exit 1
 fi
 
-echo "Starting local MLX ASR server on ${HOST}:${PORT} using ${PYTHON_EXEC}..."
+echo "Starting local ASR server on ${HOST}:${PORT} using ${PYTHON_EXEC}..."
 cd "$SCRIPT_DIR"
 nohup "$PYTHON_EXEC" -m uvicorn server:app \
     --host "$HOST" \

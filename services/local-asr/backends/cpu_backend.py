@@ -1,0 +1,53 @@
+"""Bounded faster-whisper CPU fallback, no torch dependency."""
+from .base import StopCheck, Transcript
+
+engine = "faster-whisper"
+owner = "local-cpu"
+model_id = "faster-whisper-tiny"
+default_repo = "tiny"
+model_env = "CPU_ASR_MODEL"
+
+
+def load(repo: str):
+    try:
+        from faster_whisper import WhisperModel
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "Install faster-whisper>=1.2.1 with CTranslate2 for CPU inference "
+            "or configure a remote ASR in the client"
+        ) from exc
+    return WhisperModel(repo, device="cpu", compute_type="int8")
+
+
+def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
+    import soundfile as sf
+    stop = StopCheck(deadline_s, cancel)
+    segments = []
+    total = 0
+    capped = False
+    # One Whisper decode per window. Leave space for the 223-token initial
+    # prompt and control tokens in the 448-token decoder context.
+    with sf.SoundFile(path) as audio:
+        while audio.tell() < audio.frames and total < max_tokens and not stop():
+            offset = audio.tell() / audio.samplerate
+            samples = audio.read(16000 * 15, dtype="float32")
+            limit = min(216, max_tokens - total)
+            stream, _ = model.transcribe(
+                samples, initial_prompt=system_prompt, max_new_tokens=limit,
+                temperature=0.0, beam_size=1, without_timestamps=True,
+                condition_on_previous_text=False,
+            )
+            for segment in stream:
+                n = len(segment.tokens)
+                if total + n > max_tokens:
+                    capped = True
+                    break
+                total += n
+                capped |= n >= limit
+                segments.append({"start": offset + segment.start, "end": offset + segment.end,
+                                 "text": segment.text})
+                if stop() or total >= max_tokens:
+                    break
+            stop()
+    reason = stop.reason or ("max_tokens" if capped or total >= max_tokens else "eos")
+    return Transcript("".join(s["text"] for s in segments), segments, total, reason)
