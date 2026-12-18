@@ -2,9 +2,30 @@
 
 [English README](README_EN.md)
 
-基于 **Qwen3-ASR** 与本地 **CoreML Silero VAD** 构建的跨平台语音输入法与会议记录套件，覆盖 macOS 菜单栏听写、iOS 自定义语音键盘、Apple Watch 伴侣录音，以及 Apple Silicon 本地离线 MLX 识别服务。
+主要面向搭载 Apple M 系列芯片的 Mac 的语音输入法与会议记录应用，基于 **Qwen3-ASR** 与本地 **CoreML Silero VAD** 构建，提供 macOS 菜单栏听写、会议录音以及 Apple Silicon 本地离线 MLX 识别服务（仓库内也保留了 iOS 端、自定义语音键盘与 Apple Watch 伴侣源码）。
 
 默认以本机 Apple Silicon 离线推理为主，同时兼容任意 OpenAI `/v1/audio/transcriptions` 语音识别接口和 OpenAI 兼容大语言模型（用于可选的文字润色与会议纪要生成）。
+
+> **提示**：iPhone 端的输入法 App 已经很久没有更新，建议优先使用 Mac 版。
+
+---
+
+## 💻 系统与硬件配置要求
+
+先确认你的 Mac 适合哪种运行方式：如果使用 Apple Silicon Mac，推荐走 **本机 MLX 离线识别**；如果使用老款 Intel Mac、内存较小，或者已经有现成的远端转写服务，可以选择 **连接已有远端 ASR 服务**。
+
+> 说明：下表中标明「估算」或「建议」的内存与磁盘数值基于模型体量与常规开发经验推断，并非在低配机型上测出的硬性下限。
+
+| 维度 | 本机 MLX 离线识别（推荐） | 连接已有远端 ASR 服务 |
+| --- | --- | --- |
+| **芯片** | **最低 / 推荐**：Apple Silicon（M1 及以上，因为 MLX 不支持 Intel Mac） | **最低**：Apple Silicon（已验证主力环境）；Intel Mac 理论上可作纯客户端，但未经实测<br>**推荐**：Apple Silicon（M1 及以上） |
+| **系统版本** | **最低**：macOS 14.0（Sonoma）<br>**推荐**：macOS 15.0 及以上（会议录音支持系统声音与麦克风单接口采集） | **最低**：macOS 14.0（Sonoma）<br>**推荐**：macOS 15.0 及以上 |
+| **内存** | **最低**：8 GB 统一内存（估算，仅作轻量尝试，多应用并行时可能吃紧）<br>**推荐**：16 GB 及以上统一内存（若同时启用可选的本地说话人识别，建议 24 GB 及以上，估算） | **最低**：8 GB（估算，仅运行客户端与内置 CoreML Silero VAD）<br>**推荐**：16 GB（多应用办公更充裕） |
+| **可用磁盘空间（仅运行）** | **最低**：约 4 GB 以上（估算：含约 2.3 GB 模型权重与 Python 依赖）<br>**推荐**：10 GB 以上（估算：为模型缓存与会议录音留出余量） | **最低**：约 500 MB 以上（估算：客户端体积较小，内置 VAD 约 1.2 MB）<br>**推荐**：2 GB 以上（估算：用于保存本地会议录音与转写记录） |
+| **运行所需软件** | Python 3.11+ 与 `mlx-audio[stt]`（模型首次运行自动下载约 2.3 GB） | 无需 Python 环境；只需可访问的 OpenAI 兼容 ASR 服务地址 |
+
+- **运行与从源码构建的区别**：本仓库目前不提供预编译安装包，因此首次安装需要在本机从源码构建一次，编译完成后日常运行不再依赖 Xcode。**从源码构建**还需安装 Xcode 16+ 与 XcodeGen（`brew install xcodegen`），并额外预留约 15 GB 至 30 GB 可用磁盘空间（估算，用于 Xcode 本体及构建缓存）。
+- **移动端简注（可选）**：iOS 客户端要求 **iOS 17.0+**，Apple Watch 伴侣应用要求 **watchOS 10.0+**。移动端不在手机本地运行大模型识别，因此需连接同一局域网下运行本机 MLX 服务的 Mac，或者连接自建 HTTPS ASR 服务；真机安装需通过 Mac 上的 Xcode 签名（在 Xcode 中编译模拟器还需安装对应的 iOS / watchOS Simulator Runtime）。
 
 ---
 

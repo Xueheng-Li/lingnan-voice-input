@@ -2,9 +2,30 @@
 
 [中文文档](README.md)
 
-A cross-platform voice dictation and meeting transcription suite built on **Qwen3-ASR** and on-device **CoreML Silero VAD**. It includes a macOS menu bar dictation and meeting recorder app, an iOS app with a custom voice keyboard extension and Apple Watch companion, and a local offline Apple Silicon MLX inference server.
+A voice dictation and meeting transcription app primarily built for Apple Silicon (M-series) Macs, powered by **Qwen3-ASR** and on-device **CoreML Silero VAD**, featuring macOS menu bar dictation, meeting recording, and a local offline MLX inference server (the repository also includes source code for an iOS app, custom voice keyboard extension, and Apple Watch companion).
 
 By default, transcription runs locally on Apple Silicon via MLX, while remaining compatible with any OpenAI-compatible `/v1/audio/transcriptions` endpoint and any OpenAI-compatible LLM for optional text polishing and meeting summarization.
+
+> **Note**: The iPhone input app has not been updated in a long time; we recommend using the Mac version first.
+
+---
+
+## 💻 System & Hardware Requirements
+
+First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have an Apple Silicon Mac; use **Remote ASR Endpoint** if you are on an Intel Mac, have limited memory, or already run a remote OpenAI-compatible transcription server.
+
+> Note: Memory and disk figures marked as *estimated* or *recommended* below are based on model size and typical workload headroom rather than benchmarked hard minimums on low-spec hardware.
+
+| Dimension | Local Offline MLX ASR (Recommended) | Remote ASR Endpoint |
+| --- | --- | --- |
+| **Chip** | **Minimum / Recommended**: Apple Silicon (M1 or later, since MLX does not support Intel Macs) | **Minimum**: Apple Silicon (verified primary target); Intel Macs can theoretically run as a thin client, though untested<br>**Recommended**: Apple Silicon (M1 or later) |
+| **OS Version** | **Minimum**: macOS 14.0 (Sonoma)<br>**Recommended**: macOS 15.0+ (single-API system + microphone meeting capture) | **Minimum**: macOS 14.0 (Sonoma)<br>**Recommended**: macOS 15.0+ |
+| **Memory** | **Minimum**: 8 GB unified memory (*estimated*, for light trial only; multitasking may be tight)<br>**Recommended**: 16 GB+ unified memory (*estimated* 24 GB+ if also running optional local speaker diarization) | **Minimum**: 8 GB (*estimated*, client app + bundled CoreML Silero VAD only)<br>**Recommended**: 16 GB (comfortable headroom alongside daily apps) |
+| **Free Disk Space (Runtime)** | **Minimum**: ~4 GB+ (*estimated*, including ~2.3 GB model weights and Python packages)<br>**Recommended**: 10 GB+ (*estimated*, leaving headroom for caches and meeting recordings) | **Minimum**: ~500 MB+ (*estimated*; client app + ~1.2 MB bundled Silero VAD)<br>**Recommended**: 2 GB+ (*estimated*, for local meeting recordings and transcripts) |
+| **Runtime Software** | Python 3.11+ and `mlx-audio[stt]` (~2.3 GB model downloaded on first run) | No Python required; only a reachable OpenAI-compatible ASR endpoint |
+
+- **Running vs. Building from Source**: This repository does not currently ship prebuilt binaries, so first-time setup requires building from source once on your Mac; Xcode is not needed during daily use afterward. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
+- **Mobile Note (Optional)**: The iOS app requires **iOS 17.0+** and the Apple Watch companion requires **watchOS 10.0+**. Because mobile devices do not run local LLM/ASR inference on device, they connect to a LAN Mac running the MLX service or a self-hosted HTTPS ASR server. Deploying to a physical device requires Xcode signing on a Mac (simulator builds also require the matching iOS / watchOS Simulator Runtimes in Xcode).
 
 ---
 
