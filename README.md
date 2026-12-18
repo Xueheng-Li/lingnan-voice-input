@@ -46,7 +46,7 @@
 > 💡 **使用方法**：打开你的 AI Agent，直接复制下方代码块中的完整指令发送即可。
 
 ```text
-请帮我自动下载、配置、构建并验收开源项目 Lingnan Voice Input（仓库地址：https://github.com/Xueheng-Li/lingnan-voice-input.git）。
+请帮我自动配置、构建并验收开源项目 Lingnan Voice Input（仓库地址：https://github.com/Xueheng-Li/lingnan-voice-input.git）。
 
 在动手修改环境或安装任何依赖之前，请先用简洁的一轮提问向我确认以下 3 项最少参数：
 1. 部署目标：Windows 11、Linux（Debian / Ubuntu、Fedora）或 macOS？请选择系统与架构。Mac 上只部署 macOS 桌面语音输入法（推荐，含 Apple Silicon 本地 MLX 离线服务），还是同时编译 iOS / watchOS 客户端（模拟器或真机）？
@@ -56,7 +56,7 @@
    - 选项 C（Windows / Linux）：本机独显运行 Qwen3-ASR-1.7B（CUDA / ROCm），或用 CPU 运行 faster-whisper tiny。
 3. Mac 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
 
-收到答复后，只执行所选平台的步骤。Windows / Linux 请克隆仓库，按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY），从源码构建 apps/desktop。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。不要改用预编译安装包。
+收到答复后，只执行所选平台的步骤。Windows / Linux 下，若当前目录已是含 apps/desktop 的本地检出，请直接复用，否则克隆仓库。按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY），从源码构建 apps/desktop。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。不要改用预编译安装包。
 
 macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
 1. 克隆仓库到合适目录（例如 ~/lingnan-voice-input），并检查系统版本、Xcode 命令行工具与 xcodegen。

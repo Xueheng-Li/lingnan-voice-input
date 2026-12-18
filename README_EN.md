@@ -44,7 +44,7 @@ First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have
 If you prefer not to configure Xcode, Python, and local inference services manually, paste the prompt below directly into your coding agent (**Claude Code**, **Codex**, **Cursor**, **Hermes**, etc.). The agent will ask only a few minimal questions, then clone, configure, build, and verify the installation end to end.
 
 ```text
-Please download, configure, build, and verify the open-source project Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input.git).
+Please configure, build, and verify the open-source project Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input.git).
 
 Before installing dependencies or changing my system, ask me one concise set of questions to confirm these 3 minimal parameters:
 1. Deployment target: Windows 11, Linux (Debian / Ubuntu, Fedora) or macOS? Confirm OS and architecture. On Mac, build the macOS dictation app only (recommended, with local Apple Silicon MLX ASR), or also build the iOS / watchOS apps (simulator or physical device)?
@@ -54,7 +54,7 @@ Before installing dependencies or changing my system, ask me one concise set of 
    - Option C (Windows / Linux): local Qwen3-ASR-1.7B on a CUDA / ROCm GPU or faster-whisper tiny on CPU.
 3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
-Once I reply, follow only the steps for my platform. On Windows / Linux, clone the repository and follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
+Once I reply, follow only the steps for my platform. On Windows / Linux, reuse the current checkout if it contains apps/desktop. Otherwise, clone the repository. Follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
 
 On macOS, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
 1. Clone the repository (for example to ~/lingnan-voice-input) and verify macOS, Xcode CLI tools, and xcodegen.
