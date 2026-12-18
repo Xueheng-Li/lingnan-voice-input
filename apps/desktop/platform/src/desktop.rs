@@ -50,7 +50,7 @@ pub(crate) const MENU: &[(&str, Event)] = &[
     ("ASR 服务地址设置…", Event::Settings(false)),
     ("编辑 ASR 热词库…", Event::Settings(true)),
     ("最近未插入的文字", Event::Review),
-    ("复制最近未插入的文字", Event::Copy),
+    ("复制最近未插入的文字…", Event::Copy),
     ("演示听写胶囊", Event::Demo),
     ("退出 Voice2Text", Event::Quit),
 ];

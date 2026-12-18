@@ -38,10 +38,10 @@ impl Ui {
             gui.send(m);
         }
     }
-    fn add_card(&mut self, card: Card, now: u64) {
+    fn add_card(&mut self, card: Card) {
         if !self.stdout {
             self.show(Message::Card(card.clone()));
-            self.cards.add(card, now);
+            self.cards.remember(card);
         }
     }
     /// Show private content only on explicit review, never in scrollback,
@@ -117,6 +117,10 @@ impl Ui {
     }
 
     pub fn copy(&mut self) {
+        if self.gui.is_some() {
+            self.show(Message::Review);
+            return;
+        }
         self.cards.reopen(0);
         let text = self.cards.combined();
         if !text.is_empty() {
@@ -240,6 +244,52 @@ fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> Stri
     format!("{head}{}", if copied { " · 全文已复制" } else { "" })
 }
 
+fn terminal_face(t: &Transcript, failed: bool, status: &str) -> Face {
+    let (tone, label) = if t.uncertain() {
+        (Tone::Error, status.to_owned())
+    } else if t.withheld > 0 {
+        let suffix = if failed { " · 转写不完整" } else { "" };
+        (
+            Tone::Partial,
+            format!(
+                "已插入 {} 字 · {} 段见右下角{suffix}",
+                t.inserted, t.withheld
+            ),
+        )
+    } else if t.inserted > 0 {
+        (Tone::Done, status.to_owned())
+    } else if failed {
+        (Tone::Error, "转写失败，没有插入内容".into())
+    } else {
+        (Tone::Empty, status.to_owned())
+    };
+    Face::Terminal(tone, label)
+}
+
+#[test]
+fn terminal_status_preserves_uncertain_warning_before_partial_success_and_failure() {
+    let mut t = Transcript::default();
+    let tone = |t: &Transcript, failed| {
+        let Face::Terminal(tone, label) =
+            terminal_face(t, failed, &finish_status(t, failed, false, false))
+        else {
+            unreachable!()
+        };
+        if failed && t.inserted > 0 && !t.uncertain() {
+            assert!(label.contains("转写不完整"));
+        }
+        tone
+    };
+    assert_eq!(tone(&t, false), Tone::Empty);
+    assert_eq!(tone(&t, true), Tone::Error);
+    t.inserted = 2;
+    assert_eq!(tone(&t, true), Tone::Done);
+    t.record("留", Err(Reason::Secure));
+    assert_eq!(tone(&t, true), Tone::Partial);
+    t.record("疑", Err(Reason::Partial));
+    assert_eq!(tone(&t, true), Tone::Error);
+}
+
 // Guard at the last possible moment, even if the native target checks
 // themselves triggered Esc. Only commit can authorize the final clipboard.
 fn finalize(
@@ -263,22 +313,27 @@ fn finalize(
     // after its own checks, immediately before submitting Enter.
     let decision = std::cell::OnceCell::new();
     let commit = || *decision.get_or_init(|| fence.commit(id));
-    let sent = !failed
-        && settings.send
-        && t.withheld == 0
-        && t.last.is_some_and(|target| {
-            desktop
-                .guarded(Ok(target), None, &|| within_deadline() && commit())
-                .is_ok()
-        });
+    // A pending stop query is Unknown. Missing/failed snapshots never
+    // authorize Enter or a clipboard write, even if ASR returned no tail.
+    let stop = fence.stop(id).and_then(|(bound, _)| bound.ok());
+    let eligible = !failed && !t.private_target && !t.uncertain() && stop.is_some();
+    let enter = if eligible && settings.send && t.withheld == 0 && t.last == stop {
+        Some(desktop.guarded(Ok(stop.unwrap()), None, &|| within_deadline() && commit()))
+    } else {
+        None
+    };
+    let sent = matches!(enter, Some(Ok(_)));
+    // Enter may have been denied or changed the focused control. Recheck
+    // before the final commit, then revalidate the epoch after native I/O.
+    let text = t.clipboard(
+        settings.copy && eligible && !matches!(enter, Some(Err(_))),
+        false,
+    );
+    let verified = text.is_some() && desktop.target().ok() == stop;
     let failed = failed || !within_deadline();
     let committed = commit();
-    let copied = t
-        .clipboard(
-            settings.copy && !failed && !t.private_target,
-            !committed || !fence.still_committed(id),
-        )
-        .is_some_and(copy);
+    let copied =
+        verified && !failed && committed && fence.still_committed(id) && text.is_some_and(copy);
     committed.then(|| finish_status(t, failed, sent, copied))
 }
 
@@ -533,7 +588,7 @@ pub async fn run(
                     ui.show(Message::State(Face::Recording {
                         label: status.clone(),
                         warning: session.visible(ms).is_some() || ms < long_until,
-                        busy: !pending.is_empty(),
+                        busy: settings.mode != Mode::Hybrid && !pending.is_empty(),
                     }));
                     if last_status != status {
                         eprint!("\r【{status}】    ");
@@ -634,6 +689,7 @@ pub async fn run(
                         discarded = n
                     }
                     Audio::Segment(bytes, target, final_part) => {
+                        transcript.observe(target);
                         session.speech(ms);
                         ensure!(pending.len() < 32, "识别队列溢出，录音不完整");
                         let source = if final_part {
@@ -678,14 +734,11 @@ pub async fn run(
                     if let Failure::Incomplete(text) = e
                         && !text.is_empty()
                     {
-                        ui.add_card(
-                            Card {
-                                text,
-                                reason: Reason::Incomplete,
-                                possible_prefix: false,
-                            },
-                            ms,
-                        );
+                        ui.add_card(Card {
+                            text,
+                            reason: Reason::Incomplete,
+                            possible_prefix: false,
+                        });
                     }
                     continue;
                 }
@@ -704,7 +757,7 @@ pub async fn run(
                 eprintln!("\r【{status}】\r");
                 ui.status.send_replace(status);
                 ui.show(Message::Slot("这段未插入，见右下角".into(), false));
-                ui.add_card(card, ms)
+                ui.add_card(card)
             } else {
                 use unicode_segmentation::UnicodeSegmentation;
                 ui.show(Message::Slot(
@@ -725,26 +778,7 @@ pub async fn run(
         })
     {
         eprintln!("【{status}】\r");
-        let (tone, label) = if failed || transcript.uncertain() {
-            (
-                Tone::Error,
-                if transcript.inserted == 0 && transcript.withheld == 0 {
-                    "转写失败，没有插入内容".into()
-                } else {
-                    status.clone()
-                },
-            )
-        } else if transcript.withheld > 0 {
-            (
-                Tone::Partial,
-                status.replace("段未插入，可从终端或托盘复制", "段见右下角"),
-            )
-        } else if transcript.inserted > 0 {
-            (Tone::Done, status.clone())
-        } else {
-            (Tone::Empty, status.clone())
-        };
-        ui.show(Message::State(Face::Terminal(tone, label)));
+        ui.show(Message::State(terminal_face(&transcript, failed, &status)));
         ui.status.send_replace(status);
     } else {
         ui.cancelled(transcript.inserted)
@@ -776,6 +810,75 @@ mod tests {
         }
         fn enter(&self, _: Bound) -> Bound {
             panic!("must never send")
+        }
+    }
+    #[test]
+    fn stop_empty_segment_enter_and_last_check_each_veto_copy() {
+        struct Probe {
+            current: Bound,
+            enter_result: Bound,
+        }
+        impl Desktop for Probe {
+            fn target(&self) -> Bound {
+                self.current
+            }
+            fn insert(&self, _: Bound, _: &str) -> Bound {
+                unreachable!()
+            }
+            fn enter(&self, _: Bound) -> Bound {
+                self.enter_result
+            }
+        }
+        let safe = Ok(Target {
+            pid: 1,
+            window: 2,
+            focus: 3,
+        });
+        for reason in [Reason::Unknown, Reason::Elevated, Reason::Secure] {
+            for auto_send in [true, false] {
+                let settings = Config {
+                    auto_send,
+                    ..Default::default()
+                }
+                .snapshot(false, false);
+                for (stop, empty, current, enter) in [
+                    (Err(reason), safe, safe, safe),
+                    (safe, Err(reason), safe, safe),
+                    (safe, safe, Err(reason), safe),
+                    (safe, safe, safe, Err(reason)),
+                    (safe, safe, safe, safe),
+                ] {
+                    let (tx, _rx, f) = channel();
+                    tx.emit(Event::Toggle);
+                    let mut t = Transcript::default();
+                    t.record("先前普通段", safe);
+                    t.observe(empty);
+                    f.capture_stop(1, || stop);
+                    let mut writes = 0;
+                    let status = finalize(
+                        1,
+                        &f,
+                        &settings,
+                        &t,
+                        false,
+                        &Probe {
+                            current,
+                            enter_result: enter,
+                        },
+                        |_| {
+                            writes += 1;
+                            true
+                        },
+                    )
+                    .unwrap();
+                    let allowed = stop == safe
+                        && empty == safe
+                        && current == safe
+                        && (!auto_send || enter == safe);
+                    assert_eq!(writes, usize::from(allowed));
+                    assert_eq!(status.contains("全文已复制"), allowed);
+                }
+            }
         }
     }
     #[test]
@@ -940,6 +1043,7 @@ mod tests {
                 focus: 1,
             }),
         );
+        fence.capture_stop(1, || Ok(transcript.last.unwrap()));
         assert!(
             finalize(
                 1,

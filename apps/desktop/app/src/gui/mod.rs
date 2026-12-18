@@ -1,5 +1,6 @@
 mod capsule;
 mod card;
+mod fonts;
 mod native;
 pub mod settings;
 
@@ -145,15 +146,20 @@ impl App {
             }
             Message::Slot(label, ok) => self.capsule.notice(label, ok, now),
             Message::Level(level) => self.capsule.rms = level,
+            Message::Card(item) if self.manual_only => self.view.cards.remember(item),
             Message::Card(item) => self.view.show(Some(item), now),
             Message::Review => {
-                self.view.show(None, now);
+                // Reopening recent history must never replace a longer visible batch.
+                if self.manual_only || self.view.cards.batch.is_empty() {
+                    self.view.show(None, now);
+                }
                 self.open_card(el)?;
             }
             Message::Settings(words) => {
                 if let Some((panel, edit)) = &mut self.editor {
                     edit.words = words;
                     panel.window.focus_window();
+                    panel.window.request_redraw();
                 } else {
                     let edit = settings::Editor::open(self.path.clone(), words)?;
                     let panel =
@@ -271,19 +277,27 @@ impl App {
         if let Some(panel) = &mut self.hud
             && panel.window.id() == id
         {
+            panel.overlay_event(&event)?;
             if matches!(event, WindowEvent::RedrawRequested) {
                 panel.draw(|ui| self.capsule.draw(ui, now))?;
             }
         } else if let Some(panel) = &mut self.card
             && panel.window.id() == id
         {
-            let _ = panel.input.on_window_event(&panel.window, &event);
+            panel.overlay_event(&event)?;
             match event {
                 WindowEvent::CursorEntered { .. } => self.view.hover = true,
                 WindowEvent::CursorLeft { .. } => self.view.hover = false,
                 WindowEvent::RedrawRequested => {
                     let mut h = 0;
-                    panel.draw(|ui| h = self.view.draw(ui, now))?;
+                    let missing_font = panel.missing_font;
+                    panel.draw(|ui| {
+                        h = if missing_font {
+                            self.view.font_help(ui, now)
+                        } else {
+                            self.view.draw(ui, now)
+                        }
+                    })?;
                     panel.resize((340, h.clamp(140, 310)))?;
                 }
                 WindowEvent::CloseRequested => self.view.cards.batch.clear(),
@@ -292,8 +306,13 @@ impl App {
         } else if let Some((panel, edit)) = &mut self.editor
             && panel.window.id() == id
         {
-            let response = panel.input.on_window_event(&panel.window, &event);
-            let closing = matches!(event, WindowEvent::CloseRequested);
+            // egui-winit marks RedrawRequested itself as repaint=true.
+            // Only forward non-paint events to avoid a self-sustaining loop.
+            if !matches!(event, WindowEvent::RedrawRequested)
+                && panel.input.on_window_event(&panel.window, &event).repaint
+            {
+                panel.window.request_redraw();
+            }
             let mut close = false;
             match event {
                 WindowEvent::RedrawRequested => panel.draw(|ui| close = edit.draw(ui))?,
@@ -302,9 +321,6 @@ impl App {
                     close = !edit.discard;
                 }
                 _ => (),
-            }
-            if response.repaint || closing {
-                panel.window.request_redraw();
             }
             if close {
                 self.editor = None;
@@ -338,28 +354,32 @@ impl ApplicationHandler<Message> for App {
         let result = self.tick(el);
         self.report(el, result);
         let animated = self.hud.is_some() || self.card.is_some() || self.demo.is_some();
-        if animated || self.editor.is_some() || !self.view.cards.batch.is_empty() {
-            // Input and VAD events must not keep moving the frame deadline.
-            let now = Instant::now();
-            let cadence = Duration::from_millis(if animated { 33 } else { 250 });
+        let now = Instant::now();
+        let mut wake = None;
+        if animated {
+            let cadence = Duration::from_millis(33);
             if now >= self.frame_at {
-                for panel in [
-                    self.hud.as_ref(),
-                    self.card.as_ref(),
-                    self.editor.as_ref().map(|p| &p.0),
-                ]
-                .into_iter()
-                .flatten()
+                for panel in [self.hud.as_ref(), self.card.as_ref()]
+                    .into_iter()
+                    .flatten()
                 {
                     panel.window.request_redraw();
                 }
                 self.frame_at = now + cadence;
             }
-            self.frame_at = self.frame_at.min(now + cadence);
-            el.set_control_flow(ControlFlow::WaitUntil(self.frame_at));
-        } else {
-            el.set_control_flow(ControlFlow::Wait);
+            wake = Some(self.frame_at);
         }
+        if let Some((panel, _)) = &mut self.editor
+            && let Some(deadline) = panel.repaint_at
+        {
+            if deadline <= now {
+                panel.repaint_at = None;
+                panel.window.request_redraw();
+            } else {
+                wake = Some(wake.map_or(deadline, |t| t.min(deadline)));
+            }
+        }
+        el.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

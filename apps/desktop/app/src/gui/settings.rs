@@ -162,7 +162,7 @@ impl Editor {
     fn asr_ui(&mut self, ui: &mut Ui) {
         let c = &mut self.config;
         ui.heading("服务地址");
-        ui.label("设置语音转写服务的基础地址。保存后对新的听写会话生效。");
+        ui.label("设置语音转写服务的基础地址。命令行地址优先，带令牌更换地址需重启。");
         egui::Grid::new("asr").spacing([16., 9.]).show(ui, |ui| {
             ui.label("基础地址");
             ui.add(TextEdit::singleline(&mut c.asr_base_url).desired_width(375.));
@@ -246,6 +246,7 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.checkbox(&mut c.remove_disfluencies, "去除语气词和口吃");
             ui.checkbox(&mut c.copy_full_text, "结束后复制全文到剪贴板");
+            ui.checkbox(&mut c.auto_send, "自动发送（回车）");
         });
         ui.weak("热键修改需重启。标准模式下能量法静音 1.8 秒切段，Silero 不可用时回退能量法。");
     }
@@ -297,7 +298,9 @@ impl Editor {
                         .clicked()
                     {
                         self.feedback = match self.save() {
-                            Ok(()) => "已保存，对新的听写会话生效。".into(),
+                            Ok(()) => {
+                                "已保存。热键及带令牌的地址变更需重启，命令行参数优先。".into()
+                            }
                             Err(e) => format!("保存失败，{e}"),
                         }
                     }
@@ -316,10 +319,12 @@ fn settings_round_trip_and_conflict() {
     let mut edit = Editor::open(file.clone(), true).unwrap();
     edit.config.hotword_raw_text = "岭南\nLingnan\nlingnan".into();
     edit.key = "k".into();
+    edit.config.auto_send = true;
     edit.save().unwrap();
     assert!(!edit.dirty());
     let cfg = load(&file, false).unwrap();
     assert_eq!(cfg.hotkey, 'K');
+    assert!(cfg.snapshot(false, false).send);
     assert_eq!(cfg.snapshot(false, false).context(), Some("岭南\nLingnan"));
     assert!(
         fs::read_to_string(&file)

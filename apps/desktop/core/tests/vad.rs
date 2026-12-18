@@ -221,3 +221,68 @@ fn unsegmented_speech_suppresses_silence_without_starting_failover() {
         assert_eq!(s.tick(29000).notice, Some(Notice::Silent));
     }
 }
+
+fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ios/Voice2TextiOSTests/Fixtures/vad_zh_speech_16k.wav"
+    );
+    let samples: Vec<_> = hound::WavReader::open(path)
+        .unwrap()
+        .into_samples::<i16>()
+        .map(|v| f64::from(v.unwrap()))
+        .collect();
+    for (start, len) in [
+        (19424, 4096),
+        (19488, 4608),
+        (19944, 5120),
+        (19768, 6144),
+        (44144, 8192),
+    ] {
+        let part = &samples[start..start + len];
+        let level = (part.iter().map(|v| v * v).sum::<f64>() / len as f64).sqrt();
+        let weak: Vec<_> = part
+            .iter()
+            .map(|v| (v * 120. / level).round() as f32 / 32767.)
+            .collect();
+        for with_floor in [false, true] {
+            let mut pipe = make_pipe();
+            if with_floor {
+                let mut rng = 42u32;
+                let noise: Vec<_> = (0..80000)
+                    .map(|_| {
+                        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        ((rng % 361) as f32 - 180.) / 32768.
+                    })
+                    .collect();
+                assert!(pipe.push(&noise).is_empty());
+            }
+            assert!(pipe.push(&weak).is_empty());
+            assert!(
+                pipe.finish().is_some_and(|tail| tail.ends_with(&weak)),
+                "{len} samples, floor={with_floor}"
+            );
+        }
+    }
+}
+#[test]
+fn quiet_mandarin_survives_even_when_unconfirmed() {
+    for frames in [0, usize::MAX] {
+        quiet_mandarin(|| make(Mode::Standard, 0.8, frames));
+    }
+}
+#[test]
+#[ignore = "requires local Silero and ONNX Runtime"]
+fn quiet_mandarin_real_silero() {
+    quiet_mandarin(|| {
+        let model = Silero::load(
+            std::path::Path::new(&std::env::var("ORT_DYLIB_PATH").unwrap()),
+            std::path::Path::new(&std::env::var("SILERO_MODEL").unwrap()),
+        )
+        .unwrap();
+        Pipeline::new(
+            Config::default().snapshot(false, false),
+            Some(Box::new(model)),
+        )
+    });
+}

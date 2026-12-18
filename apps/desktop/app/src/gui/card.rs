@@ -80,6 +80,42 @@ impl View {
             "复制"
         }
     }
+    fn copy(&mut self, index: Option<usize>, now: u64) {
+        let ok = match index {
+            Some(i) => self.clipboard.write(&self.cards.batch[i].text),
+            None => self.clipboard.write(&self.cards.combined()),
+        }
+        .is_ok();
+        self.feedback = Some((index, ok, now + 1600));
+    }
+
+    // Keep explicit recovery available even if no CJK font is installed.
+    // Never imply that the transcript has been previewed.
+    pub fn font_help(&mut self, ui: &mut Ui, now: u64) -> u32 {
+        ui.painter().rect_filled(ui.max_rect(), 0, HUD);
+        Frame::NONE.inner_margin(14).show(ui, |ui| {
+            ui.set_width(312.);
+            ui.label(super::fonts::HELP);
+            ui.label(format!(
+                "Preview unavailable. This batch may contain private text ({} segments).",
+                self.cards.batch.len()
+            ));
+            ui.horizontal(|ui| {
+                let label = match self.feedback {
+                    Some((_, true, _)) => "Copied",
+                    Some((_, false, _)) => "Copy failed. Retry",
+                    None => "Copy entire batch",
+                };
+                if ui.button(label).clicked() {
+                    self.copy(None, now);
+                }
+                if ui.button("Close").clicked() {
+                    self.cards.batch.clear();
+                }
+            });
+        });
+        160
+    }
     pub fn draw(&mut self, ui: &mut Ui, now: u64) -> u32 {
         let n = self.cards.batch.len();
         let Some(item) = self.cards.batch.last() else {
@@ -151,12 +187,7 @@ impl View {
             ui.painter().rect_filled(line, 1, BLUE);
         });
         if let Some(index) = action {
-            let ok = match index {
-                Some(i) => self.clipboard.write(&self.cards.batch[i].text),
-                None => self.clipboard.write(&self.cards.combined()),
-            }
-            .is_ok();
-            self.feedback = Some((index, ok, now + 1600));
+            self.copy(index, now);
         }
         if close {
             self.cards.batch.clear();

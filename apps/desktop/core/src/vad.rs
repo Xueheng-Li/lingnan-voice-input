@@ -196,7 +196,43 @@ fn rms(frame: &[f32]) -> f32 {
         as f32
 }
 
+// The retained pre-roll alone is not evidence of noise. Require at least
+// two seconds of matching low, uncorrelated frames, including the history
+// trimmed from the buffer. A voiced frame, device change or cut resets it.
+#[derive(Default)]
+struct NoiseHistory {
+    level: f32,
+    samples: usize,
+}
+impl NoiseHistory {
+    fn matches(frame: &[f32], level: f32, baseline: f32) -> bool {
+        if !(0.002..0.012).contains(&level) || (level - baseline).abs() > baseline * 0.20 {
+            return false;
+        }
+        let lag = frame.windows(2).map(|pair| pair[0] * pair[1]).sum::<f32>();
+        lag.abs() < 0.30 * frame.len() as f32 * level * level
+    }
+    fn observe(&mut self, frame: &[f32], level: f32, speech: bool) {
+        if speech || !Self::matches(frame, level, level) {
+            *self = Self::default();
+        } else {
+            if (level - self.level).abs() > self.level * 0.20 {
+                self.level = level;
+                self.samples = 0;
+            }
+            self.samples = self.samples.saturating_add(frame.len());
+        }
+    }
+    fn noise_tail(&self, data: &[f32]) -> bool {
+        self.samples >= 32000
+            && data.len() <= 16000
+            && data
+                .last_chunk::<512>()
+                .is_some_and(|f| Self::matches(f, rms(f), self.level))
+    }
+}
 pub struct Pipeline {
+    noise: NoiseHistory,
     settings: Settings,
     model: Option<Box<dyn Probability>>,
     speech: Activity,
@@ -216,6 +252,7 @@ impl Pipeline {
             None
         };
         Self {
+            noise: NoiseHistory::default(),
             settings,
             model,
             speech: Activity::default(),
@@ -253,6 +290,7 @@ impl Pipeline {
         }
     }
     pub fn reset_stream(&mut self) {
+        self.noise = NoiseHistory::default();
         self.buffer.append(&mut self.pending);
         self.speech.smooth = None;
         if self.speech.voiced == 0 {
@@ -272,7 +310,8 @@ impl Pipeline {
                 break;
             }
             let frame: &[f32; 512] = self.pending.as_slice().try_into().unwrap();
-            self.energy.step(rms(frame), self.settings.mode);
+            let level = rms(frame);
+            self.energy.step(level, self.settings.mode);
             if let Some(model) = self.model.as_mut() {
                 let start = Instant::now();
                 let p = model.step(frame);
@@ -286,6 +325,8 @@ impl Pipeline {
                     self.model = None
                 }
             }
+            self.noise
+                .observe(frame, level, self.energy.active || self.speech.run > 0);
             self.buffer.extend_from_slice(frame);
             self.pending.clear();
             let commit = if self.model.is_some() {
@@ -389,26 +430,14 @@ impl Pipeline {
         } else {
             self.energy.heard
         };
-        // Idle trimming retains ~0.5 s of pre-roll. Don't upload a stationary
-        // noise floor at EOF, but preserve short stops and quiet, varying speech.
-        let level = rms(data);
-        if manual
-            && !confirmed
-            && data.len() >= 4096
-            && level < 0.012
-            && data
-                .as_chunks::<512>()
-                .0
-                .iter()
-                .all(|f| (rms(f) - level).abs() < level * 0.25)
-            && rms(data.rchunks(512).next().unwrap()) < level * 1.5
-        {
-            return false;
-        }
-        (manual || confirmed) && data.len() > min && level > threshold
+        (manual || confirmed)
+            && data.len() > min
+            && rms(data) > threshold
+            && (confirmed || !self.noise.noise_tail(data))
     }
     fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
         let accept = self.accepts(&self.buffer, manual);
+        self.noise = NoiseHistory::default();
         self.speech = Activity {
             smooth: self.speech.smooth,
             ..Activity::default()

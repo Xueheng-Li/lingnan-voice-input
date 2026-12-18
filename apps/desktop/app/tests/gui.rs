@@ -9,7 +9,7 @@ use std::{
 };
 use x11rb::{
     connection::Connection,
-    protocol::{xproto::*, xtest},
+    protocol::{shape, xproto::*, xtest},
 };
 struct Process(Child);
 impl Drop for Process {
@@ -19,9 +19,7 @@ impl Drop for Process {
     }
 }
 
-#[test]
-#[ignore = "requires Xvfb and X11 runtime libraries"]
-fn overlay_focus_and_copy() -> Result<()> {
+fn isolated_display() -> Result<(Process, String)> {
     let mut server = Process(
         Command::new("Xvfb")
             .args([
@@ -39,6 +37,68 @@ fn overlay_focus_and_copy() -> Result<()> {
     let mut number = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut number)?;
     let display = format!(":{}", number.trim().parse::<u32>()?);
+    Ok((server, display))
+}
+
+#[test]
+#[ignore = "requires Xvfb and X11 runtime libraries"]
+fn settings_idle_waits_for_events() -> Result<()> {
+    let (_server, display) = isolated_display()?;
+    let dir = tempfile::tempdir()?;
+    let mut editor = Process(
+        Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
+            .env("DISPLAY", &display)
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .arg("--settings")
+            .arg("--config")
+            .arg(dir.path().join("settings.json"))
+            .spawn()?,
+    );
+    let cpu = || -> Result<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", editor.0.id()))?;
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        Ok(fields[11].parse::<u64>()? + fields[12].parse::<u64>()?)
+    };
+    sleep(Duration::from_secs(1));
+    let (x, screen) = x11rb::connect(Some(&display))?;
+    let root = x.setup().roots[screen].root;
+    assert!(
+        x.query_tree(root)?.reply()?.children.into_iter().any(|id| {
+            x.get_window_attributes(id)
+                .ok()
+                .and_then(|r| r.reply().ok())
+                .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+        }),
+        "settings window never appeared"
+    );
+    let before = cpu()?;
+    sleep(Duration::from_secs(4));
+    let ticks = cpu()? - before;
+    let hz = String::from_utf8(Command::new("getconf").arg("CLK_TCK").output()?.stdout)?
+        .trim()
+        .parse::<u64>()?;
+    assert!(editor.0.try_wait()?.is_none());
+    eprintln!("settings idle CPU: {ticks} ticks over 4 seconds ({hz} Hz)");
+    assert!(ticks * 10 < 4 * hz, "idle editor kept repainting");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Xvfb and X11 runtime libraries"]
+fn overlay_focus_and_copy() -> Result<()> {
+    check_overlay(1.)?;
+    check_overlay(1.5)
+}
+
+fn check_overlay(scale: f64) -> Result<()> {
+    let px = |n: i16| (f64::from(n) * scale).round() as i16;
+    let (_server, display) = isolated_display()?;
     let (x, screen) = x11rb::connect(Some(&display))?;
     let root = x.setup().roots[screen].root;
     let sentinel = x.generate_id()?;
@@ -63,7 +123,7 @@ fn overlay_focus_and_copy() -> Result<()> {
     let mut demo = Process(
         Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
             .env("DISPLAY", &display)
-            .env("WINIT_X11_SCALE_FACTOR", "1")
+            .env("WINIT_X11_SCALE_FACTOR", scale.to_string())
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
             .env_remove("XDG_SESSION_TYPE")
@@ -87,11 +147,28 @@ fn overlay_focus_and_copy() -> Result<()> {
                 continue;
             }
             let g = x.get_geometry(id)?.reply()?;
-            if g.height == 38 && g.width == 190 && g.x == 545 && g.y == 718 {
+            // A resize can be observed before its corresponding Shape update.
+            let region = shape::query_extents(&x, id)?.reply()?;
+            if !region.bounding_shaped
+                || region.bounding_shape_extents_width != g.width
+                || region.bounding_shape_extents_height != g.height
+            {
+                continue;
+            }
+            if g.height as i16 == px(38)
+                && g.width as i16 == px(190)
+                && g.x == (1280 - px(190)) / 2
+                && g.y == 800 - px(82)
+            {
                 recording = true;
             }
-            if g.width == 340 && g.x == 920 && g.height != 210 && g.y + g.height as i16 == 780 {
-                break 'card (g.x + 90, 780 - 37);
+            let bottom = 800 - px(16);
+            if g.width as i16 == px(340)
+                && g.x == 1280 - px(356)
+                && g.height as i16 != px(210)
+                && g.y + g.height as i16 == bottom
+            {
+                break 'card (g.x + px(90), bottom - px(37));
             }
         }
         sleep(Duration::from_millis(100));

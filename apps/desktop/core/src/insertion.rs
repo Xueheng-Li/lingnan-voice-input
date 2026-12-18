@@ -77,14 +77,14 @@ impl Card {
     }
 }
 impl Cards {
-    pub fn add(&mut self, c: Card, now: u64) {
-        self.recent.push_back(c.clone());
+    pub fn remember(&mut self, c: Card) {
+        self.recent.push_back(c);
         if self.recent.len() > 20 {
             self.recent.pop_front();
         }
-        if self.batch.len() == 20 {
-            self.batch.remove(0);
-        }
+    }
+    pub fn add(&mut self, c: Card, now: u64) {
+        self.remember(c.clone());
         self.batch.push(c);
         self.restart(now)
     }
@@ -141,6 +141,13 @@ impl Transcript {
     pub fn uncertain(&self) -> bool {
         self.uncertain
     }
+    // Observe the binding independently of ASR success or cleaned text.
+    pub fn observe(&mut self, bound: Bound) {
+        self.private_target |= matches!(
+            bound,
+            Err(Reason::Secure | Reason::Elevated | Reason::Unknown)
+        );
+    }
     pub fn record(&mut self, text: &str, result: Bound) -> Option<Card> {
         self.record_attempt(
             text,
@@ -154,10 +161,7 @@ impl Transcript {
         let result = attempt.result;
         let possible_prefix = attempt.unconfirmed();
         self.uncertain |= possible_prefix;
-        self.private_target |= matches!(
-            result,
-            Err(Reason::Secure | Reason::Elevated | Reason::Unknown)
-        );
+        self.observe(result);
         use unicode_segmentation::UnicodeSegmentation;
         if text.is_empty() {
             return None;
@@ -214,6 +218,27 @@ fn secure_and_copy() {
     assert_eq!(t.clipboard(false, false), None);
 }
 #[test]
+fn visible_batch_preserves_order_beyond_recent_limit() {
+    let mut c = Cards::default();
+    for n in 1..=21 {
+        c.tick(n * 2000, false);
+        c.add(
+            Card {
+                possible_prefix: false,
+                text: format!("[{n}]"),
+                reason: Reason::Unknown,
+            },
+            n * 2000,
+        );
+    }
+    let expected = |start| (start..=21).map(|i| format!("[{i}]")).collect::<String>();
+    assert_eq!(c.combined(), expected(1));
+    c.tick(62000, false);
+    assert!(c.batch.is_empty());
+    c.reopen(63000);
+    assert_eq!(c.combined(), expected(2));
+}
+#[test]
 fn card_timers() {
     let mut c = Cards::default();
     for _ in 0..21 {
@@ -228,7 +253,7 @@ fn card_timers() {
     }
     c.tick(1000, true);
     c.tick(22000, false);
-    assert_eq!(c.batch.len(), 20);
+    assert_eq!(c.batch.len(), 21);
     c.copied(22000);
     c.tick(23600, false);
     assert!(c.batch.is_empty());

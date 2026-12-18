@@ -29,6 +29,34 @@ fn send(tx: &Output, event: Audio) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("会话已结束"))
 }
 
+// The recorder is the sole producer. Leave room for reliable events and
+// remember speech until the consumer catches up, even if meter frames drop.
+fn publish_meter(tx: &Output, level: f32, speech: &mut bool) {
+    if tx.capacity() == tx.max_capacity()
+        && tx.try_send(Ok(Audio::Heartbeat(level, *speech))).is_ok()
+    {
+        *speech = false;
+    }
+}
+
+#[test]
+fn stalled_consumer_does_not_block_meter_or_lose_speech() {
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut speech = false;
+    publish_meter(&tx, 0., &mut speech);
+    speech = true;
+    for _ in 0..100 {
+        publish_meter(&tx, 0., &mut speech);
+    }
+    assert_eq!(rx.len(), 1);
+    send(&tx, Audio::Long).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Ok(Audio::Heartbeat(_, false)))));
+    assert!(matches!(rx.try_recv(), Ok(Ok(Audio::Long))));
+    publish_meter(&tx, 0.1, &mut speech);
+    assert!(matches!(rx.try_recv(), Ok(Ok(Audio::Heartbeat(_, true)))));
+    assert!(!speech);
+}
+
 pub type Capture = fn(u64, Fence, Settings, Option<String>, bool) -> Receiver<Result<Audio>>;
 pub fn start(
     id: u64,
@@ -212,6 +240,7 @@ fn record<M: Input>(
     };
     let mut retired = None;
     let mut confirmed = false;
+    let mut speech = false;
     let mut heartbeat = Instant::now();
     let mut probe = Instant::now();
     loop {
@@ -272,8 +301,9 @@ fn record<M: Input>(
                     fence.binding(id, || Native.target())
                 }
             })?;
+            speech |= pipe.speaking();
             if report {
-                send(tx, Audio::Heartbeat(level, pipe.speaking()))?;
+                publish_meter(tx, level, &mut speech);
                 heartbeat = Instant::now()
             }
         } else {

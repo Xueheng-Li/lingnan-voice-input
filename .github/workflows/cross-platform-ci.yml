@@ -67,7 +67,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev pkg-config xvfb libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fontconfig fonts-noto-cjk
+          sudo apt-get install -y libasound2-dev pkg-config xvfb libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fontconfig fonts-dejavu-core fonts-noto-cjk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -97,7 +97,9 @@ jobs:
       - name: Check overlay focus and explicit copy on an isolated display
         if: runner.os == 'Linux'
         working-directory: apps/desktop
-        run: cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
+        run: |
+          cargo test --locked -p lingnan-voice-desktop limited_fontconfig -- --ignored
+          cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
       - name: Lint desktop
         working-directory: apps/desktop
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

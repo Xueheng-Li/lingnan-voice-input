@@ -433,7 +433,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         for (v, c) in icon
             .szTip
             .iter_mut()
-            .zip("Voice2Text 左键听写，右键菜单，中键复制未插入文字".encode_utf16())
+            .zip("Voice2Text 左键听写，右键菜单，中键查看未插入文字".encode_utf16())
         {
             *v = c
         }
@@ -468,7 +468,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
             epoch = active;
             if status.has_changed().unwrap_or(false) {
                 let text = format!(
-                    "Voice2Text · {}\n左键听写，右键菜单，中键复制最近未插入文字",
+                    "Voice2Text · {}\n左键听写，右键菜单，中键查看未插入文字",
                     status.borrow_and_update().as_str()
                 );
                 icon.szTip.fill(0);

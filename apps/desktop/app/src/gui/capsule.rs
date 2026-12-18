@@ -126,10 +126,17 @@ impl Capsule {
         let y = r.center().y;
         let time = now as f32 / 1000.;
         p.rect_filled(r, 0, super::HUD);
-        if matches!(
-            self.face,
-            Face::Finishing(_) | Face::Recording { busy: true, .. }
-        ) {
+        if self.slot.is_none()
+            && matches!(
+                self.face,
+                Face::Finishing(_)
+                    | Face::Recording {
+                        busy: true,
+                        warning: false,
+                        ..
+                    }
+            )
+        {
             let x = (time * 0.75).fract() * (r.width() + 80.) - 40.;
             for i in -32i32..32 {
                 p.rect_filled(

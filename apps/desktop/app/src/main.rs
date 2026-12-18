@@ -334,7 +334,7 @@ async fn main() -> Result<()> {
     if args.seconds.is_none() {
         controls(tx.clone(), key, updates);
         eprintln!(
-            "长按和多击受限，使用 Ctrl+Shift+{key} 或托盘切换。终端空格切换，p 请求本次 AI 润色，Esc 取消，c 复制最近未插入文字，v 查看卡片，q 退出\r"
+            "长按和多击受限，使用 Ctrl+Shift+{key} 或托盘切换。终端空格切换，p 请求本次 AI 润色，Esc 取消，c 请求复制未插入文字，v 查看卡片，q 退出\r"
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !fence.capabilities().ready() {
