@@ -5,12 +5,14 @@ import json
 import os
 import stat
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 import soundfile as sf
+from fastapi.testclient import TestClient
 from starlette.datastructures import UploadFile
 
 import server
@@ -290,6 +292,41 @@ def test_delete_during_normalization(runtime, wav, monkeypatch):
         assert (await server.get_job(jid)).status_code == 404
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", ["mkdir", "collision", "write", "state"])
+def test_job_storage_failure_is_503_and_only_cleans_own_upload(runtime, monkeypatch, wav, fault):
+    upload = Path(wav(1)).read_bytes()
+    root = Path(server.JOBS_DIR)
+    existing = root / ("a" * 32)
+    existing.mkdir()
+    sentinel = existing / "audio.wav"
+    sentinel.write_bytes(b"keep")
+    if fault == "mkdir":
+        monkeypatch.setattr(os, "mkdir", Mock(side_effect=PermissionError("private path")))
+    elif fault == "collision":
+        monkeypatch.setattr(server.uuid, "uuid4", lambda: Mock(hex=existing.name))
+    elif fault == "write":
+        private_file = server._private_file
+
+        @contextmanager
+        def fail_write(path, mode):
+            with private_file(path, mode) as stream:
+                if mode == "xb":
+                    stream.write(b"partial")
+                    raise OSError("disk full")
+                yield stream
+
+        monkeypatch.setattr(server, "_private_file", fail_write)
+    else:
+        monkeypatch.setattr(server, "_save_state", Mock(side_effect=PermissionError()))
+
+    client = TestClient(server.app, raise_server_exceptions=False)
+    response = client.post("/v1/jobs", files={"file": ("audio.wav", upload, "audio/wav")})
+    assert response.status_code == 503
+    assert response.json() == {"error": "job storage unavailable"}
+    assert server.job_queue.empty()
+    assert list(root.iterdir()) == [existing] and sentinel.read_bytes() == b"keep"
 
 
 def test_cancelled_upload_removes_private_directory(runtime, monkeypatch, wav):

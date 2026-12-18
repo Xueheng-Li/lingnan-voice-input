@@ -843,6 +843,10 @@ async def health():
 # Async transcription job endpoints (additive)
 # ---------------------------------------------------------------------------
 
+def _job_storage_unavailable():
+    return JSONResponse(status_code=503, content={"error": "job storage unavailable"})
+
+
 @app.post("/v1/jobs")
 async def create_job(
     file: Annotated[UploadFile, File()],
@@ -871,7 +875,11 @@ async def create_job(
 
     job_id = uuid.uuid4().hex
     jd = _job_dir(job_id)
-    os.mkdir(jd, mode=0o700)
+    try:
+        os.mkdir(jd, mode=0o700)
+    except OSError:
+        # A colliding directory belongs to another job. Never clean it up.
+        return _job_storage_unavailable()
 
     ext = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
     audio_filename = "audio" + ext
@@ -894,6 +902,9 @@ async def create_job(
     except asyncio.CancelledError:
         _cleanup_job(job_id)
         raise
+    except OSError:
+        _cleanup_job(job_id)
+        return _job_storage_unavailable()
     except Exception as e:  # noqa: BLE001
         _cleanup_job(job_id)
         return JSONResponse(
@@ -936,7 +947,7 @@ async def create_job(
         _save_state(job_id, st)
     except OSError:
         _cleanup_job(job_id)
-        return JSONResponse(status_code=503, content={"error": "job storage unavailable"})
+        return _job_storage_unavailable()
     job_queue.put_nowait(job_id)
 
     return {
