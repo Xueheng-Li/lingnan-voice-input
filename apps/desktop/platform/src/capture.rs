@@ -64,6 +64,22 @@ pub struct Chunk {
     pub backlog: usize,
 }
 
+// With ALSA's elapsed-time clock the first capture can precede stream
+// creation. CPAL 0.17.3 stores a negative subsecond remainder as u32.
+// Only repair this noncanonical representation within the startup window.
+#[cfg(target_os = "linux")]
+fn alsa_capture(ts: cpal::InputStreamTimestamp) -> cpal::StreamInstant {
+    use cpal::StreamInstant;
+    if (StreamInstant::new(0, 0)..StreamInstant::new(0, 100_000_000)).contains(&ts.callback)
+        && let Some(before_zero) = StreamInstant::new(0, u32::MAX).duration_since(&ts.capture)
+        && before_zero < Duration::from_millis(100)
+    {
+        // u32::MAX represents -1 ns.
+        return StreamInstant::new(-1, 999_999_999 - before_zero.subsec_nanos());
+    }
+    ts.capture
+}
+
 fn open<T: SizedSample + Send + Copy + 'static>(
     device: &cpal::Device,
     config: &StreamConfig,
@@ -80,10 +96,14 @@ where
         move |data: &[T], info| {
             let frames = data.len() / channels;
             let timestamp = info.timestamp();
+            #[cfg(target_os = "linux")]
+            let capture = alsa_capture(timestamp);
+            #[cfg(not(target_os = "linux"))]
+            let capture = timestamp.capture;
             let received = Instant::now();
             let Some(at) = timestamp
                 .callback
-                .duration_since(&timestamp.capture)
+                .duration_since(&capture)
                 .and_then(|delay| received.checked_sub(delay))
             else {
                 lost.fail();
@@ -95,7 +115,7 @@ where
                 .try_send(Block {
                     frames,
                     at,
-                    capture: timestamp.capture,
+                    capture,
                     convert: Box::new(move || raw.into_iter().map(f32::from_sample_).collect()),
                 })
                 .is_err()
@@ -343,6 +363,36 @@ mod tests {
     use super::*;
     use crate::desktop::{Event, channel};
     use lingnan_core::{audio::wav, insertion::Reason};
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_startup_wrap_preserves_latency_and_continuity() {
+        use cpal::{InputStreamTimestamp, StreamInstant};
+        let mut ts = InputStreamTimestamp {
+            callback: StreamInstant::new(0, 10_656_251),
+            capture: StreamInstant::new(0, 4_294_557_788),
+        };
+        let first = alsa_capture(ts);
+        assert_eq!(
+            ts.callback.duration_since(&first),
+            Some(Duration::from_nanos(11_065_759))
+        );
+        ts.capture = StreamInstant::new(0, 11_200_469);
+        ts.callback = StreamInstant::new(0, 22_266_228);
+        assert_eq!(
+            alsa_capture(ts).duration_since(&first),
+            Some(Duration::from_nanos(11_609_977))
+        );
+        // Genuine future timestamps and out-of-window corruption still fail.
+        for (callback, capture) in [
+            (10, 11),
+            (100_000_000, u32::MAX),
+            (0, u32::MAX - 100_000_000),
+        ] {
+            ts.callback = StreamInstant::new(0, callback);
+            ts.capture = StreamInstant::new(0, capture);
+            assert!(ts.callback.duration_since(&alsa_capture(ts)).is_none());
+        }
+    }
     fn fake(fence: Fence, rate: u32) -> (Sender<Block>, Mic) {
         let (tx, rx) = mpsc::channel(8);
         (

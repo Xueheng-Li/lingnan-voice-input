@@ -47,8 +47,15 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
                     break
                 total += n
                 capped |= n >= limit
-                segments.append({"start": offset + segment.start, "end": offset + segment.end,
-                                 "text": segment.text})
+                # Short VAD tails can decode to a stray word despite near-certain
+                # no-speech. Keep confident short words and charge tokens even
+                # when suppressing a low-confidence tail.
+                noise_tail = (len(samples) <= audio.samplerate
+                              and segment.no_speech_prob >= 0.95
+                              and segment.avg_logprob <= -0.5)
+                if not noise_tail:
+                    segments.append({"start": offset + segment.start, "end": offset + segment.end,
+                                     "text": segment.text})
                 if stop() or total >= max_tokens:
                     break
             stop()

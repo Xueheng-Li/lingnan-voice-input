@@ -89,7 +89,8 @@ def test_mlx_bounded_hotwords(monkeypatch, wav):
 def cpu(monkeypatch):
     monkeypatch.setenv("ASR_BACKEND", "cpu")
     model = Mock()
-    segment = SimpleNamespace(start=0, end=1, tokens=[1, 2], text="岭南")
+    segment = SimpleNamespace(start=0, end=1, tokens=[1, 2], text="岭南",
+                              no_speech_prob=0.01, avg_logprob=-0.2)
     model.transcribe.side_effect = lambda *a, **kw: (iter([segment]), None)
     loader = Mock(return_value=model)
     monkeypatch.setitem(sys.modules, "faster_whisper", SimpleNamespace(WhisperModel=loader))
@@ -117,6 +118,23 @@ def test_cpu_skips_only_digital_silence(cpu, wav, quiet_wav):
         out = upload(client, quiet_wav(16, leading_silence=15)).json()
         assert out["segments"] == [{"start": 15, "end": 16, "text": "岭南"}]
         cpu[1].transcribe.assert_called_once()
+
+
+@pytest.mark.parametrize("seconds,no_speech,logprob,kept", [
+    (1, 0.974, -0.794, False),
+    (1, 0.974, -0.2, True),
+    (1, 0.1, -0.794, True),
+    (2, 0.974, -0.794, True),
+])
+def test_cpu_short_noise_tail(cpu, quiet_wav, seconds, no_speech, logprob, kept):
+    segment = SimpleNamespace(start=0, end=seconds, tokens=[1], text="you",
+                              no_speech_prob=no_speech, avg_logprob=logprob)
+    cpu[1].transcribe.side_effect = lambda *a, **kw: (iter([segment]), None)
+    with TestClient(server.app) as client:
+        result = upload(client, quiet_wav(seconds)).json()
+        assert result["text"] == ("you" if kept else "")
+        assert bool(result["segments"]) == kept
+        assert result["generation_tokens"] == 1 and result["stopped"] == "eos"
 
 
 def test_cpu_http_errors_and_recovery(cpu, quiet_wav):
