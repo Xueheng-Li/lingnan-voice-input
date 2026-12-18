@@ -1077,6 +1077,40 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_delivery_vetoes_enter_and_copy_even_if_focus_returns() {
+        let settings = Config {
+            auto_send: true,
+            copy_full_text: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for reason in [Reason::Partial, Reason::Changed] {
+            let (tx, _rx, fence) = channel();
+            tx.emit(Event::Toggle);
+            let mut transcript = Transcript::default();
+            let card = transcript
+                .record_attempt(
+                    "未确认",
+                    Attempt {
+                        result: Err(reason),
+                        dispatched: true,
+                    },
+                )
+                .unwrap();
+            assert!(card.possible_prefix);
+            transcript.record("后段", Ok(SAFE));
+            fence.capture_stop(1, || Ok(SAFE));
+            let desktop = TimedDesktop::default();
+            let done = finalize(1, &fence, &settings, &transcript, false, &desktop, |_| {
+                panic!("unexpected copy")
+            })
+            .unwrap();
+            assert_eq!(desktop.enters.get(), 0);
+            assert!(!done.copied);
+        }
+    }
+
+    #[test]
     fn deadline_and_focus_only_veto_pending_actions() {
         let settings = Config {
             auto_send: true,

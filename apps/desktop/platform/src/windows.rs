@@ -1,6 +1,7 @@
 //! Bind native Edit controls by HWND and modern text fields by UI Automation.
 mod automation;
 use crate::desktop::{Desktop, Event, Events, Surface};
+use automation::{Evidence, Probe};
 use lingnan_core::insertion::{Bound, Reason, Target, check};
 use std::{
     mem::size_of,
@@ -111,9 +112,10 @@ struct Inspected {
     raw: Target,
     target: Target,
     classic: bool,
+    evidence: Evidence,
 }
 
-fn inspect() -> Result<Inspected, Reason> {
+fn inspect(probe: Probe) -> Result<Inspected, Reason> {
     let raw = snapshot()?;
     let focus = raw.focus as HWND;
     // SAFETY: the class buffer length is in UTF-16 units. Treat a missing
@@ -128,19 +130,17 @@ fn inspect() -> Result<Inspected, Reason> {
             return Err(Reason::Unknown);
         }
         let classic = String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("edit");
-        let target = if classic {
+        let (target, evidence) = if classic {
             const EM_GETPASSWORDCHAR: u32 = 0x00d2;
             check_edit(GetWindowLongW(focus, GWL_STYLE), || {
                 query(focus, EM_GETPASSWORDCHAR, 0, 0)
             })?;
-            raw
+            (raw, Evidence::None)
         } else {
             // Keep the opaque UIA token separate from real HWNDs. Only
             // classic controls may receive the Edit-specific messages below.
-            Target {
-                focus: automation::focus(raw.pid, raw.focus)?,
-                ..raw
-            }
+            let (focus, evidence) = automation::focus(raw.pid, raw.focus, probe)?;
+            (Target { focus, ..raw }, evidence)
         };
         if snapshot()? != raw {
             return Err(Reason::Unknown);
@@ -149,12 +149,13 @@ fn inspect() -> Result<Inspected, Reason> {
             raw,
             target,
             classic,
+            evidence,
         })
     }
 }
 
 fn foreground() -> Bound {
-    inspect().map(|i| i.target)
+    inspect(Probe::Focus).map(|i| i.target)
 }
 
 fn check_edit(style: i32, mask: impl FnOnce() -> Result<usize, Reason>) -> Result<(), Reason> {
@@ -302,7 +303,11 @@ fn send(
     valid: &dyn Fn() -> bool,
     dispatched: &mut bool,
 ) -> Bound {
-    let inspected = inspect();
+    let inspected = inspect(if text.is_some() {
+        Probe::Anchor
+    } else {
+        Probe::Focus
+    });
     let target = check(bound, inspected.map(|i| i.target))?;
     let inspected = inspected?;
     if text.is_some_and(|s| s.is_empty() || s.contains('\0')) {
@@ -364,14 +369,100 @@ fn send(
         }
         return Err(Reason::Partial);
     }
-    // A modern provider may be busy processing the queued characters.
-    // Confirm the HWNDs here. Enter and clipboard each require fresh UIA
-    // evidence before they can proceed, even after a full event count.
-    if text.is_some() {
-        check(Ok(inspected.raw), snapshot())?;
-    }
-    Ok(target)
+    let Some(text) = text else {
+        return Ok(target);
+    };
+    let Evidence::Anchor(start) = inspected.evidence else {
+        return Err(Reason::Partial);
+    };
+    let text: std::sync::Arc<str> = text.into();
+    confirm_modern(inspected, valid, || {
+        std::thread::sleep(Duration::from_millis(45));
+        inspect(Probe::Match {
+            generation: target.focus,
+            start,
+            text: text.clone(),
+        })
+    })?;
+    check(bound, foreground())
 }
+
+fn confirm_modern(
+    before: Inspected,
+    valid: &dyn Fn() -> bool,
+    mut observe: impl FnMut() -> Result<Inspected, Reason>,
+) -> Bound {
+    for _ in 0..24 {
+        if !valid() {
+            break;
+        }
+        let current = observe()?;
+        // A browser may keep both HWNDs while changing the focused DOM node.
+        // Retry observations only. A failed attempt remains dispatched.
+        check(Ok(before.raw), Ok(current.raw))?;
+        check(Ok(before.target), Ok(current.target))?;
+        if current.evidence == Evidence::Matched && valid() {
+            return Ok(before.target);
+        }
+    }
+    Err(Reason::Partial)
+}
+#[test]
+fn swallowed_truncated_and_retargeted_input_keeps_the_whole_card() {
+    use lingnan_core::insertion::{Attempt, Transcript};
+    let raw = Target {
+        pid: 1,
+        window: 2,
+        focus: 3,
+    };
+    let before = Inspected {
+        raw,
+        target: Target { focus: 10, ..raw },
+        classic: false,
+        evidence: Evidence::Anchor(7),
+    };
+    let swallowed = Inspected {
+        evidence: Evidence::None,
+        ..before
+    };
+    let moved = Inspected {
+        target: Target { focus: 11, ..raw },
+        evidence: Evidence::Matched,
+        ..before
+    };
+    for (after, reason) in [(swallowed, Reason::Partial), (moved, Reason::Changed)] {
+        let result = confirm_modern(before, &|| true, || Ok(after));
+        assert_eq!(result, Err(reason));
+        let mut transcript = Transcript::default();
+        let card = transcript
+            .record_attempt(
+                "完整文本",
+                Attempt {
+                    result,
+                    dispatched: true,
+                },
+            )
+            .unwrap();
+        assert!(card.possible_prefix && transcript.uncertain());
+        assert_eq!(card.text, "完整文本");
+        assert_eq!(transcript.inserted, 0);
+        assert!(transcript.last.is_none());
+        assert_eq!(transcript.clipboard(true, false), None);
+    }
+    let mut frames = [
+        swallowed,
+        Inspected {
+            evidence: Evidence::Matched,
+            ..before
+        },
+    ]
+    .into_iter();
+    assert_eq!(
+        confirm_modern(before, &|| true, || Ok(frames.next().unwrap())),
+        Ok(before.target)
+    );
+}
+
 impl Desktop for Native {
     fn deliver(
         &self,
