@@ -97,11 +97,21 @@ impl Shortcuts {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
+        assert_eq!(
+            h.destination().unwrap().as_str(),
+            c.unique_name().unwrap().as_str()
+        );
         if let Some(registry) = &self.registry {
             registry.check(&h);
         }
         let session = handle(&h, &o, "session", "session_handle_token");
-        assert!(session.ends_with("/lingnan_voice_input"));
+        assert_eq!(
+            session.ends_with("/lingnan_voice_input"),
+            self.registry.is_none()
+        );
+        if matches!(case().as_str(), "lost-create" | "closed-create") {
+            return interrupt(c, &h, &o, &session).await;
+        }
         let result = Dict::from([(
             "session_handle".into(),
             OwnedValue::try_from(Value::from(session.as_str())).unwrap(),
@@ -116,6 +126,9 @@ impl Shortcuts {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
+        if matches!(case().as_str(), "lost-list" | "closed-list") {
+            return interrupt(c, &h, &o, &session).await;
+        }
         if self.saved {
             activate(c, session).await;
         }
@@ -131,6 +144,9 @@ impl Shortcuts {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
+        if case() == "closed-bind" {
+            return interrupt(c, &h, &o, &session).await;
+        }
         assert!(!self.saved);
         assert_eq!(shortcuts.len(), 1);
         assert_eq!(shortcuts[0].0, "toggle");
@@ -140,6 +156,48 @@ impl Shortcuts {
         );
         activate(c, session).await;
         respond(c, h, o, bindings(true), 0).await
+    }
+}
+
+fn case() -> String {
+    std::env::var("VOICE2TEXT_SHORTCUT_TEST_BUS").unwrap_or_default()
+}
+
+// Return a request path, then interrupt the session instead of replying.
+async fn interrupt(
+    c: &Connection,
+    h: &Header<'_>,
+    o: &Dict,
+    session: &OwnedObjectPath,
+) -> OwnedObjectPath {
+    let bus = c.clone();
+    let path = session.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        if case().starts_with("lost-") {
+            bus.release_name(NAME).await.unwrap();
+        } else {
+            bus.emit_signal(
+                None::<&str>,
+                &path,
+                "org.freedesktop.portal.Session",
+                "Closed",
+                &Dict::new(),
+            )
+            .await
+            .unwrap();
+        }
+    });
+    handle(h, o, "request", "handle_token")
+}
+
+struct Replace(Connection);
+#[zbus::interface(name = "org.freedesktop.host.portal.Registry")]
+impl Replace {
+    async fn register(&self, _id: String, _options: Dict, #[zbus(connection)] bus: &Connection) {
+        bus.release_name(NAME).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.0.request_name(NAME).await.unwrap();
     }
 }
 
@@ -158,7 +216,17 @@ async fn activate(c: &Connection, session: OwnedObjectPath) {
 #[tokio::test]
 async fn stable_shortcut_identity() -> Result<()> {
     let Ok(mode) = std::env::var("VOICE2TEXT_SHORTCUT_TEST_BUS") else {
-        for case in ["fresh", "saved", "legacy"] {
+        for case in [
+            "fresh",
+            "saved",
+            "legacy",
+            "replace",
+            "lost-create",
+            "lost-list",
+            "closed-create",
+            "closed-list",
+            "closed-bind",
+        ] {
             let status = Command::new("dbus-run-session")
                 .arg("--")
                 .arg(std::env::current_exe()?)
@@ -173,12 +241,15 @@ async fn stable_shortcut_identity() -> Result<()> {
         }
         return Ok(());
     };
-    let mut builder = zbus::connection::Builder::session()?.name(NAME)?;
+    let mut builder = zbus::connection::Builder::session()?;
+    if mode != "replace" {
+        builder = builder.name(NAME)?;
+    }
     let registry = (mode != "legacy").then(Registry::default);
     if let Some(mock) = &registry {
         builder = builder.serve_at(BASE, mock.clone())?;
     }
-    let _bus = builder
+    let bus = builder
         .serve_at(
             BASE,
             Shortcuts {
@@ -188,6 +259,27 @@ async fn stable_shortcut_identity() -> Result<()> {
         )?
         .build()
         .await?;
+    let _first = if mode == "replace" {
+        Some(
+            zbus::connection::Builder::session()?
+                .name(NAME)?
+                .serve_at(BASE, Replace(bus.clone()))?
+                .build()
+                .await?,
+        )
+    } else {
+        None
+    };
+    if mode.starts_with("lost-") || mode.starts_with("closed-") {
+        let (tx, _rx, _) = crate::desktop::channel();
+        let err = tokio::time::timeout(Duration::from_secs(2), shortcuts(tx, 'R'))
+            .await?
+            .unwrap_err();
+        if mode.starts_with("closed-") {
+            assert!(err.to_string().contains("会话已关闭"), "{err}");
+        }
+        return Ok(());
+    }
     assert_activated().await
 }
 

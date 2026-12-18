@@ -33,6 +33,10 @@ impl Mock {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
+        assert_eq!(
+            h.destination().unwrap().as_str(),
+            c.unique_name().unwrap().as_str()
+        );
         self.1.check(&h);
         let session = handle(&h, &o, "session", "session_handle_token");
         self.0.lock().unwrap().session = Some(session.clone());

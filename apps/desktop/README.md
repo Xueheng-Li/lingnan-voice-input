@@ -60,7 +60,7 @@ cargo run --locked -- --config /path/to/config.json
 
 宿主安装请将可启动的桌面入口命名为 `lingnan-voice-input.desktop`，放入 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`）或系统应用目录。保留已有启动脚本时，`Exec` 可继续指向该脚本。[Portal Registry](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html) 要求 AppID 与桌面文件去掉 `.desktop` 后的名称匹配。Debian 13 的 xdg-desktop-portal 1.20.3 接受 `lingnan-voice-input`，无需改成反向域名。ashpd 0.12 的 AppID 校验要求分段名称，因此客户端通过同一条 zbus 连接直接调用 `Registry.Register`。
 
-GlobalShortcuts 和 RemoteDesktop 共享注册。老版本缺少 Registry 或找不到桌面入口时仍尝试授权。为兼容 [KDE 6.3.5 的空 AppID 回退规则](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/session.h#L186-L189)，热键会话令牌固定为 `lingnan_voice_input`。启动时优先复用系统已保存的 `toggle`，仅在缺失时用配置的组合键申请绑定。要更改已有绑定，请在系统设置中修改。旧版生成的 `token_ashpd_*` 项不会自动删除，清理前请核对所属应用。
+GlobalShortcuts 和 RemoteDesktop 共享注册。注册、创建会话、后续请求与信号绑定到同一个 D-Bus 服务实例。服务更换后重新注册，正常会话使用随机令牌。老版本缺少 Registry 或找不到桌面入口时仍尝试授权。为兼容 [KDE 6.3.5 的空 AppID 回退规则](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/session.h#L186-L189)，仅在这类回退路径中将热键会话令牌固定为 `lingnan_voice_input`。启动时优先复用系统已保存的 `toggle`，仅在缺失时用配置的组合键申请绑定。要更改已有绑定，请在系统设置中修改。旧版生成的 `token_ashpd_*` 项不会自动删除，清理前请核对所属应用。
 
 ## Silero 6.2.3
 
@@ -86,6 +86,7 @@ cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
 
 - 胶囊、卡片按原版尺寸和时序使用不透明深色底，设置与热词合并为两个标签页。焦点变化卡片不采集目标应用名称。光标圆点、系统材质与动效、动态菜单（条数、空记录、热词勾选）、地址预设及预览、系统级左右修饰键手势及 46 张快照仍待实现或验收。热词开关需点击「保存」，保留编辑原文，注入时截取前 8192 字。尚未接入 LLM、历史或会议。
 - Wayland 热键使用 GlobalShortcuts。点击托盘或设置中的「授权自动上屏」可单独申请 RemoteDesktop 键盘权限。若系统允许持久授权，客户端将恢复令牌保存在 `$XDG_STATE_HOME/Voice2Text/remote-desktop.token`（默认 `~/.local/state/Voice2Text/`）。服务断开后有可用令牌时会有限重试，不重发旧按键。拒绝或主动关闭会话后请手动重新授权。X11 使用原生热键、窗口焦点与进程复核以及 XTest。
+- Linux 通过 freedesktop 和 GNOME ScreenSaver 检查锁屏状态，并核对当前会话的 systemd-logind `LockedHint`。任一来源报告锁定或所有来源都无法确认状态时，禁止自动上屏。锁屏状态或服务归属变化会使此前的焦点失效。
 - Linux 依赖 AT-SPI 核验焦点、可编辑状态和文本角色。目标须支持文本变更通知。无法核验时转手动复制。终端请核对后按 Ctrl+Shift+V。Wayland 临时剪贴板仅支持可确定唯一席位的会话，优先使用 data-control，缺少该协议时尝试 XWayland 桥接。快照超过 16 MiB、格式超过 64 个或需要 X11 INCR 时不尝试粘贴。
 - 派发后，只有确认临时正文已传给目标进程、随后收到目标控件的匹配插入事件，且仍持有本次剪贴板时，才会恢复旧内容。X11 通过 XRes 核验请求进程，Wayland data-control 通过 `/proc` 核验接收管道。若权限受限或只能识别到中间代理，无法确认交付。应用未在时限内确认时，客户端保留临时内容，禁止本进程后续自动写入。请先检查目标是否仍在处理粘贴，确认后手动复制或重启客户端。系统不提供跨应用原子粘贴，焦点或剪贴板在最后一次检查后仍可能变化。
 - Windows 使用 WASAPI、RegisterHotKey、进程令牌完整性比较和 Unicode SendInput，仅考虑可验证的 Win32 Edit。按 UTF-16 选区与控件长度上限预检，输入后在内存中核对控件全文，不持久化控件内容。其他控件、焦点不明、IME 无法确认或部分写入转卡片。事件发出后无法确认成功或 2 秒内未完成时保留全文，提示核对已写入前缀，禁自动重发、发送与复制。Windows 双架构仍需实机验证。

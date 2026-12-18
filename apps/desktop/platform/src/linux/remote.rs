@@ -1,10 +1,13 @@
 //! A keyboard grant belongs to a live Portal session. A restore token is
 //! single use and never by itself authorizes sending a key.
-use super::wayland;
+use super::{
+    portal::{REMOTE, Results, Session, Watch},
+    wayland,
+};
 use anyhow::{Result, ensure};
 use ashpd::desktop::{
-    PersistMode, Session,
-    remote_desktop::{DeviceType, KeyState, RemoteDesktop},
+    PersistMode,
+    remote_desktop::{DeviceType, KeyState, SelectedDevices},
 };
 use futures_util::StreamExt;
 use lingnan_core::insertion::Reason;
@@ -16,12 +19,9 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime::Handle, sync::watch, time::timeout};
+use zbus::zvariant::Value;
 
-type Portal = RemoteDesktop<'static>;
-struct Grant {
-    portal: Portal,
-    session: Session<'static, Portal>,
-}
+struct Grant(Session);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -188,9 +188,11 @@ async fn supervise(mut id: usize, mut restoring: bool) {
             STATE.send_if_modified(|s| s.end(id, Status::Unavailable));
             return;
         }
-        if let Ok(Ok(grant)) = timeout(Duration::from_secs(4), Grant::new()).await {
+        if let Ok(Ok((grant, watch))) = timeout(Duration::from_secs(4), Grant::new()).await {
             let grant = Arc::new(grant);
-            let outcome = grant.run(id, token.as_deref(), path.as_deref()).await;
+            let outcome = grant
+                .run(id, token.as_deref(), path.as_deref(), watch)
+                .await;
             if matches!(outcome, Ok(false)) {
                 return;
             }
@@ -210,44 +212,59 @@ async fn supervise(mut id: usize, mut restoring: bool) {
     }
 }
 impl Grant {
-    async fn new() -> Result<Self> {
-        let portal = RemoteDesktop::new().await?;
-        super::portal::register(portal.connection()).await;
-        ensure!(
-            portal
-                .available_device_types()
-                .await?
-                .contains(DeviceType::Keyboard),
-            "键盘不可用"
-        );
-        let session = portal.create_session().await?;
-        Ok(Self { portal, session })
+    async fn new() -> Result<(Self, Watch)> {
+        let (session, watch) = Session::open(REMOTE).await?;
+        Ok((Self(session), watch))
     }
     async fn close(&self) {
-        let _ = timeout(Duration::from_secs(1), self.session.close()).await;
+        let _ = timeout(
+            Duration::from_secs(1),
+            self.0.session.call::<_, _, ()>("Close", &()),
+        )
+        .await;
+    }
+    async fn start(&self, token: Option<&str>, path: Option<&Path>) -> Result<SelectedDevices> {
+        let handle = self.0.session.path();
+        let selected = self
+            .0
+            .request::<Results, _>("SelectDevices", |mut options| {
+                options.insert("types", Value::from(DeviceType::Keyboard as u32));
+                options.insert(
+                    "persist_mode",
+                    Value::from(PersistMode::ExplicitlyRevoked as u32),
+                );
+                if let Some(token) = token {
+                    options.insert("restore_token", Value::from(token.to_owned()));
+                }
+                (handle, options)
+            })
+            .await?;
+        // Consume only after SelectDevices has replied, never when
+        // merely probing connectivity or waiting for a new owner.
+        if let Some(p) = path
+            && token.is_some()
+            && load(p).as_deref() == token
+        {
+            let _ = fs::remove_file(p);
+        }
+        selected?;
+        Ok(self
+            .0
+            .request("Start", |options| (handle, "", options))
+            .await??)
     }
     async fn run(
         self: &Arc<Self>,
         id: usize,
         token: Option<&str>,
         path: Option<&Path>,
+        mut watch: Watch,
     ) -> Result<bool> {
-        let mut owner = self.portal.receive_owner_changed().await?;
-        let mut closed = timeout(Duration::from_secs(3), self.session.receive_closed()).await??;
         let response = tokio::select! {
             biased;
-            _=owner.next()=>return Ok(true),
-            _=closed.next()=>anyhow::bail!("会话已关闭"),
-            r=timeout(Duration::from_secs(90),async {
-                let selected=self.portal.select_devices(&self.session,DeviceType::Keyboard.into(),token,PersistMode::ExplicitlyRevoked).await?;
-                // Consume only after SelectDevices has replied, never when
-                // merely probing connectivity or waiting for a new owner.
-                if let Some(p)=path && token.is_some() && load(p).as_deref()==token {
-                    let _=fs::remove_file(p);
-                }
-                selected.response()?;
-                self.portal.start(&self.session,None).await?.response()
-            })=>r??,
+            _ = watch.owner.next() => return Ok(true),
+            _ = watch.closed.next() => anyhow::bail!("会话已关闭"),
+            result = timeout(Duration::from_secs(90), self.start(token,path)) => result??,
         };
         ensure!(
             response.devices().contains(DeviceType::Keyboard),
@@ -267,8 +284,8 @@ impl Grant {
         let mut changes = subscribe();
         tokio::select! {
             biased;
-            _=owner.next()=>Ok(true),
-            _=closed.next()=>{
+            _=watch.owner.next()=>Ok(true),
+            _=watch.closed.next()=>{
                 if STATE.send_if_modified(|s|s.end(id,Status::Closed)) && let Some(p)=path
                     && saved && load(p).as_deref()==response.restore_token(){
                     let _=fs::remove_file(p);
@@ -285,8 +302,10 @@ impl Grant {
         matches!(
             timeout(
                 Duration::from_millis(175),
-                self.portal
-                    .notify_keyboard_keycode(&self.session, code, state)
+                self.0.portal.call::<_, _, ()>(
+                    "NotifyKeyboardKeycode",
+                    &(self.0.session.path(), Results::new(), code, state)
+                )
             )
             .await,
             Ok(Ok(()))

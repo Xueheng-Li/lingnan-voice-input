@@ -270,36 +270,16 @@ async fn watch() -> Result<()> {
     }
     Ok(())
 }
+mod locks;
 async fn monitor() -> Result<()> {
     let bus = Connection::session().await?;
-    let saver = Proxy::new(
-        &bus,
-        "org.freedesktop.ScreenSaver",
-        "/org/freedesktop/ScreenSaver",
-        "org.freedesktop.ScreenSaver",
-    )
-    .await?;
-    let mut changes = saver.receive_signal("ActiveChanged").await?;
-    let mut owner = saver.receive_owner_changed().await?;
-    let dbus = zbus::fdo::DBusProxy::new(&bus).await?;
-    let present = dbus
-        .name_has_owner("org.freedesktop.ScreenSaver".try_into()?)
-        .await?;
-    let locked = if present {
-        saver.call("GetActive", &()).await?
-    } else {
-        false
-    };
+    let system = Connection::system().await.ok();
+    let (locked, mut changes) = locks::observe(&bus, system.as_ref()).await?;
     CURRENT.lock().unwrap().lock(Some(locked));
-    let listener = watch();
-    tokio::pin!(listener);
     tokio::select! {
-        _=&mut listener=>(),
-        _=owner.next()=>(),
-        signal=changes.next()=>{
-            let active=signal.context("锁屏监视中断")?.body().deserialize()?;
-            CURRENT.lock().unwrap().lock(Some(active));
-        }
+        biased;
+        _ = changes.next() => (),
+        _ = watch(), if !locked => (),
     }
     Ok(())
 }
