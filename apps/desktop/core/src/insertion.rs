@@ -31,7 +31,7 @@ impl Reason {
 }
 pub type Bound = Result<Target, Reason>;
 pub fn check(bound: Bound, current: Bound) -> Bound {
-    for private in [Reason::Secure, Reason::Unknown] {
+    for private in [Reason::Secure, Reason::Unknown, Reason::Elevated] {
         if bound == Err(private) || current == Err(private) {
             return Err(private);
         }
@@ -157,7 +157,7 @@ impl Transcript {
         if !possible_prefix
             && !matches!(
                 result,
-                Err(Reason::Secure | Reason::Unknown | Reason::Incomplete)
+                Err(Reason::Secure | Reason::Unknown | Reason::Elevated | Reason::Incomplete)
             )
         {
             self.full.push_str(text)
@@ -250,7 +250,9 @@ fn privacy_dominates_all_insertion_errors() {
             transcript.record("A", cases[0]);
             transcript.record("X", check(a, b));
             transcript.record("B", cases[0]);
-            let private = [a, b].iter().any(|t| matches!(t, Err(Unknown | Secure)));
+            let private = [a, b]
+                .iter()
+                .any(|t| matches!(t, Err(Unknown | Secure | Elevated)));
             assert_eq!(
                 transcript.clipboard(true, false),
                 if check(a, b) == Err(Partial) {
@@ -262,6 +264,18 @@ fn privacy_dominates_all_insertion_errors() {
             );
         }
     }
+}
+
+#[test]
+fn uipi_blocked_password_query_requires_explicit_copy() {
+    let mut transcript = Transcript::default();
+    let mut cards = Cards::default();
+    let blocked = check(Err(Reason::Unsupported), Err(Reason::Elevated));
+    let card = transcript.record("私密", blocked).unwrap();
+    assert_eq!(card.reason, Reason::Elevated);
+    assert_eq!(transcript.clipboard(true, false), None);
+    cards.add(card, 0);
+    assert!(cards.copy_card(0, 1, |s| s == "私密"));
 }
 
 #[test]

@@ -100,36 +100,39 @@ fn foreground() -> Bound {
         if style & ES_PASSWORD != 0 {
             return Err(Reason::Secure);
         }
-        const EM_GETPASSWORDCHAR: u32 = 0x00d2;
-        let mut password = 0;
-        if SendMessageTimeoutW(
-            focus,
-            EM_GETPASSWORDCHAR,
-            0,
-            0,
-            SMTO_ABORTIFHUNG,
-            100,
-            &mut password,
-        ) == 0
-        {
-            return Err(Reason::Unknown);
-        }
-        if password != 0 {
-            return Err(Reason::Secure);
-        }
+        // UIPI can block even EM_GETPASSWORDCHAR. An elevated target
+        // therefore remains private until the user explicitly copies.
         if level(pid)? > level(GetCurrentProcessId())? {
             return Err(Reason::Elevated);
+        }
+        const EM_GETPASSWORDCHAR: u32 = 0x00d2;
+        if query(focus, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
+            return Err(Reason::Secure);
         }
         if style & ES_READONLY != 0 {
             return Err(Reason::Unsupported);
         }
-        let im = ImmGetContext(focus);
-        if im.is_null() {
-            return Err(Reason::Unknown);
-        }
-        let composition = ImmGetCompositionStringW(im, GCS_COMPSTR, null_mut(), 0);
-        let busy = ImmGetOpenStatus(im) != 0 || !matches!(composition, 0 | -1);
-        ImmReleaseContext(focus, im);
+        let busy = if pid == GetCurrentProcessId() {
+            let im = ImmGetContext(focus);
+            if im.is_null() {
+                return Err(Reason::Unknown);
+            }
+            let composition = ImmGetCompositionStringW(im, GCS_COMPSTR, null_mut(), 0);
+            let busy = ImmGetOpenStatus(im) != 0 || !matches!(composition, 0 | -1);
+            ImmReleaseContext(focus, im);
+            busy
+        } else {
+            // A foreign HIMC cannot be inspected directly. Ask the target
+            // thread's default IME window and require a closed IME.
+            const IMC_GETOPENSTATUS: usize = 0x0005;
+            let ime = ImmGetDefaultIMEWnd(focus);
+            let same_thread = !ime.is_null()
+                && GetWindowThreadProcessId(ime, &mut owner) == thread
+                && owner == pid;
+            foreign_ime_busy(same_thread, || {
+                query(ime, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0)
+            })?
+        };
         if busy
             || GetForegroundWindow() != window
             || GetGUIThreadInfo(thread, &mut gui) == 0
@@ -146,13 +149,37 @@ fn foreground() -> Bound {
         })
     }
 }
-fn query(target: Target, message: u32, w: usize, l: isize) -> Result<usize, Reason> {
+fn foreign_ime_busy(
+    same_thread: bool,
+    status: impl FnOnce() -> Result<usize, Reason>,
+) -> Result<bool, Reason> {
+    if !same_thread {
+        return Err(Reason::Unknown);
+    }
+    Ok(status()? != 0)
+}
+
+#[test]
+fn only_a_verified_closed_ime_permits_foreign_edit() {
+    assert_eq!(
+        foreign_ime_busy(false, || panic!("wrong owner")),
+        Err(Reason::Unknown)
+    );
+    assert_eq!(
+        foreign_ime_busy(true, || Err(Reason::Unknown)),
+        Err(Reason::Unknown)
+    );
+    assert_eq!(foreign_ime_busy(true, || Ok(1)), Ok(true));
+    assert_eq!(foreign_ime_busy(true, || Ok(0)), Ok(false));
+}
+
+fn query(hwnd: HWND, message: u32, w: usize, l: isize) -> Result<usize, Reason> {
     let mut result = 0;
     // SAFETY: only standard system-marshalled messages below WM_USER are
     // used. The WM_GETTEXT destination is live for the synchronous call.
     if unsafe {
         SendMessageTimeoutW(
-            target.focus as HWND,
+            hwnd,
             message,
             w,
             l,
@@ -166,18 +193,50 @@ fn query(target: Target, message: u32, w: usize, l: isize) -> Result<usize, Reas
     }
     Ok(result)
 }
-fn read_edit(target: Target) -> Result<Vec<u16>, Reason> {
+fn read_edit(target: Target, expected_len: Option<usize>) -> Result<Vec<u16>, Reason> {
     check(Ok(target), foreground())?;
-    let n = query(target, WM_GETTEXTLENGTH, 0, 0)?;
+    let focus = target.focus as HWND;
+    // After SendInput, the message pump may add characters between
+    // WM_GETTEXTLENGTH and WM_GETTEXT. Take one snapshot per attempt,
+    // with space for an extra unit to detect a longer matching prefix.
+    let n = match expected_len {
+        Some(n) => n,
+        None => query(focus, WM_GETTEXTLENGTH, 0, 0)?,
+    };
     if n >= 65535 {
         return Err(Reason::Unsupported);
     }
+    edit_snapshot(n, expected_len.is_some(), |units| {
+        query(focus, WM_GETTEXT, units.len(), units.as_mut_ptr() as isize)
+    })
+}
+fn edit_snapshot(
+    n: usize,
+    verifying: bool,
+    read: impl FnOnce(&mut [u16]) -> Result<usize, Reason>,
+) -> Result<Vec<u16>, Reason> {
     let mut units = vec![0u16; n + 2];
-    if query(target, WM_GETTEXT, units.len(), units.as_mut_ptr() as isize)? != n {
+    let copied = read(&mut units)?;
+    if copied >= units.len() || (!verifying && copied != n) {
         return Err(Reason::Unknown);
     }
-    units.truncate(n);
+    units.truncate(copied);
     Ok(units)
+}
+#[test]
+fn edit_snapshot_rejects_unstable_preflight_and_distinguishes_prefixes() {
+    let partial = |buf: &mut [u16]| {
+        buf[0] = 65;
+        Ok(1)
+    };
+    assert_eq!(edit_snapshot(2, false, partial), Err(Reason::Unknown));
+    assert_eq!(edit_snapshot(2, true, partial).unwrap(), [65]);
+    let longer = edit_snapshot(2, true, |buf| {
+        buf.copy_from_slice(&[65, 66, 67, 0]);
+        Ok(3)
+    })
+    .unwrap();
+    assert_ne!(longer, [65, 66]);
 }
 fn send(
     bound: Bound,
@@ -187,9 +246,10 @@ fn send(
 ) -> Bound {
     let target = check(bound, foreground())?;
     let expected = if let Some(text) = text {
-        let before = read_edit(target)?;
-        let range = query(target, 0x00b0, 0, 0)?; // EM_GETSEL
-        let limit = query(target, 0x00d5, 0, 0)?; // EM_GETLIMITTEXT
+        let before = read_edit(target, None)?;
+        let focus = target.focus as HWND;
+        let range = query(focus, 0x00b0, 0, 0)?; // EM_GETSEL
+        let limit = query(focus, 0x00d5, 0, 0)?; // EM_GETLIMITTEXT
         let expected = crate::desktop::expected_edit(
             before.clone(),
             range & 65535,
@@ -198,7 +258,7 @@ fn send(
             text,
         )
         .ok_or(Reason::Unsupported)?;
-        if expected == before {
+        if expected.len() >= 65535 || expected == before {
             return Err(Reason::Unsupported);
         }
         Some(expected)
@@ -252,12 +312,14 @@ fn send(
         }
     }
     if let Some(expected) = expected {
-        for _ in 0..5 {
+        // A busy Edit can take multiple message-pump turns. Retry only
+        // the readback, within the caller's delivery deadline.
+        for _ in 0..30 {
             if !valid() {
                 return Err(Reason::Partial);
             }
             std::thread::sleep(Duration::from_millis(12));
-            match read_edit(target) {
+            match read_edit(target, Some(expected.len())) {
                 Ok(actual) if actual == expected => return check(Ok(target), foreground()),
                 Err(reason) => return Err(reason),
                 _ => (),
