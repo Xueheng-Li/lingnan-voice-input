@@ -1,0 +1,86 @@
+name: Cross-platform CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  PYTHONUTF8: "1"
+  RUN_SLOW: "0"
+
+defaults:
+  run:
+    working-directory: services/local-asr
+
+jobs:
+  native:
+    name: ASR and desktop / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install test dependencies
+        run: |
+          uv venv --managed-python --python 3.13
+          uv pip install --only-binary :all: -r requirements-test.txt
+      - name: Offline ASR tests
+        run: uv run --offline --no-project python -m pytest tests -q -m "not slow"
+
+      # Enable on the first desktop commit, including pull requests adding the manifest.
+      - name: Install Linux audio development headers
+        if: runner.os == 'Linux' && hashFiles('apps/desktop/Cargo.toml') != ''
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        if: hashFiles('apps/desktop/Cargo.toml') != ''
+        with:
+          components: clippy
+      - name: Build desktop
+        if: hashFiles('apps/desktop/Cargo.toml') != ''
+        working-directory: apps/desktop
+        run: cargo build --workspace --locked
+      - name: Test desktop
+        if: hashFiles('apps/desktop/Cargo.toml') != ''
+        working-directory: apps/desktop
+        run: cargo test --workspace --locked
+      - name: Lint desktop
+        if: hashFiles('apps/desktop/Cargo.toml') != ''
+        working-directory: apps/desktop
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  fedora:
+    name: Fedora RPM dependencies and offline ASR
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 15
+    steps:
+      - name: Install RPM prerequisites
+        working-directory: /
+        run: |
+          dnf -y --setopt=install_weak_deps=False install git-core tar gzip pkgconf-pkg-config alsa-lib-devel libsndfile
+          pkg-config --modversion alsa
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Run offline ASR suite on Fedora
+        run: |
+          uv venv --managed-python --python 3.13
+          uv pip install --only-binary :all: -r requirements-test.txt
+          uv run --offline --no-project python -m pytest tests -q -m "not slow"
