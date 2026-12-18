@@ -1,0 +1,190 @@
+name: Voice2TextiOS
+options:
+  bundleIdPrefix: com.example.lingnanvoice
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  Voice2TextiOS:
+    type: application
+    platform: iOS
+    sources:
+      - Voice2TextiOS
+      - Shared
+      # 语音输入 VAD 切段（与 macOS 共用同一份源码 + 模型）；只加主 App，不加键盘扩展 / watch
+      - path: ../../shared/vad/Sources
+        group: SharedVAD
+      - path: ../../shared/vad/Resources/SileroVAD16k.mlmodelc
+        group: SharedVAD
+        type: folder
+        buildPhase: resources
+    postCompileScripts:
+      - name: Copy Optional Local env
+        script: |
+          if [ -f "${SRCROOT}/env" ]; then
+            cp "${SRCROOT}/env" "${BUILT_PRODUCTS_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/env"
+          fi
+        basedOnDependencyAnalysis: false
+    entitlements:
+      path: Voice2TextiOS/Voice2TextiOS.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.lingnanvoice
+        com.apple.developer.icloud-services:
+          - CloudDocuments
+        com.apple.developer.icloud-container-identifiers:
+          - iCloud.com.example.lingnanvoice.ios
+        com.apple.developer.ubiquity-container-identifiers:
+          - iCloud.com.example.lingnanvoice.ios
+    info:
+      path: Voice2TextiOS/Info.plist
+      properties:
+        NSMicrophoneUsageDescription: "Voice2Text needs microphone access for voice input"
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLSchemes:
+              - voice2text
+        UIBackgroundModes:
+          - audio
+          - processing          # R7: enables BGProcessingTask execution
+        BGTaskSchedulerPermittedIdentifiers:   # R7: must list every registered BG id
+          - com.example.lingnanvoice.ios.watchIngestBackfill
+        NSUbiquitousContainers:
+          iCloud.com.example.lingnanvoice.ios:
+            NSUbiquitousContainerIsDocumentScopePublic: true
+            NSUbiquitousContainerName: Voice2Text
+            NSUbiquitousContainerSupportedFolderLevels: Any
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: "com.example.lingnanvoice.ios"
+        CODE_SIGN_STYLE: Automatic
+        # Set DEVELOPMENT_TEAM via Xcode Signing & Capabilities or xcodebuild argument when deploying to a physical device.
+        # R5: marks the main app target so Shared/ files can gate main-app-only
+        # symbols (e.g. WatchAudioIngestor, which depends on VoiceMemoStorage/ASRService)
+        # out of the keyboard extension, which also compiles Shared/.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MAIN_APP"
+    dependencies:
+      - target: Voice2TextKeyboard
+      - target: Voice2TextWatch
+        embed: true
+  Voice2TextWatch:
+    type: application
+    platform: watchOS
+    deploymentTarget: "10.0"
+    sources:
+      - Voice2TextWatch
+      - Shared
+    info:
+      path: Voice2TextWatch/Info.plist
+      properties:
+        CFBundleDisplayName: Voice2Text
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: "com.example.lingnanvoice.ios"
+        NSMicrophoneUsageDescription: "Voice2Text needs microphone access to record voice notes on your watch"
+        UIBackgroundModes:
+          - audio
+    entitlements:
+      path: Voice2TextWatch/Voice2TextWatch.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.lingnanvoice
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        WATCHOS_DEPLOYMENT_TARGET: "10.0"
+        TARGETED_DEVICE_FAMILY: "4"
+        PRODUCT_BUNDLE_IDENTIFIER: "com.example.lingnanvoice.ios.watchkitapp"
+        CODE_SIGN_STYLE: Automatic
+        # Set DEVELOPMENT_TEAM via Xcode Signing & Capabilities or xcodebuild argument when deploying to a physical device.
+        GENERATE_INFOPLIST_FILE: NO
+  Voice2TextKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Voice2TextKeyboard
+      - Shared
+    info:
+      path: Voice2TextKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Voice2Text
+        NSExtension:
+          NSExtensionAttributes:
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+            PrimaryLanguage: zh-Hans
+            RequestsOpenAccess: true
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).KeyboardViewController"
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        PRODUCT_BUNDLE_IDENTIFIER: "com.example.lingnanvoice.ios.keyboard"
+        CODE_SIGN_STYLE: Automatic
+        # Set DEVELOPMENT_TEAM via Xcode Signing & Capabilities or xcodebuild argument when deploying to a physical device.
+    entitlements:
+      path: Voice2TextKeyboard/Voice2TextKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.lingnanvoice
+  Voice2TextiOSUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - Voice2TextiOSUITests
+    dependencies:
+      - target: Voice2TextiOS
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        # Set DEVELOPMENT_TEAM via Xcode Signing & Capabilities or xcodebuild argument when deploying to a physical device.
+  Voice2TextiOSTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Voice2TextiOSTests
+    dependencies:
+      - target: Voice2TextiOS
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Automatic
+        # Set DEVELOPMENT_TEAM via Xcode Signing & Capabilities or xcodebuild argument when deploying to a physical device.
+schemes:
+  # Standalone watch scheme — build ONLY the watch target. Without this explicit
+  # scheme, xcodegen auto-generation pulls every target (incl. the iOS-only
+  # Voice2TextKeyboard extension, which uses UIInputViewController → unavailable
+  # on watchOS) into the watch build action, breaking the watchsimulator build.
+  Voice2TextWatch:
+    build:
+      targets:
+        Voice2TextWatch: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+  # Explicit iOS scheme so adding the watch scheme above doesn't disable
+  # auto-generation for the rest. Embeds the watch app via the target dependency.
+  Voice2TextiOS:
+    build:
+      targets:
+        Voice2TextiOS: all
+        Voice2TextiOSTests: [test]
+        Voice2TextiOSUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - Voice2TextiOSTests
+        - Voice2TextiOSUITests
+    run:
+      config: Debug
+    archive:
+      config: Release

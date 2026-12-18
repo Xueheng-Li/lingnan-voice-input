@@ -1,0 +1,118 @@
+[
+  {
+    "shortDescription" : "Silero VAD v6 (silero-vad 6.2.3, 16 kHz) streaming step: 64-sample context + 512-sample window, LSTM state in\/out. MIT License.",
+    "metadataOutputVersion" : "3.0",
+    "outputSchema" : [
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 1)",
+        "shortDescription" : "",
+        "shape" : "[1, 1]",
+        "name" : "vad_output",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 128)",
+        "shortDescription" : "",
+        "shape" : "[1, 128]",
+        "name" : "new_hidden_state",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 128)",
+        "shortDescription" : "",
+        "shape" : "[1, 128]",
+        "name" : "new_cell_state",
+        "type" : "MultiArray"
+      }
+    ],
+    "version" : "6.2.3",
+    "modelParameters" : [
+
+    ],
+    "author" : "Silero Team (model, MIT); converted for Voice2Text",
+    "specificationVersion" : 8,
+    "storagePrecision" : "Float32",
+    "license" : "MIT",
+    "mlProgramOperationTypeHistogram" : {
+      "Ios17.mul" : 3,
+      "Ios17.sqrt" : 1,
+      "Ios17.linear" : 2,
+      "Ios17.conv" : 6,
+      "Ios16.sigmoid" : 4,
+      "Ios17.add" : 3,
+      "Ios17.sliceByIndex" : 6,
+      "Ios16.relu" : 5,
+      "Ios17.pow" : 2,
+      "Ios17.tanh" : 2,
+      "Ios17.expandDims" : 2,
+      "Ios17.squeeze" : 1,
+      "Ios17.reshape" : 1,
+      "Pad" : 1
+    },
+    "computePrecision" : "Mixed (Float32, Int32)",
+    "stateSchema" : [
+
+    ],
+    "isUpdatable" : "0",
+    "availability" : {
+      "macOS" : "14.0",
+      "tvOS" : "17.0",
+      "visionOS" : "1.0",
+      "watchOS" : "10.0",
+      "iOS" : "17.0",
+      "macCatalyst" : "17.0"
+    },
+    "modelType" : {
+      "name" : "MLModelType_mlProgram"
+    },
+    "inputSchema" : [
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 576)",
+        "shortDescription" : "",
+        "shape" : "[1, 576]",
+        "name" : "audio_input",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 128)",
+        "shortDescription" : "",
+        "shape" : "[1, 128]",
+        "name" : "hidden_state",
+        "type" : "MultiArray"
+      },
+      {
+        "hasShapeFlexibility" : "0",
+        "isOptional" : "0",
+        "dataType" : "Float32",
+        "formattedType" : "MultiArray (Float32 1 × 128)",
+        "shortDescription" : "",
+        "shape" : "[1, 128]",
+        "name" : "cell_state",
+        "type" : "MultiArray"
+      }
+    ],
+    "userDefinedMetadata" : {
+      "com.github.apple.coremltools.conversion_date" : "2026-10-03",
+      "com.github.apple.coremltools.source" : "torch==2.13.0",
+      "com.github.apple.coremltools.version" : "9.0",
+      "com.github.apple.coremltools.source_dialect" : "TorchScript"
+    },
+    "generatedClassName" : "SileroVAD16k",
+    "method" : "predict"
+  }
+]

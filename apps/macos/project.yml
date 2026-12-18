@@ -1,0 +1,57 @@
+name: Voice2Text
+
+options:
+  bundleIdPrefix: com.example.lingnanvoice
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "15.0"
+
+targets:
+  Voice2Text:
+    type: application
+    platform: macOS
+    sources:
+      - Voice2Text
+      # Silero VAD 切段（与 iOS 共用同一份源码 + 模型）
+      - path: ../../shared/vad/Sources
+        group: SharedVAD
+      - path: ../../shared/vad/Resources/SileroVAD16k.mlmodelc
+        group: SharedVAD
+        type: folder
+        buildPhase: resources
+    resources:
+      - Voice2Text/Resources/Audio/recording-start.caf
+      - Voice2Text/Resources/Audio/recording-stop.caf
+    info:
+      path: Voice2Text/Info.plist
+      properties:
+        LSUIElement: true
+        NSMicrophoneUsageDescription: "Voice2Text needs microphone access for voice input"
+        NSScreenCaptureUsageDescription: "Voice2Text needs screen recording permission to capture meeting audio from apps like Zoom and Teams."
+        NSSupportsAutomaticTermination: false
+        NSSupportsSuddenTermination: false
+    entitlements:
+      path: Voice2Text/Voice2Text.entitlements
+    dependencies:
+      - framework: ScreenCaptureKit.framework
+        embed: false
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # Set your own DEVELOPMENT_TEAM in Xcode or via xcodebuild override for signed releases.
+        CODE_SIGN_STYLE: Automatic
+
+  Voice2TextTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Voice2TextTests
+    dependencies:
+      - target: Voice2Text
+    settings:
+      base:
+        SWIFT_VERSION: "5.9"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        GENERATE_INFOPLIST_FILE: YES

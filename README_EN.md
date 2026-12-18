@@ -1,0 +1,164 @@
+# 🎙️ Lingnan Voice Input
+
+[中文文档](README.md)
+
+A cross-platform voice dictation and meeting transcription suite built on **Qwen3-ASR** and on-device **CoreML Silero VAD**. It includes a macOS menu bar dictation and meeting recorder app, an iOS app with a custom voice keyboard extension and Apple Watch companion, and a local offline Apple Silicon MLX inference server.
+
+By default, transcription runs locally on Apple Silicon via MLX, while remaining compatible with any OpenAI-compatible `/v1/audio/transcriptions` endpoint and any OpenAI-compatible LLM for optional text polishing and meeting summarization.
+
+---
+
+## 🤖 One-Click Deployment with Your AI Agent (Recommended)
+
+If you prefer not to configure Xcode, Python, and local inference services manually, paste the prompt below directly into your coding agent (**Claude Code**, **Codex**, **Cursor**, **Hermes**, etc.). The agent will ask only a few minimal questions, then clone, configure, build, and verify the installation end to end.
+
+```text
+Please download, configure, build, and verify the open-source project Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input.git).
+
+Before installing dependencies or changing my system, ask me one concise set of questions to confirm these 3 minimal parameters:
+1. Deployment target: macOS dictation app only (recommended, with local Apple Silicon MLX ASR), or also build the iOS / watchOS apps (simulator or physical device)?
+2. ASR backend:
+   - Option A (default for Apple Silicon Mac): deploy the local offline MLX server (Qwen3-ASR-1.7B-8bit on http://127.0.0.1:19527; first run downloads ~2.3 GB);
+   - Option B: connect to my existing OpenAI-compatible ASR endpoint (ask me for the Base URL and optional Bearer Token / API Key).
+3. Optional add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
+
+Once I reply, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
+1. Clone the repository (for example to ~/lingnan-voice-input) and verify macOS, Xcode CLI tools, and xcodegen.
+2. If I chose local MLX ASR:
+   - Prepare a Python 3.11+ environment, install services/local-asr/requirements.txt and "mlx-audio[stt]";
+   - Start the service with ./start.sh, wait for model load, and verify curl http://127.0.0.1:19527/v1/models returns HTTP 200;
+   - Record the Python path and service directory for LINGNAN_ASR_PYTHON and LINGNAN_ASR_DIR.
+3. If I provided a custom ASR URL, Bearer Token, or LLM credentials:
+   - Create ~/.config/lingnan-voice-input/env from .env.example (never commit real secrets to Git).
+4. Build the macOS app (apps/macos/):
+   - Run xcodegen generate;
+   - Build Release if an Apple Development certificate is available and copy Voice2Text.app to /Applications/, or build with ad-hoc signing otherwise.
+5. If I chose iOS (apps/ios/):
+   - Run xcodegen generate and verify an iOS Simulator build; for physical devices, help replace com.example.lingnanvoice with my own bundle ID prefix and remind me to select my Apple Developer Team in Xcode.
+6. Run final automated verification and report results:
+   - Confirm ASR /v1/models responds with HTTP 200 and a valid model ID;
+   - Run pytest tests/ -v under services/local-asr;
+   - Confirm macOS (and selected iOS) builds exit with code 0;
+   - Launch the macOS app if installed and list the exact macOS permissions I need to toggle manually (Privacy & Security > Accessibility and Microphone).
+```
+
+---
+
+## ✨ Key Features
+
+- **macOS Menu Bar Dictation (`apps/macos`)**: Hold Left `Option` (0.35s) to speak and release to insert text at the cursor, or cancel anytime with `Esc`. Includes Standard, Realtime, and Hybrid near-realtime provisional typing modes, caret-tracking indicator, floating level capsule, Secure Input / target-switch protection, rule-based local disfluency removal, custom hotword biasing, and dual-stream meeting recording via `ScreenCaptureKit`.
+- **iOS, Custom Keyboard & Apple Watch (`apps/ios`)**: 5-tab SwiftUI app (Dictation, Todos, Meetings, Voice Memos, Settings, plus Thought Diary), a system-wide custom voice keyboard extension backed by App Group + Darwin Notification IPC, crash-recoverable meeting recording, and an Apple Watch companion app with chunked `WatchConnectivity` transfer.
+- **Shared CoreML Silero VAD (`shared/vad`)**: Precompiled FLOAT32 CoreML Silero VAD 6.2.3 model and streaming Swift segmentation pipeline shared between macOS and iOS with zero runtime downloads.
+- **Local MLX ASR & Optional Diarization (`services/`)**: FastAPI + `mlx-audio` Qwen3-ASR server (`:19527`) with runaway-decode protection and hotword context injection, plus an optional transcribe-then-align speaker diarization service (`:19528`).
+
+---
+
+## 🏗️ Architecture
+
+```text
++----------------------------------+    +------------------------------------+
+| macOS App (apps/macos)           |    | iOS / Keyboard / Watch (apps/ios)  |
+| - CGEventTap global hotkey       |    | - SwiftUI 5-Tab + Keyboard IPC     |
+| - AVAudioEngine + ScreenCapture  |    | - WatchConnectivity audio transfer |
+| - CaretLocator + status capsule  |    | - Meetings / Voice Memos / Todos   |
++-----------------+----------------+    +------------------+-----------------+
+                  |                                        |
+                  +-------------------+--------------------+
+                                      | Shared CoreML Silero VAD (shared/vad)
+                                      v
+                 WAV 16kHz Mono + optional hotword context (HTTP / HTTPS)
+                                      |
+          +---------------------------+---------------------------+
+          v                                                       v
++----------------------------------+            +----------------------------------+
+| Local MLX ASR (127.0.0.1:19527)  |            | Optional Services                |
+| or any OpenAI-compatible ASR     |            | - OpenAI-compatible LLM          |
+| - /v1/audio/transcriptions       |            | - Diarization (:19528)           |
+| - /v1/models / /v1/jobs          |            +----------------------------------+
++----------------------------------+
+```
+
+---
+
+## 📂 Repository Layout
+
+```text
+lingnan-voice-input/
+├── README.md                           # Chinese README (with AI Agent deployment prompt)
+├── README_EN.md                        # English README
+├── LICENSE                             # MIT License
+├── .gitignore
+├── .env.example                        # Unified configuration template
+├── apps/
+│   ├── macos/                          # macOS menu bar app & unit tests (XcodeGen)
+│   └── ios/                            # iOS app, Keyboard extension, Watch app & tests
+├── shared/
+│   └── vad/                            # Shared CoreML Silero VAD sources, model & converter
+├── services/
+│   ├── local-asr/                      # Apple Silicon MLX Qwen3-ASR service (:19527)
+│   └── diarization/                    # Optional speaker diarization service (:19528)
+└── docs/
+    ├── architecture.md                 # Architecture, VAD, hybrid mode & reliability
+    ├── asr-service.md                  # Local MLX & remote vLLM ASR setup
+    ├── diarization-service.md          # Optional speaker diarization setup
+    └── ios-and-watch.md                # iOS, Keyboard & Apple Watch signing/build guide
+```
+
+---
+
+## 🚀 Manual Quick Start
+
+### 1. Start the Local MLX ASR Service (Apple Silicon)
+
+```bash
+git clone https://github.com/Xueheng-Li/lingnan-voice-input.git
+cd lingnan-voice-input/services/local-asr
+
+pip install -r requirements.txt
+pip install "mlx-audio[stt]"
+./start.sh
+
+curl http://127.0.0.1:19527/v1/models
+```
+
+For remote vLLM or authenticated HTTPS reverse-proxy setups, see [docs/asr-service.md](docs/asr-service.md).
+
+### 2. Build the macOS App
+
+Requires macOS 14+, Xcode 16+, and `brew install xcodegen`:
+
+```bash
+cd apps/macos
+xcodegen generate
+
+# Signed Release build (with your Apple Development certificate)
+xcodebuild -project Voice2Text.xcodeproj -scheme Voice2Text -configuration Release build
+
+# Or ad-hoc Debug build without a certificate
+xcodebuild -project Voice2Text.xcodeproj -scheme Voice2Text -configuration Debug \
+  CODE_SIGN_IDENTITY="-" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO build
+```
+
+Copy `Voice2Text.app` to `/Applications`, launch it, and grant **Accessibility** and **Microphone** permissions in **System Settings > Privacy & Security**.
+
+### 3. Optional LLM Setup
+
+Copy `.env.example` to `~/.config/lingnan-voice-input/env` (or use the in-app LLM Settings window) to configure any OpenAI-compatible Chat Completions endpoint for polishing and meeting summaries.
+
+### 4. Build the iOS & watchOS Apps (Optional)
+
+```bash
+cd apps/ios
+xcodegen generate
+xcodebuild -project Voice2TextiOS.xcodeproj -scheme Voice2TextiOS \
+  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' build
+```
+
+Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingnanvoice` with your own reverse-domain prefix and configure signing in Xcode. See [docs/ios-and-watch.md](docs/ios-and-watch.md).
+
+---
+
+## 📄 License
+
+Released under the [MIT License](LICENSE) — Copyright (c) 2026 Xueheng Li.
+Bundled CoreML Silero VAD model is derived from [Silero VAD](https://github.com/snakers4/silero-vad) (MIT License).

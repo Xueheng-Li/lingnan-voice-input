@@ -1,0 +1,68 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+apps/macos/env
+apps/ios/env
+*.local.env
+
+# macOS / OS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode & Swift
+*.xcodeproj/
+*.xcworkspace/
+!*.xcodeproj/xcshareddata/
+xcuserdata/
+DerivedData/
+build/
+.build/
+.swiftpm/
+*.ipa
+*.dSYM.zip
+*.dSYM
+*.profraw
+*.profdata
+*.mobileprovision
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# Runtime logs, PIDs & local databases
+*.log
+.server.pid
+*.db
+*.sqlite
+*.sqlite3
+transcript.txt
+
+# Large model weights (keep bundled CoreML Silero VAD model)
+services/diarization/models/
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+!shared/vad/Resources/SileroVAD16k.mlmodelc/**
+
+# Personal audio & scratch artifacts
+*.wav
+*.caf
+*.m4a
+*.mp3
+!apps/macos/Voice2Text/Resources/Audio/*.caf
+!apps/ios/Voice2TextiOSTests/Fixtures/vad_zh_speech_16k.wav
+tmp/
+*.zip
