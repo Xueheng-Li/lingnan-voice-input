@@ -33,15 +33,40 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.6"
           enable-cache: false
+      - name: Create local environment
+        run: uv venv --managed-python --python 3.13
       - name: Install test dependencies
+        run: "uv pip install --only-binary :all: -r requirements-test.txt"
+      - name: Verify Windows jobs directory ACL
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          uv venv --managed-python --python 3.13
-          uv pip install --only-binary :all: -r requirements-test.txt
+          $env:ASR_JOBS_DIR = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          uv run --offline --no-project python -c "import server; server._ensure_jobs_dir()"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          # CPython mkdir(0700) uses OWNER RIGHTS, Administrators and SYSTEM.
+          $ownerRights = 'S-1-3-4'
+          $allowed = @($user, $ownerRights, 'S-1-5-32-544', 'S-1-5-18')
+          $acl = Get-Acl -LiteralPath $env:ASR_JOBS_DIR
+          $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+          $grants = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' })
+          if (-not $acl.AreAccessRulesProtected) { throw "Unexpected ACL inheritance" }
+          if ($user -notin $grants.IdentityReference.Value -and $ownerRights -notin $grants.IdentityReference.Value) {
+            throw "Missing owner ACE"
+          }
+          foreach ($grant in $grants) {
+            if ($grant.IdentityReference.Value -notin $allowed) { throw "Unexpected jobs directory access" }
+          }
       - name: Offline ASR tests
         run: uv run --offline --no-project python -m pytest tests -q -m "not slow"
 
       # Enable on the first desktop commit, including pull requests adding the manifest.
+      - name: Report pending desktop workspace
+        if: hashFiles('apps/desktop/Cargo.toml') == ''
+        run: echo "Skipping desktop build, tests and Clippy until apps/desktop/Cargo.toml exists."
       - name: Install Linux audio development headers
         if: runner.os == 'Linux' && hashFiles('apps/desktop/Cargo.toml') != ''
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
@@ -78,6 +103,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
+          version: "0.13.6"
           enable-cache: false
       - name: Run offline ASR suite on Fedora
         run: |
