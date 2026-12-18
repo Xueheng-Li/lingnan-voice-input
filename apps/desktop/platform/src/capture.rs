@@ -45,10 +45,67 @@ struct Block {
     convert: Box<dyn FnOnce() -> Vec<f32> + Send>,
     frames: usize,
     at: Instant,
+    received: Instant,
     capture: cpal::StreamInstant,
 }
+
+const MAX_GAP: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy)]
+struct PacketClock {
+    capture: cpal::StreamInstant,
+    received: Instant,
+    period: Duration,
+    correction: Duration,
+}
+
+impl PacketClock {
+    // WASAPI can drain several queued packets in a burst. In a Win11 trace,
+    // device positions advanced 625807, 626255, 626703, 627151, yet the
+    // third packet's QPC went back 8.97 ms. Preserve FIFO sample order and
+    // hold the clock at its high-water mark for ONE such packet only.
+    fn observe(
+        mut self,
+        previous: Option<Self>,
+        wasapi: bool,
+        cutoff: Option<Instant>,
+    ) -> Result<Self> {
+        let Some(prev) = previous else {
+            return Ok(self);
+        };
+        if let Some(delta) = self.capture.duration_since(&prev.capture) {
+            ensure!(
+                delta.saturating_add(prev.correction).abs_diff(prev.period) < MAX_GAP,
+                "音频时间戳断裂，间隔 {delta:?}，预期 {:?}",
+                prev.period
+            );
+            return Ok(self);
+        }
+        let back = prev
+            .capture
+            .duration_since(&self.capture)
+            .context("音频时间戳无效")?;
+        // Never infer a partial prefix from a regressed timestamp: the
+        // entire packet must have arrived before the immutable stop fence.
+        ensure!(
+            wasapi
+                && prev.correction.is_zero()
+                && back <= prev.period.min(Duration::from_millis(20))
+                && self
+                    .received
+                    .checked_duration_since(prev.received)
+                    .is_some_and(|d| d <= (prev.period / 2).min(Duration::from_millis(5)))
+                && cutoff.is_none_or(|end| self.received <= end),
+            "音频时间戳倒退 {back:?}"
+        );
+        self.capture = prev.capture;
+        self.correction = back;
+        Ok(self)
+    }
+}
+
 pub(crate) fn continuous(a: Instant, b: Instant) -> bool {
-    a.max(b).duration_since(a.min(b)) < Duration::from_millis(100)
+    a.max(b).duration_since(a.min(b)) < MAX_GAP
 }
 /// Never let a rejected input frame contribute to the resampler's tail.
 fn prefix(at: Instant, frames: usize, rate: u32, cutoff: Option<Instant>) -> usize {
@@ -136,6 +193,7 @@ where
                 .try_send(Block {
                     frames,
                     at,
+                    received,
                     capture,
                     convert: Box::new(move || raw.into_iter().map(f32::from_sample_).collect()),
                 })
@@ -157,7 +215,7 @@ pub struct Mic {
     rate: u32,
     device: cpal::DeviceId,
     follow_default: bool,
-    previous: Option<(cpal::StreamInstant, usize)>,
+    previous: Option<PacketClock>,
     pub fallback: bool,
     opened: Instant,
     last_end: Option<Instant>,
@@ -301,20 +359,27 @@ impl Mic {
                 "录音不完整，切换设备时音频断裂，请重新开始"
             );
         }
-        if let Some((prev, n)) = self.previous {
-            let elapsed = block
-                .capture
-                .duration_since(&prev)
-                .context("录音不完整，时间戳倒退")?;
-            let expected = Duration::from_secs_f64(n as f64 / self.rate as f64);
-            ensure!(
-                elapsed.abs_diff(expected) < Duration::from_millis(100),
-                "录音不完整，音频时间戳断裂"
-            );
+        let clock = PacketClock {
+            capture: block.capture,
+            received: block.received,
+            period: Duration::from_secs_f64(block.frames as f64 / self.rate as f64),
+            correction: Duration::ZERO,
         }
-        self.previous = Some((block.capture, block.frames));
+        .observe(self.previous, cfg!(windows), cutoff)
+        .inspect_err(|_| {
+            self.lost
+                .fence
+                .interrupt(self.lost.id, "录音中断，音频时钟不连续，请重试");
+        })?;
+        self.previous = Some(clock);
+        // Keep the original (older) capture time for focus age checks.
+        // A backstep cannot move the watchdog or device handoff backwards.
         let end = block.at + Duration::from_secs_f64(keep as f64 / self.rate as f64);
-        self.last_end = Some(end);
+        self.last_end = Some(if clock.correction.is_zero() {
+            end
+        } else {
+            self.last_end.map_or(end, |last| last.max(end))
+        });
         let raw = (block.convert)();
         let samples = self
             .resampler
@@ -384,6 +449,69 @@ mod tests {
     use super::*;
     use crate::desktop::{Event, channel};
     use lingnan_core::{audio::wav, insertion::Reason};
+
+    // Win11 26H2 shared capture at 48 kHz. The endpoint advances by 448
+    // device frames at 44.1 kHz even across the one reordered QPC sample.
+    fn win11_burst() -> [PacketClock; 4] {
+        let base = Instant::now();
+        [
+            (811_379_100, 833_875_990, 487),
+            (822_050_000, 834_202_550, 488),
+            (813_080_100, 834_895_730, 487),
+            (823_924_700, 845_922_990, 488),
+        ]
+        .map(|(capture, received, frames)| PacketClock {
+            capture: cpal::StreamInstant::new(10378, capture),
+            received: base + Duration::from_nanos(received),
+            period: Duration::from_secs_f64(f64::from(frames) / 48_000.0),
+            correction: Duration::ZERO,
+        })
+    }
+
+    #[test]
+    fn wasapi_burst_holds_one_regression_then_resumes_the_device_clock() {
+        let [a, b, c, d] = win11_burst();
+        let b = b.observe(Some(a), true, None).unwrap();
+        let repaired = c.observe(Some(b), true, Some(c.received)).unwrap();
+        assert_eq!(repaired.capture, b.capture);
+        assert_eq!(repaired.correction, Duration::from_nanos(8_969_900));
+        let next = d.observe(Some(repaired), true, None).unwrap();
+        assert_eq!(next.capture, d.capture);
+        assert!(next.correction.is_zero());
+    }
+
+    #[test]
+    fn wasapi_repair_cannot_mask_cutoff_reset_repeated_regression_or_real_gap() {
+        let [_, b, c, _] = win11_burst();
+        assert!(c.observe(Some(b), false, None).is_err());
+        assert!(
+            c.observe(Some(b), true, Some(c.received - Duration::from_nanos(1)))
+                .is_err()
+        );
+        let late = PacketClock {
+            received: b.received + Duration::from_millis(6),
+            ..c
+        };
+        assert!(late.observe(Some(b), true, None).is_err());
+        let reset = PacketClock {
+            capture: cpal::StreamInstant::new(0, 0),
+            ..c
+        };
+        assert!(reset.observe(Some(b), true, None).is_err());
+        let repaired = c.observe(Some(b), true, None).unwrap();
+        assert!(c.observe(Some(repaired), true, None).is_err());
+        for prev in [b, repaired] {
+            // Use the raw pre-correction stamp so even a gap on the first
+            // packet after a repair is checked against the full 100 ms.
+            let raw = prev.capture.sub(prev.correction).unwrap();
+            let gap = PacketClock {
+                capture: raw.add(prev.period + MAX_GAP).unwrap(),
+                ..c
+            };
+            assert!(gap.observe(Some(prev), true, None).is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn alsa_startup_wrap_preserves_latency_and_continuity() {
@@ -440,6 +568,49 @@ mod tests {
             },
         )
     }
+
+    #[test]
+    fn win11_burst_reaches_resampler_once_in_fifo_order_only_on_wasapi() {
+        let (events, _rx, fence) = channel();
+        events.emit(Event::Toggle);
+        let (tx, mut mic) = fake(fence.clone(), 48000);
+        let start = Instant::now() - Duration::from_millis(80);
+        let burst = win11_burst();
+        let mut reference = Resampler::new(48000, 2).unwrap();
+        let mut expected = Vec::new();
+        for (i, packet) in burst.iter().enumerate() {
+            let frames = [487, 488, 487, 488][i];
+            let raw = vec![(i + 1) as f32 / 8.; frames * 2];
+            expected.extend(reference.push(&raw).unwrap());
+            mic.lost.frames.fetch_add(frames, Ordering::Release);
+            tx.try_send(Block {
+                frames,
+                capture: packet.capture,
+                at: start + packet.capture.duration_since(&burst[0].capture).unwrap(),
+                received: start
+                    + Duration::from_millis(22)
+                    + packet.received.duration_since(burst[0].received),
+                convert: Box::new(move || raw),
+            })
+            .ok()
+            .unwrap();
+        }
+        expected.extend(reference.drain());
+        let mut samples = vec![];
+        for i in 0..4 {
+            if i == 2 && !cfg!(windows) {
+                assert!(mic.read().is_err());
+                assert!(fence.fault(1).unwrap().contains("音频时钟"));
+                assert!(!fence.commit(1));
+                return;
+            }
+            samples.extend(mic.read().unwrap().unwrap().samples);
+        }
+        samples.extend(mic.stop().unwrap().samples);
+        assert_eq!(samples, expected);
+        assert!(fence.commit(1));
+    }
+
     async fn assert_upload(samples: &[f32]) {
         use lingnan_core::{
             asr::{Asr, Source},
@@ -517,6 +688,7 @@ mod tests {
                 tx.try_send(Block {
                     frames,
                     at,
+                    received: at + Duration::from_millis(40),
                     capture: cpal::StreamInstant::new(1, (40_000_000 * i) as u32),
                     convert: Box::new(move || raw),
                 })
@@ -540,6 +712,7 @@ mod tests {
         mic.lost.frames.store(1024, Ordering::Release);
         tx.try_send(Block {
             at: Instant::now() - Duration::from_millis(64),
+            received: Instant::now(),
             frames: 1024,
             capture: cpal::StreamInstant::new(1, 0),
             convert: Box::new(|| vec![0.1; 2048]),

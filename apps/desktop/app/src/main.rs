@@ -541,11 +541,9 @@ async fn run(args: Args) -> Result<()> {
                     Ok(false) => (),
                     Err(e) if args.seconds.is_some() => bail!(e),
                     Err(e) => {
-                        ui.show(Message::State(Face::Terminal(
-                            Tone::Error,
-                            "录音中断，听写已停止".into(),
-                        )));
-                        ui.status.send_replace("录音中断，听写已停止".into());
+                        let label = fence.fault(id).unwrap_or("录音中断，听写已停止");
+                        ui.show(Message::State(Face::Terminal(Tone::Error, label.into())));
+                        ui.status.send_replace(label.into());
                         eprintln!("听写已停止 {e:#}\r")
                     }
                 }
