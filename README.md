@@ -27,6 +27,16 @@
 - **运行与从源码构建的区别**：本仓库目前不提供预编译安装包，因此首次安装需要在本机从源码构建一次，编译完成后日常运行不再依赖 Xcode。**从源码构建**还需安装 Xcode 16+ 与 XcodeGen（`brew install xcodegen`），并额外预留约 15 GB 至 30 GB 可用磁盘空间（估算，用于 Xcode 本体及构建缓存）。
 - **移动端简注（可选）**：iOS 客户端要求 **iOS 17.0+**，Apple Watch 伴侣应用要求 **watchOS 10.0+**。移动端不在手机本地运行大模型识别，因此需连接同一局域网下运行本机 MLX 服务的 Mac，或者连接自建 HTTPS ASR 服务；真机安装需通过 Mac 上的 Xcode 签名（在 Xcode 中编译模拟器还需安装对应的 iOS / watchOS Simulator Runtime）。
 
+**Windows 11 与 Linux（Debian / Ubuntu、Fedora）** 的[桌面听写客户端](#windows--linux-桌面听写)均面向 AMD64 / ARM64，采用本机源码构建。以下为选型建议，内存为估算值，ARM64 请先确认推理库是否提供对应架构的依赖包。
+
+| 运行方式 | 建议配置 | 识别模型 |
+| --- | --- | --- |
+| 本机独显 | 16 GB 内存、8 GB 以上显存，支持 CUDA 或 ROCm 的 PyTorch | Transformers · Qwen3-ASR-1.7B（FP16） |
+| 本机 CPU | 多核 CPU、8 GB 内存 | faster-whisper · 多语种 tiny（INT8），中文可能有错漏和繁简混用 |
+| 连接已有远端 ASR 服务 | 无需独显或本机 Python 环境 | 由兼容 OpenAI 的 HTTPS 服务提供 |
+
+> CPU 实测（`7b4ab43`，Debian 13.8、i5-13500H、4 线程、faster-whisper 1.2.1）：模型加载后串行提交 9 条合成语音、静音和底噪各 1 条，共 69.45 秒，平均每次请求 733 ms，字符错误率 31.74%。此结果仅供该 CPU 模型选型参考。
+
 ---
 
 ## 🤖 用你的 AI Agent 一键自动部署（推荐）
@@ -39,13 +49,16 @@
 请帮我自动下载、配置、构建并验收开源项目 Lingnan Voice Input（仓库地址：https://github.com/Xueheng-Li/lingnan-voice-input.git）。
 
 在动手修改环境或安装任何依赖之前，请先用简洁的一轮提问向我确认以下 3 项最少参数：
-1. 部署目标：只部署 macOS 桌面语音输入法（推荐，含 Apple Silicon 本地 MLX 离线服务），还是同时编译 iOS / watchOS 客户端（模拟器或真机）？
+1. 部署目标：Windows 11、Linux（Debian / Ubuntu、Fedora）或 macOS？请选择系统与架构。Mac 上只部署 macOS 桌面语音输入法（推荐，含 Apple Silicon 本地 MLX 离线服务），还是同时编译 iOS / watchOS 客户端（模拟器或真机）？
 2. ASR 语音识别后端：
    - 选项 A（默认，推荐 Apple Silicon Mac）：在本机部署离线 MLX 服务（Qwen3-ASR-1.7B-8bit，监听 http://127.0.0.1:19527，首次需下载约 2.3 GB 权重）；
    - 选项 B：连接我已有的 OpenAI 兼容 ASR 服务（请我提供基础地址 Base URL，以及可选的 Bearer Token / API Key）。
-3. 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
+   - 选项 C（Windows / Linux）：本机独显运行 Qwen3-ASR-1.7B（CUDA / ROCm），或用 CPU 运行 faster-whisper tiny。
+3. Mac 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
 
-收到我的答复后，请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
+收到答复后，只执行所选平台的步骤。Windows / Linux 请克隆仓库，按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY），从源码构建 apps/desktop。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。不要改用预编译安装包。
+
+macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
 1. 克隆仓库到合适目录（例如 ~/lingnan-voice-input），并检查系统版本、Xcode 命令行工具与 xcodegen。
 2. 如我选择了本地 MLX ASR 服务：
    - 准备 Python 3.11+ 环境，在 services/local-asr/ 安装 requirements.txt 与 "mlx-audio[stt]"；
@@ -133,6 +146,7 @@ lingnan-voice-input/
 ├── .gitignore                          # Xcode / Swift / Python / 密钥 / 大权重忽略规则
 ├── .env.example                        # 统一环境变量与 LLM 配置模板
 ├── apps/
+│   ├── desktop/                        # Windows / Linux 桌面听写客户端（Rust）
 │   ├── macos/                          # macOS 菜单栏语音输入与会议记录应用
 │   │   ├── project.yml                 # XcodeGen 工程描述（引用 ../../shared/vad）
 │   │   ├── env.example                 # macOS 端 LLM 配置示例
@@ -156,7 +170,7 @@ lingnan-voice-input/
 │       └── Tools/
 │           └── convert_silero_coreml.py # CoreML 模型复现转换脚本
 ├── services/
-│   ├── local-asr/                      # Apple Silicon MLX 本地 Qwen3-ASR 服务（:19527）
+│   ├── local-asr/                      # 本地 ASR 服务（Apple Silicon MLX / Transformers / CPU，:19527）
 │   │   ├── README.md
 │   │   ├── requirements.txt
 │   │   ├── server.py
@@ -259,6 +273,34 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 ```
 
 真机部署前，请将工程中的 `com.example.lingnanvoice` 占位符替换为你自己的 Bundle Identifier 前缀并在 Xcode 中绑定你的开发团队。完整步骤见 [iOS 与 Apple Watch 编译指南](docs/ios-and-watch.md)。
+
+### Windows / Linux 桌面听写
+
+安装 Rust stable。Windows 使用 Visual Studio Build Tools 的“使用 C++ 的桌面开发”、对应架构的 MSVC 与 Windows SDK。Debian / Ubuntu 执行 `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`，Fedora 执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`。
+
+从仓库根目录开始。本机识别需安装 uv，按[本地 ASR 服务说明](services/local-asr/README.md)将 `ASR_JOBS_DIR` 设在仓库外。以下以 CPU 为例，首次启动会下载模型。
+
+```sh
+cd services/local-asr
+uv venv --python 3.13
+uv pip install -r requirements-base.txt
+uv pip install "faster-whisper>=1.2.1"
+uv run --no-project python server.py --backend cpu
+```
+
+独显用户跳过最后两行，在同一环境安装匹配驱动的 CUDA / ROCm 版 PyTorch。确认 `torch.cuda.is_available()` 为真后，执行 `uv pip install "transformers>=5.27.1,<6"` 和 `uv run --no-project python server.py --backend transformers`。确认 `http://127.0.0.1:19527/v1/models` 返回模型名后，另开终端从仓库根目录构建客户端。
+
+```sh
+cd apps/desktop
+cargo build --workspace --locked
+cargo run --locked -- --self-check
+cargo run --locked -- --list-devices
+cargo run --locked
+```
+
+直连远端可跳过本地服务，将最后一行改为 `cargo run --locked -- --config client.json`，按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌用环境变量 `ASR_API_KEY` 提供。音频和启用的热词将发往该服务。
+
+按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI，仅对可核验的原生 Edit 控件尝试自动输入，遇到 UIPI 提权窗口、密码框或输入法开启或状态不明时，在终端按 `c` 手动复制。Wayland 全局快捷键需 Portal 授权，X11 使用原生快捷键，两者均需手动复制粘贴。
 
 ---
 

@@ -27,6 +27,16 @@ First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have
 - **Running vs. Building from Source**: This repository does not currently ship prebuilt binaries, so first-time setup requires building from source once on your Mac; Xcode is not needed during daily use afterward. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
 - **Mobile Note (Optional)**: The iOS app requires **iOS 17.0+** and the Apple Watch companion requires **watchOS 10.0+**. Because mobile devices do not run local LLM/ASR inference on device, they connect to a LAN Mac running the MLX service or a self-hosted HTTPS ASR server. Deploying to a physical device requires Xcode signing on a Mac (simulator builds also require the matching iOS / watchOS Simulator Runtimes in Xcode).
 
+**Windows 11 and Linux (Debian / Ubuntu, Fedora)** both target AMD64 and ARM64 for the [desktop dictation client](#windows--linux-desktop-dictation), built locally from source. Memory figures are estimates. Check native inference package availability on ARM64 first.
+
+| Deployment | Suggested hardware | ASR model |
+| --- | --- | --- |
+| Local GPU | 16 GB RAM, 8 GB or more VRAM, CUDA or ROCm PyTorch | Transformers · Qwen3-ASR-1.7B (FP16) |
+| Local CPU | Multicore CPU, 8 GB RAM | faster-whisper · multilingual tiny (INT8), prone to Chinese transcription errors and mixed scripts |
+| Existing remote ASR | No discrete GPU or local Python required | Provided by an OpenAI-compatible HTTPS endpoint |
+
+> CPU measurement (`7b4ab43`, Debian 13.8, i5-13500H, four threads, faster-whisper 1.2.1). With the model loaded, 11 serial requests covering nine synthetic speech clips, silence and background noise (69.45 seconds total) averaged 733 ms per request with a 31.74% character error rate. These results apply only to this CPU setup.
+
 ---
 
 ## 🤖 One-Click Deployment with Your AI Agent (Recommended)
@@ -37,13 +47,16 @@ If you prefer not to configure Xcode, Python, and local inference services manua
 Please download, configure, build, and verify the open-source project Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input.git).
 
 Before installing dependencies or changing my system, ask me one concise set of questions to confirm these 3 minimal parameters:
-1. Deployment target: macOS dictation app only (recommended, with local Apple Silicon MLX ASR), or also build the iOS / watchOS apps (simulator or physical device)?
+1. Deployment target: Windows 11, Linux (Debian / Ubuntu, Fedora) or macOS? Confirm OS and architecture. On Mac, build the macOS dictation app only (recommended, with local Apple Silicon MLX ASR), or also build the iOS / watchOS apps (simulator or physical device)?
 2. ASR backend:
    - Option A (default for Apple Silicon Mac): deploy the local offline MLX server (Qwen3-ASR-1.7B-8bit on http://127.0.0.1:19527; first run downloads ~2.3 GB);
    - Option B: connect to my existing OpenAI-compatible ASR endpoint (ask me for the Base URL and optional Bearer Token / API Key).
-3. Optional add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
+   - Option C (Windows / Linux): local Qwen3-ASR-1.7B on a CUDA / ROCm GPU or faster-whisper tiny on CPU.
+3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
-Once I reply, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
+Once I reply, follow only the steps for my platform. On Windows / Linux, clone the repository and follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
+
+On macOS, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
 1. Clone the repository (for example to ~/lingnan-voice-input) and verify macOS, Xcode CLI tools, and xcodegen.
 2. If I chose local MLX ASR:
    - Prepare a Python 3.11+ environment, install services/local-asr/requirements.txt and "mlx-audio[stt]";
@@ -111,12 +124,13 @@ lingnan-voice-input/
 ├── .gitignore
 ├── .env.example                        # Unified configuration template
 ├── apps/
+│   ├── desktop/                        # Windows / Linux desktop dictation client (Rust)
 │   ├── macos/                          # macOS menu bar app & unit tests (XcodeGen)
 │   └── ios/                            # iOS app, Keyboard extension, Watch app & tests
 ├── shared/
 │   └── vad/                            # Shared CoreML Silero VAD sources, model & converter
 ├── services/
-│   ├── local-asr/                      # Apple Silicon MLX Qwen3-ASR service (:19527)
+│   ├── local-asr/                      # Local ASR (Apple Silicon MLX / Transformers / CPU, :19527)
 │   └── diarization/                    # Optional speaker diarization service (:19528)
 └── docs/
     ├── architecture.md                 # Architecture, VAD, hybrid mode & reliability
@@ -176,6 +190,34 @@ xcodebuild -project Voice2TextiOS.xcodeproj -scheme Voice2TextiOS \
 ```
 
 Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingnanvoice` with your own reverse-domain prefix and configure signing in Xcode. See [docs/ios-and-watch.md](docs/ios-and-watch.md).
+
+### Windows / Linux Desktop Dictation
+
+Install stable Rust. On Windows, use Visual Studio Build Tools with Desktop development with C++, MSVC for your architecture and the Windows SDK. On Debian / Ubuntu run `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`. On Fedora run `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`.
+
+Start at the repository root. For local ASR, install uv and set `ASR_JOBS_DIR` outside the repository as described in the [service guide](services/local-asr/README.md). This CPU example downloads the model on first use.
+
+```sh
+cd services/local-asr
+uv venv --python 3.13
+uv pip install -r requirements-base.txt
+uv pip install "faster-whisper>=1.2.1"
+uv run --no-project python server.py --backend cpu
+```
+
+For a discrete GPU, skip the last two lines and install a CUDA / ROCm build of PyTorch matching your driver in the same environment. Check that `torch.cuda.is_available()` returns true, then run `uv pip install "transformers>=5.27.1,<6"` and `uv run --no-project python server.py --backend transformers`. Once `http://127.0.0.1:19527/v1/models` returns a model ID, open a second terminal at the repository root to build the client.
+
+```sh
+cd apps/desktop
+cargo build --workspace --locked
+cargo run --locked -- --self-check
+cargo run --locked -- --list-devices
+cargo run --locked
+```
+
+For remote ASR, skip the local service and replace the last line with `cargo run --locked -- --config client.json`. Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and supply the token through `ASR_API_KEY`. Audio and any enabled hotword prompts go to that service.
+
+Toggle dictation with Ctrl+Shift+R or the terminal space bar. Windows uses WASAPI and attempts automatic insertion only in verifiable native Edit controls. Press `c` in the terminal to copy manually for elevated windows subject to UIPI, password fields or an open or unverified IME. Wayland global shortcuts require Portal authorization and X11 uses native shortcuts. Both require manual copy and paste.
 
 ---
 
