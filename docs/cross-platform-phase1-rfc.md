@@ -33,18 +33,21 @@
 | --- | --- | --- |
 | Darwin arm64 → `mlx` | `MLX_ASR_MODEL`，默认 `mlx-community/Qwen3-ASR-1.7B-8bit` | `system_prompt`，沿用同线程 `stream_generate` 逐 token 检查。旧库缺少内部接口时保留启动告警和仅限长度的 `generate_transcription` 降级 |
 | Linux / Windows 且 PyTorch 可见 NVIDIA CUDA 或 AMD ROCm → `transformers` | `TRANSFORMERS_ASR_MODEL`，默认 `Qwen/Qwen3-ASR-1.7B-hf`。两种 PyTorch 构建均通过 `torch.cuda.is_available()` 和 `cuda` 设备访问，具体可用性受驱动及平台限制 | [原生 Qwen3-ASR](https://huggingface.co/docs/transformers/model_doc/qwen3_asr) 的 `apply_transcription_request(prompt=...)`、`max_new_tokens` 和逐步停止条件。只解码新增 token，时间戳为整段粗粒度 |
-| 其他环境 → `cpu` | `CPU_ASR_MODEL`，默认 faster-whisper 多语言 `tiny`、CPU int8。先实现这一条 CPU 路线，保留 ONNX ASR 适配器扩展点 | `initial_prompt`，15 s 窗共用剩余预算，每窗最多 216 个新 token，为提示和控制 token 留空间。CTranslate2 原生调用期间无法逐 token 中断，片段或窗口边界检查取消和期限，切窗可能影响跨窗词 |
+| 其他环境 → `cpu` | `CPU_ASR_MODEL`，默认 faster-whisper 多语言 `tiny`、CPU int8。先实现这一条 CPU 路线，保留 ONNX ASR 适配器扩展点 | `initial_prompt`，15 s 窗共用剩余预算，跳过全零窗并保留后续时间偏移，非零轻声仍送入推理，每窗最多 216 个新 token，为提示和控制 token 留空间。CTranslate2 原生调用期间无法逐 token 中断，片段或窗口边界检查取消和期限，切窗可能影响跨窗词 |
 | 客户端显式选择远端 | Base URL、模型名、可选 Bearer Token。用户在设置中确认目标后直接连接 | 仅默认依赖同步转写和 `text`。用 `prompt` 兼容普通服务，确认扩展能力后才发 `context` 或使用任务接口。远端限额和停止能力由服务决定 |
 
 运行时按 [Backend 协议](../services/local-asr/backends/base.py) 调用 `load(repo)` 与 `infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt)`。返回 `Transcript(text, segments, generation_tokens, stopped, language)`。共享单线程执行器和单槽信号量，模型加载、同步及任务推理固定在同一线程。torch 不可用时自动探测按 CPU 处理。已选后端缺依赖、权重或驱动时启动失败并提示，用户可显式改选。禁止出错后静默上传。Windows ARM64 等平台须独立核验推理库二进制可用性。
 
 ### HTTP 兼容清单
 
-- `POST /v1/audio/transcriptions` 用 multipart 的 `file`、`model`、可选 `context` / `prompt`。保留同步热词表达式 `(context or prompt or "").strip() or None`，包括全空格 context 会遮住 prompt 的原有行为。模型字段兼容旧客户端，不能触发换模。新后端校验非空 PCM16 WAV 头，错误返回 400。MLX 保留原解码格式和时长估算。未加载 503，断连 499，推理失败 500，错误体含 `error`。
-- 同步成功返回 `text`、`segments[{start,end,text}]`（秒）、`stopped`（`eos|max_tokens|deadline|cancelled`）、`generation_tokens`、`max_tokens`。保留 runaway_guard 默认预算 `min(8192, ceil(5 × 秒数) + 32)`，时长来自文件，期限为 max(10 秒, 音频时长)。排队时每 0.2 秒及拿到槽位后复查断连，解码中断连则发出取消信号并等待工作线程退出。
+- `POST /v1/audio/transcriptions` 用 multipart 的 `file`、`model`、可选 `context` / `prompt`。保留同步热词表达式 `(context or prompt or "").strip() or None`，包括全空格 context 会遮住 prompt 的原有行为。模型字段兼容旧客户端，不能触发换模。新后端校验非空 PCM16 WAV 头，错误返回 400。默认同步上限为 16 MiB 和 300 秒，超过任一上限返回 413 并提示使用任务接口。MLX 保留原解码格式和时长估算。未加载 503，断连 499，推理失败 500，错误体含 `error`。
+- 同步成功返回 `text`、`segments[{start,end,text}]`（秒）、`stopped`（`eos|max_tokens|deadline|cancelled`）、`generation_tokens`、`max_tokens`。保留 runaway_guard 默认预算 `min(8192, ceil(5 × 秒数) + 32)`，时长来自文件，期限为 max(10 秒, 音频时长)。排队时每 0.2 秒及拿到槽位后复查断连，解码中断连则发出取消信号并等待推理返回。协程取消时回收排队请求占用的槽位。推理已启动时，必须等专用线程结束本次调用才释放槽位并删除临时 WAV。
 - `GET /v1/models` 返回 `object=list`、`data` 中的逻辑模型 ID 和归属。MLX 维持 `Qwen3-ASR-1.7B` / `local-mlx`。模型 ID 为兼容别名，不暴露自定义模型目录。`GET /health` 保留 `status, engine, busy, queued`，解码期间仍可响应。
 - `POST /v1/jobs` 按原字段上传，热词分别去空白后优先 context。缺 ffmpeg 返回 503，默认超过 2 GiB 返回 413。上传完成即返回 `job_id`、`queued` 及尚未知的空元数据。后台 ffmpeg 归一化后按默认 60 秒切块，每块以 16 token/s 加 32、上限 8192，期限 90 秒。逐块释放推理槽、累加时间偏移、原子写入 schema v1 的 `state.json`，重启时从已完成块之后继续。
-- `GET /v1/jobs/{job_id}` 提供 `queued → processing → done/failed`、进度、部分段落和最终文本或错误。`DELETE` 清理任务，处理中写取消标记，由 worker 在后续块边界检查。未知任务 404，已结束任务默认保留七天。任务文件含原音频和热词，需使用用户私有目录。
+- `GET /v1/jobs/{job_id}` 提供 `queued → processing → done/failed`、进度、部分段落和最终文本或错误。`DELETE` 清理任务，处理中写持久化取消标记，并向后端发出停止事件。worker 在推理返回后、提交检查点和终态前检查取消，即使是末块或推理抛错也优先清理。收到 DELETE 确认时原生调用可能仍在退出，清理完成后再查返回 404。未知任务 404，已结束任务默认保留七天。任务文件含原音频和热词，需使用用户私有目录。
+- 任务遇到 `deadline` 或非 DELETE 的 `cancelled` 时报告 `failed`，错误标明块号及停止原因，进度、时间和段落只计入完整块。CPU 和 Transformers 触发 `max_tokens` 时同样失败。为兼容既有 MLX 限长行为，MLX 达到 token 上限仍交付已截断的段落，并用新增 `truncated_chunks` 列出从 0 开始的块号。失败任务不会在重启时自动重试。
+- 保留客户端 `model` 字段，另存实际 `engine` 和配置模型标识的 SHA-256 摘要 `model_key`。恢复时任一不符则失败，要求重新提交。摘要不能检测同一路径下权重替换。旧任务缺少标识时告警、补记当前配置后继续，升级前应核对原模型。持久取消标记优先于恢复。
+- 新任务根及子目录按 0700 创建，POSIX 文件按 0600 创建，分块和归一化暂存文件在任务目录安全创建并先关闭再交给解码器，归一化成功后原子替换。Windows 用 [Python 受限目录 ACL](https://docs.python.org/3.13/library/os.html#os.mkdir)，验证只向所有者、管理员和系统账户授权。旧目录权限由管理员核查，服务不递归重设。
 
 ## 4. 桌面集成与发行
 
@@ -59,7 +62,11 @@
 
 ### Windows
 
-使用 RegisterHotKey 注册可配置组合键，冲突时提示重绑并允许托盘触发。切换式录音不依赖松键事件。写入前复核前台 HWND、焦点、安全输入与进程令牌完整性级别。目标提权且高于本进程、无法查询或焦点改变时禁止自动写入。普通目标使用 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 的 Unicode 事件，检查已发送事件数。返回值和 GetLastError 无法单独识别 UIPI，部分写入须告知用户并显示全文，不重发、不要求客户端提权。分别验证 x64 / ARM64 安装包、运行库和卸载。
+**音频输入**　`cpal` 采用 [WASAPI](https://learn.microsoft.com/en-us/windows/win32/coreaudio/wasapi) 共享模式录麦克风，与其他录音应用共用端点。打开用户选定的输入端点，未指定时跟随系统默认输入。协商端点支持的采样率、声道布局与样本格式，将交错的 Float32 或整数样本按格式归一化、按声道布局混为单声道，再经有状态重采样输出 16 kHz。未知布局或格式应明确报错。麦克风访问被拒时结束会话并引导用户检查 Windows 麦克风隐私设置，禁止自动改用其他设备录制。
+
+默认输入切换（跟随默认时）、拔出设备、[端点失效](https://learn.microsoft.com/en-us/windows/win32/coreaudio/recovering-from-an-invalid-device-error) 或缓冲不连续（流错误、时间戳断裂或队列溢出）时，立即作废会话 ID、停止旧流、取消请求并禁止自动落字。提示用户本次音频不完整。控制线程重新枚举端点、协商格式、重建流并重置缓冲区、重采样器和 VAD 状态，等用户重新发起录音。固定设备失效需重新选择，旧回包不能写入新会话。
+
+**热键与落字**　使用 RegisterHotKey 注册可配置组合键，冲突时提示重绑并允许托盘触发。切换式录音不依赖松键事件。写入前复核前台 HWND、焦点、安全输入与进程令牌完整性级别。目标提权且高于本进程、无法查询或焦点改变时禁止自动写入。普通目标使用 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 的 Unicode 事件，检查已发送事件数。返回值和 GetLastError 无法单独识别 UIPI，部分写入须告知用户并显示全文，不重发、不要求客户端提权。分别验证 x64 / ARM64 安装包、运行库和卸载。
 
 本地服务默认只监听回环，局域网部署由用户自行配置认证与网络隔离。远端默认 HTTPS，令牌保存在系统密钥存储，日志不记录令牌、识别文本、音频或热词。取消后删除客户端临时音频。
 
@@ -77,5 +84,5 @@
 | 2 ASR 与 CI | 四架构和 Fedora 共五项 CI 全绿。Apple Silicon 在真实模型与三份合成音频上跑 `RUN_SLOW=1 ASR_TEST_FIXTURES=... pytest -m slow`，确认文本和 token 数一致。CUDA、ROCm 和 CPU 各做真实短句、热词、长任务、断连、无依赖和恢复测试，记录驱动、模型、延迟与停止粒度 |
 | 3 Rust 音频与 VAD | 四架构构建、测试和 Clippy 通过。用同一组静音、合成语音和噪声回放逐窗比对 ONNX 参考，最大概率差 ≤1e-5，段号和切点一致。覆盖换采样率、硬切续接、短尾词、重置与模型损坏 |
 | 4 Linux 桌面 | Debian / Ubuntu 与 Fedora 分别覆盖 GNOME、KDE Wayland 及可用的 X11 会话，实测绑定拒绝、IBus / Fcitx5 预编辑、焦点切换、剪贴板竞争和卡片恢复。Fedora Enforcing 下无未解决的 AVC 拒绝，危险场景零误插 |
-| 5 Windows 桌面 | x64 和 ARM64 实机验证热键冲突、中文与非 BMP 字符、普通和提权目标、密码框、部分写入和设备拔除。无自动提权、误插或重复提交 |
+| 5 Windows 桌面 | x64 和 ARM64 实机验证 WASAPI 共享采集、拒绝麦克风权限、44.1/48 kHz 与单/双声道到 16 kHz mono 的转换、切换默认端点、设备失效重建、缓冲断裂与旧回包丢弃。复核热键冲突、中文与非 BMP 字符、普通和提权目标、密码框、部分写入和设备拔除。无自动提权、误插或重复提交 |
 | 6 发布与回归 | 全矩阵复跑。分别验证本地与远端听写、断网取消、隐私日志、包校验和、许可证、升级卸载与回滚。记录冷启动、峰值内存和端到端延迟，公开未支持组合，独立审校无阻断项后才申请发布 |
