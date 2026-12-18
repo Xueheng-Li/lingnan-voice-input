@@ -1,0 +1,289 @@
+//! Restrict automatic insertion to inspectable native Edit controls.
+use crate::desktop::{Desktop, Event, Events};
+use lingnan_core::insertion::{Bound, Reason, Target, check};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::*,
+    System::Threading::*,
+    UI::{
+        Input::{Ime::*, KeyboardAndMouse::*},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+
+pub struct Native;
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: only successful OpenProcess and OpenProcessToken handles are owned.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+fn level(pid: u32) -> Result<u32, Reason> {
+    // SAFETY: query into aligned storage. The label and SID are consumed before
+    // that storage is released. No process memory is read or written.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return Err(Reason::Unknown);
+        }
+        let process = Handle(process);
+        let mut token = null_mut();
+        if OpenProcessToken(process.0, TOKEN_QUERY, &mut token) == 0 {
+            return Err(Reason::Unknown);
+        }
+        let token = Handle(token);
+        let mut data = [0usize; 64];
+        let mut n = 0;
+        if GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            data.as_mut_ptr().cast(),
+            size_of_val(&data) as u32,
+            &mut n,
+        ) == 0
+        {
+            return Err(Reason::Unknown);
+        }
+        let sid = (*data.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        if sid.is_null() || IsValidSid(sid) == 0 {
+            return Err(Reason::Unknown);
+        }
+        let index = (*GetSidSubAuthorityCount(sid))
+            .checked_sub(1)
+            .ok_or(Reason::Unknown)?;
+        Ok(*GetSidSubAuthority(sid, index.into()))
+    }
+}
+fn foreground() -> Bound {
+    // SAFETY: all HWNDs come from the OS. All output buffers are local and
+    // initialized with their actual byte or UTF-16 lengths.
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(window, &mut pid);
+        let mut gui = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if window.is_null()
+            || thread == 0
+            || GetGUIThreadInfo(thread, &mut gui) == 0
+            || gui.hwndActive != window
+            || gui.flags != 0
+        {
+            return Err(Reason::Unknown);
+        }
+        let focus = gui.hwndFocus;
+        let mut owner = 0;
+        if focus.is_null() || GetWindowThreadProcessId(focus, &mut owner) != thread || owner != pid
+        {
+            return Err(Reason::Unknown);
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(focus, class.as_mut_ptr(), 128);
+        if !String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("edit") {
+            return Err(Reason::Unknown);
+        }
+        let style = GetWindowLongW(focus, GWL_STYLE);
+        if style == 0 {
+            return Err(Reason::Unknown);
+        }
+        if style & ES_PASSWORD != 0 {
+            return Err(Reason::Secure);
+        }
+        const EM_GETPASSWORDCHAR: u32 = 0x00d2;
+        let mut password = 0;
+        if SendMessageTimeoutW(
+            focus,
+            EM_GETPASSWORDCHAR,
+            0,
+            0,
+            SMTO_ABORTIFHUNG,
+            100,
+            &mut password,
+        ) == 0
+        {
+            return Err(Reason::Unknown);
+        }
+        if password != 0 {
+            return Err(Reason::Secure);
+        }
+        if level(pid)? > level(GetCurrentProcessId())? {
+            return Err(Reason::Elevated);
+        }
+        if style & ES_READONLY != 0 {
+            return Err(Reason::Unsupported);
+        }
+        let im = ImmGetContext(focus);
+        if im.is_null() {
+            return Err(Reason::Unknown);
+        }
+        let composition = ImmGetCompositionStringW(im, GCS_COMPSTR, null_mut(), 0);
+        let busy = ImmGetOpenStatus(im) != 0 || !matches!(composition, 0 | -1);
+        ImmReleaseContext(focus, im);
+        if busy
+            || GetForegroundWindow() != window
+            || GetGUIThreadInfo(thread, &mut gui) == 0
+            || gui.hwndFocus != focus
+            || gui.hwndActive != window
+            || gui.flags != 0
+        {
+            return Err(Reason::Unknown);
+        }
+        Ok(Target {
+            pid,
+            window: window as usize,
+            focus: focus as usize,
+        })
+    }
+}
+fn send(bound: Bound, text: Option<&str>) -> Bound {
+    let mut events = vec![];
+    for code in text.unwrap_or("\r").encode_utf16() {
+        for up in [0, KEYEVENTF_KEYUP] {
+            let (vk, scan, flags) = if text.is_some() {
+                (0, code, KEYEVENTF_UNICODE)
+            } else {
+                (VK_RETURN, 0, 0)
+            };
+            events.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: scan,
+                        dwFlags: flags | up,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    let target = check(bound, foreground())?;
+    // SAFETY: SendInput borrows this complete INPUT array for this call only.
+    unsafe {
+        if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .iter()
+            .any(|v| GetAsyncKeyState(*v as i32) < 0)
+        {
+            return Err(Reason::Unsupported);
+        }
+        let n = SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            size_of::<INPUT>() as i32,
+        );
+        if n == 0 {
+            return Err(Reason::Unsupported);
+        }
+        if n as usize != events.len() {
+            return Err(Reason::Partial);
+        }
+    }
+    Ok(target)
+}
+impl Desktop for Native {
+    fn target(&self) -> Bound {
+        foreground()
+    }
+    fn insert(&self, bound: Bound, text: &str) -> Bound {
+        send(bound, Some(text))
+    }
+    fn enter(&self, bound: Bound) -> Bound {
+        send(bound, None)
+    }
+}
+pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
+    // SAFETY: this thread creates, pumps and destroys its own hidden window.
+    std::thread::spawn(move || unsafe {
+        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        let mut icon = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP,
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            ..Default::default()
+        };
+        for (v, c) in icon
+            .szTip
+            .iter_mut()
+            .zip("Voice2Text 左键听写，右键取消，中键复制未插入文字".encode_utf16())
+        {
+            *v = c
+        }
+        if hwnd.is_null() || Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
+            eprintln!("托盘不可用")
+        }
+        if RegisterHotKey(
+            null_mut(),
+            1,
+            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+            key as u32,
+        ) == 0
+        {
+            eprintln!("热键冲突，请重绑或使用托盘")
+        }
+        while !tx.is_closed() {
+            if status.has_changed().unwrap_or(false) {
+                let text = format!(
+                    "Voice2Text · {}\n左键听写，右键取消，中键复制最近未插入文字",
+                    status.borrow_and_update().as_str()
+                );
+                icon.szTip.fill(0);
+                for (v, c) in icon.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
+                    *v = c
+                }
+                Shell_NotifyIconW(NIM_MODIFY, &icon);
+            }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                let event = match msg.message {
+                    WM_HOTKEY if msg.wParam == 1 => Some(Event::Toggle),
+                    WM_APP if msg.hwnd == hwnd => match msg.lParam as u32 {
+                        WM_LBUTTONUP => Some(Event::Toggle),
+                        WM_RBUTTONUP => Some(Event::Cancel),
+                        WM_MBUTTONUP => Some(Event::Copy),
+                        _ => None,
+                    },
+                    _ => {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        None
+                    }
+                };
+                if let Some(e) = event {
+                    let _ = tx.try_send(e);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20))
+        }
+        UnregisterHotKey(null_mut(), 1);
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+        DestroyWindow(hwnd);
+    });
+}

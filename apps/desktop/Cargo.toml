@@ -1,0 +1,11 @@
+[workspace]
+members = ["core","platform","app"]
+resolver = "3"
+
+[workspace.dependencies]
+lingnan-core = { path = "core" }
+tokio = {version="1", features=["macros","rt-multi-thread","time","sync","signal"]}
+anyhow = "1"
+
+[profile.dev]
+debug = 0

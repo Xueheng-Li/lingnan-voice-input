@@ -1,0 +1,109 @@
+use anyhow::{Result, ensure};
+use std::{io::Cursor, path::Path};
+pub const RATE: u32 = 16000;
+
+/// Integrate each input sample over the output clock. Integer phase prevents
+/// drift or lost frames across 44.1 kHz callback boundaries.
+pub struct Resampler {
+    rate: u32,
+    channels: usize,
+    phase: u32,
+    sum: f64,
+}
+impl Resampler {
+    pub fn new(rate: u32, channels: usize) -> Result<Self> {
+        ensure!(
+            (8000..=384000).contains(&rate) && matches!(channels, 1 | 2),
+            "不支持的采样率或声道布局"
+        );
+        Ok(Self {
+            rate,
+            channels,
+            phase: 0,
+            sum: 0.,
+        })
+    }
+    pub fn push(&mut self, input: &[f32]) -> Result<Vec<f32>> {
+        ensure!(input.len().is_multiple_of(self.channels), "不完整的音频帧");
+        let mut output = Vec::new();
+        for frame in input.chunks_exact(self.channels) {
+            let sample = frame.iter().sum::<f32>() / self.channels as f32;
+            ensure!(sample.is_finite(), "无效音频");
+            let mut left = RATE;
+            while left > 0 {
+                let n = left.min(self.rate - self.phase);
+                self.sum += sample.clamp(-1., 1.) as f64 * n as f64;
+                self.phase += n;
+                left -= n;
+                if self.phase == self.rate {
+                    output.push(self.drain().unwrap())
+                }
+            }
+        }
+        Ok(output)
+    }
+    pub fn drain(&mut self) -> Option<f32> {
+        if self.phase == 0 {
+            return None;
+        }
+        let value = (self.sum / self.phase as f64) as f32;
+        self.sum = 0.;
+        self.phase = 0;
+        Some(value)
+    }
+}
+pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path)?;
+    let spec = reader.spec();
+    ensure!(
+        spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample == 16,
+        "需要 PCM16 WAV"
+    );
+    let mut resampler = Resampler::new(spec.sample_rate, spec.channels as usize)?;
+    let mut samples = Vec::new();
+    let mut block = Vec::new();
+    for s in reader.samples::<i16>() {
+        block.push(s? as f32 / 32767.);
+        if block.len() == 8192 {
+            samples.extend(resampler.push(&block)?);
+            block.clear()
+        }
+    }
+    samples.extend(resampler.push(&block)?);
+    samples.extend(resampler.drain());
+    ensure!(!samples.is_empty(), "空 WAV");
+    Ok(samples)
+}
+pub fn wav(samples: &[f32]) -> Result<Vec<u8>> {
+    let mut bytes = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(
+        &mut bytes,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for &v in samples {
+        writer.write_sample((v.clamp(-1., 1.) * 32767.).round() as i16)?
+    }
+    writer.finalize()?;
+    Ok(bytes.into_inner())
+}
+#[test]
+fn stereo_clock_and_header() {
+    for rate in [44100, 48000, 16000] {
+        let mut r = Resampler::new(rate, 2).unwrap();
+        let mut samples = Vec::new();
+        for block in [0., 1.].repeat(rate as usize).chunks(134) {
+            samples.extend(r.push(block).unwrap())
+        }
+        assert_eq!(samples, vec![0.5; 16000]);
+        assert!(r.drain().is_none());
+        let b = wav(&samples).unwrap();
+        assert_eq!(&b[..4], b"RIFF");
+        assert_eq!(&b[24..28], &RATE.to_le_bytes());
+        assert_eq!(b.len(), 32044)
+    }
+}

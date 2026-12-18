@@ -63,40 +63,35 @@ jobs:
       - name: Offline ASR tests
         run: uv run --offline --no-project python -m pytest tests -q -m "not slow"
 
-      # Enable on the first desktop commit, including pull requests adding the manifest.
-      - name: Report pending desktop workspace
-        if: hashFiles('apps/desktop/Cargo.toml') == ''
-        run: echo "Skipping desktop build, tests and Clippy until apps/desktop/Cargo.toml exists."
       - name: Install Linux audio development headers
-        if: runner.os == 'Linux' && hashFiles('apps/desktop/Cargo.toml') != ''
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
-        if: hashFiles('apps/desktop/Cargo.toml') != ''
         with:
-          components: clippy
+          components: clippy, rustfmt
+      - name: Check desktop formatting
+        working-directory: apps/desktop
+        run: cargo fmt --all --check
       - name: Build desktop
-        if: hashFiles('apps/desktop/Cargo.toml') != ''
         working-directory: apps/desktop
         run: cargo build --workspace --locked
       - name: Test desktop
-        if: hashFiles('apps/desktop/Cargo.toml') != ''
         working-directory: apps/desktop
         run: cargo test --workspace --locked
       - name: Lint desktop
-        if: hashFiles('apps/desktop/Cargo.toml') != ''
         working-directory: apps/desktop
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   fedora:
-    name: Fedora RPM dependencies and offline ASR
+    name: Fedora RPM dependencies, ASR and desktop
     runs-on: ubuntu-latest
     container: fedora:latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Install RPM prerequisites
         working-directory: /
         run: |
-          dnf -y --setopt=install_weak_deps=False install git-core tar gzip pkgconf-pkg-config alsa-lib-devel libsndfile
+          dnf -y --setopt=install_weak_deps=False install git-core tar gzip gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile
           pkg-config --modversion alsa
       - uses: actions/checkout@v6
         with:
@@ -110,3 +105,18 @@ jobs:
           uv venv --managed-python --python 3.13
           uv pip install --only-binary :all: -r requirements-test.txt
           uv run --offline --no-project python -m pytest tests -q -m "not slow"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check desktop formatting
+        working-directory: apps/desktop
+        run: cargo fmt --all --check
+      - name: Build desktop
+        working-directory: apps/desktop
+        run: cargo build --workspace --locked
+      - name: Test desktop
+        working-directory: apps/desktop
+        run: cargo test --workspace --locked
+      - name: Lint desktop
+        working-directory: apps/desktop
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

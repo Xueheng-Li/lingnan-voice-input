@@ -1,0 +1,148 @@
+use anyhow::Result;
+use lingnan_core::{
+    config::{Config, Mode},
+    vad::*,
+};
+
+struct Fake(usize);
+impl Probability for Fake {
+    fn reset(&mut self) {}
+    fn step(&mut self, _: &[f32; 512]) -> Result<f32> {
+        if self.0 == usize::MAX {
+            anyhow::bail!("model error")
+        }
+        let p = if self.0 > 0 { 1. } else { 0. };
+        self.0 = self.0.saturating_sub(1);
+        Ok(p)
+    }
+}
+fn make(mode: Mode, seconds: f64, frames: usize) -> Pipeline {
+    let c = Config {
+        transcription_mode: mode,
+        vad_silence_seconds: seconds,
+        ..Config::default()
+    };
+    Pipeline::new(c.snapshot(false, false), Some(Box::new(Fake(frames))))
+}
+#[test]
+fn standard_no_hard_cut() {
+    for (s, n) in [(0.6, 19), (0.8, 25), (1.2, 38)] {
+        let mut p = make(Mode::Standard, s, 700);
+        assert!(p.push(&vec![0.02; 512 * 700]).is_empty());
+        assert!(p.push(&vec![0.; 512 * (n - 1)]).is_empty());
+        assert_eq!(p.push(&[0.; 512])[0].len(), 512 * (700 + n));
+        assert!(p.finish().is_none())
+    }
+}
+#[test]
+fn caps_and_draft() {
+    for (mode, count) in [(Mode::Realtime, 94), (Mode::Hybrid, 282)] {
+        let mut p = make(mode, 0.8, 500);
+        assert!(p.push(&vec![0.02; 512 * 38]).is_empty());
+        assert!(p.draft(true).is_none());
+        assert_eq!(p.draft(false).is_some(), mode == Mode::Hybrid);
+        assert!(p.draft(false).is_none());
+        assert_eq!(
+            p.push(&vec![0.02; 512 * (count - 38)])[0].len(),
+            512 * count
+        );
+        assert!(p.draft(false).is_none());
+    }
+}
+#[test]
+fn backlog_error_and_tail() {
+    let mut p = make(Mode::Standard, 0.8, usize::MAX);
+    p.push(&vec![0.2; 16000]);
+    assert!(p.fell_back());
+    let parts = p.push(&vec![0.; 40000]);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0][0], 0.2);
+    assert!(p.finish().is_none());
+    let mut p = make(Mode::Realtime, 0.8, 1);
+    p.backlog(32000);
+    assert!(!p.fell_back());
+    p.backlog(32001);
+    assert!(p.fell_back());
+    for (n, r, ok) in [(500, 0.03, false), (501, 0.003, true), (4000, 0.001, false)] {
+        p.push(&vec![r; n]);
+        assert_eq!(p.finish().is_some(), ok)
+    }
+}
+#[test]
+fn idle_and_bursts() {
+    let mut p = make(Mode::Standard, 0.8, 7);
+    assert!(p.push(&vec![0.; 512 * 50]).is_empty());
+    assert_eq!(p.discarded, 1);
+    p.push(&[0.1; 512]);
+    assert!(p.finish().unwrap().len() <= 8704);
+    // Short bursts inside the prefix keep silence below the trim threshold.
+    // When the pause finally reaches 0.5 s the dropped region is already loud.
+    struct Bursts(usize);
+    impl Probability for Bursts {
+        fn reset(&mut self) {
+            self.0 = 0
+        }
+        fn step(&mut self, _: &[f32; 512]) -> Result<f32> {
+            self.0 += 1;
+            Ok(if self.0 <= 30 && self.0.is_multiple_of(5) {
+                1.
+            } else {
+                0.
+            })
+        }
+    }
+    let mut p = Pipeline::new(
+        Config::default().snapshot(false, false),
+        Some(Box::new(Bursts(0))),
+    );
+    p.push(&vec![0.05; 512 * 30]);
+    p.push(&vec![0.; 512 * 100]);
+    assert!(p.finish().is_some())
+}
+
+#[test]
+#[ignore = "requires local Silero 6.2.3 and ONNX Runtime"]
+fn onnx_reference() -> Result<()> {
+    let mut model = Silero::load(
+        std::path::Path::new(&std::env::var("ORT_DYLIB_PATH")?),
+        std::path::Path::new(&std::env::var("SILERO_MODEL")?),
+    )?;
+    for _ in 0..2 {
+        model.reset();
+        for (i, want) in [0.06613514, 0.02300903, 0.0046148, 0.0021649, 0.00191808]
+            .into_iter()
+            .enumerate()
+        {
+            let frame = std::array::from_fn(|j| (((i * 512 + j) % 73) as f32 - 36.) / 128.);
+            assert!((model.step(&frame)? - want).abs() < 1e-5)
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn swift_recorder_trim_energy_guard() {
+    for frames in [10, 20] {
+        let mut p = make(Mode::Standard, 0.8, 0);
+        p.push(&vec![0.05; 512 * frames]);
+        p.push(&vec![0.; 512 * 40]);
+        let tail = p.finish();
+        if frames == 20 {
+            assert_eq!(tail.unwrap().len(), 512 * 60)
+        } else {
+            assert!(tail.is_none())
+        }
+    }
+}
+#[test]
+fn confirmed_weak_segments_and_mode_specific_silence() {
+    for (mode, frames) in [(Mode::Realtime, 19), (Mode::Hybrid, 47)] {
+        for (level, count) in [(0.004, 1), (0.001, 0)] {
+            let mut p = make(mode, 1.2, 40);
+            p.push(&vec![level; 40 * 512]);
+            assert!(p.push(&vec![0.; (frames - 1) * 512]).is_empty());
+            assert_eq!(p.push(&[0.; 512]).len(), count);
+            assert_eq!(p.discarded, 1 - count)
+        }
+    }
+}

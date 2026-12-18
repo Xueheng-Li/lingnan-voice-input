@@ -1,0 +1,320 @@
+//! DictationSegmentation.swift and AudioRecorder.swift. Durations are
+//! integer sample counts, including the strict manual/automatic flush gates.
+use crate::config::{Engine, Mode, Settings};
+use anyhow::{Result, ensure};
+use ort::{session::Session, value::Tensor};
+use sha2::{Digest, Sha256};
+use std::{path::Path, time::Instant};
+
+pub const SILERO_SHA256: &str = "1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3";
+pub trait Probability: Send {
+    fn step(&mut self, frame: &[f32; 512]) -> Result<f32>;
+    fn reset(&mut self);
+}
+pub struct Silero {
+    session: Session,
+    history: [f32; 64],
+    state: [f32; 256],
+}
+impl Silero {
+    pub fn load(runtime: &Path, model: &Path) -> Result<Self> {
+        let bytes = std::fs::read(model)?;
+        ensure!(
+            format!("{:x}", Sha256::digest(&bytes)) == SILERO_SHA256,
+            "Silero 6.2.3 校验失败"
+        );
+        ort::init_from(runtime)?.commit();
+        let session = Session::builder()?
+            .with_intra_threads(1)
+            .map_err(|e| anyhow::anyhow!("{}", e))?
+            .commit_from_memory(&bytes)?;
+        Ok(Self {
+            session,
+            history: [0.; 64],
+            state: [0.; 256],
+        })
+    }
+}
+impl Probability for Silero {
+    fn reset(&mut self) {
+        self.state.fill(0.);
+        self.history.fill(0.)
+    }
+    fn step(&mut self, frame: &[f32; 512]) -> Result<f32> {
+        let x = [self.history.as_slice(), frame].concat();
+        let outputs = self.session.run(ort::inputs![
+        "input"=>Tensor::from_array(([1,576],x))?,
+        "state"=>Tensor::from_array(([2,1,128],self.state.to_vec()))?,
+        "sr"=>Tensor::from_array((Vec::<usize>::new(),vec![16000i64]))?
+        ])?;
+        let p = outputs[0].try_extract_tensor::<f32>()?.1[0];
+        let state = outputs[1].try_extract_tensor::<f32>()?.1;
+        ensure!(
+            state.len() == 256 && (0.0..=1.0).contains(&p),
+            "无效的 VAD 输出"
+        );
+        self.state.copy_from_slice(state);
+        self.history.copy_from_slice(&frame[448..]);
+        Ok(p)
+    }
+}
+#[derive(Default)]
+struct Activity {
+    voiced: usize,
+    quiet: usize,
+    run: usize,
+    bursts: usize,
+    smooth: Option<f32>,
+}
+impl Activity {
+    fn step(&mut self, raw: f32) {
+        let p = self.smooth.map_or(raw, |prev| 0.35 * prev + 0.65 * raw);
+        self.smooth = Some(p);
+        if p >= 0.5 || self.voiced > 0 && p > 0.35 {
+            self.run += 512;
+            self.quiet = 0;
+            if self.voiced > 0 {
+                self.voiced += 512
+            } else if self.run >= 4000 {
+                self.voiced = self.run
+            }
+        } else {
+            if self.run > 0 && self.voiced == 0 {
+                self.bursts += 1
+            }
+            self.run = 0;
+            self.quiet += 512
+        }
+    }
+    fn commit(&self, mode: Mode, silence: usize) -> bool {
+        self.voiced > 0
+            && match mode {
+                Mode::Standard => self.quiet >= silence * 16,
+                Mode::Realtime => self.quiet >= 9600 || self.voiced >= 48000,
+                Mode::Hybrid => self.quiet >= 24000 || self.voiced >= 144000,
+            }
+    }
+}
+
+struct Energy {
+    noise: f32,
+    heard: bool,
+    active: bool,
+    activity: Activity,
+}
+impl Energy {
+    fn floor(&self) -> f32 {
+        (1.8 * self.noise).clamp(0.006, 0.045)
+    }
+    fn onset(&self) -> f32 {
+        (self.floor() * 1.6).max(0.012)
+    }
+    fn step(&mut self, rms: f32, mode: Mode) {
+        if !self.active {
+            self.noise += if rms < self.noise { 0.5 } else { 0.02 } * (rms - self.noise)
+        }
+        let prev = self.activity.smooth;
+        let avg = prev.map_or(rms, |a| a + 0.4 * (rms - a));
+        self.activity.smooth = Some(avg);
+        let was = self.active;
+        self.active = if was {
+            avg >= self.floor()
+        } else {
+            avg > self.onset()
+        };
+        if self.active {
+            self.heard = true;
+            if prev.is_some() && (was || mode == Mode::Standard) {
+                self.activity.voiced += 512
+            }
+            self.activity.quiet = 0;
+        } else {
+            self.activity.quiet += 512
+        }
+    }
+    fn commit(&self, mode: Mode) -> bool {
+        if !self.heard {
+            return false;
+        }
+        match mode {
+            Mode::Standard => self.activity.voiced >= 8000 && self.activity.quiet >= 28800,
+            Mode::Realtime => self.activity.quiet >= 9600 || self.activity.voiced >= 48000,
+            Mode::Hybrid => self.activity.quiet >= 24000 || self.activity.voiced >= 144000,
+        }
+    }
+    fn reset(&mut self) {
+        self.activity = Activity::default();
+        self.active = false;
+        self.heard = false
+    }
+}
+fn rms(frame: &[f32]) -> f32 {
+    (frame.iter().map(|x| x * x).sum::<f32>() / frame.len().max(1) as f32).sqrt()
+}
+
+pub struct Pipeline {
+    settings: Settings,
+    model: Option<Box<dyn Probability>>,
+    speech: Activity,
+    energy: Energy,
+    buffer: Vec<f32>,
+    pending: Vec<f32>,
+    elapsed: f64,
+    frames: usize,
+    last_partial: usize,
+    pub discarded: usize,
+}
+impl Pipeline {
+    pub fn new(settings: Settings, model: Option<Box<dyn Probability>>) -> Self {
+        let model = if settings.engine == Engine::Silero {
+            model
+        } else {
+            None
+        };
+        Self {
+            settings,
+            model,
+            speech: Activity::default(),
+            energy: Energy {
+                noise: 0.006,
+                heard: false,
+                active: false,
+                activity: Activity::default(),
+            },
+            buffer: vec![],
+            pending: vec![],
+            elapsed: 0.,
+            frames: 0,
+            last_partial: 0,
+            discarded: 0,
+        }
+    }
+    pub fn fell_back(&self) -> bool {
+        self.settings.engine == Engine::Silero && self.model.is_none()
+    }
+    pub fn backlog(&mut self, samples: usize) {
+        if samples > 32000 {
+            self.model = None
+        }
+    }
+    pub fn reset_stream(&mut self) {
+        self.buffer.append(&mut self.pending);
+        self.speech.smooth = None;
+        if self.speech.voiced == 0 {
+            self.speech.run = 0
+        }
+        if let Some(m) = &mut self.model {
+            m.reset()
+        }
+    }
+    pub fn push(&mut self, mut samples: &[f32]) -> Vec<Vec<f32>> {
+        let mut segments = Vec::new();
+        while !samples.is_empty() {
+            let n = samples.len().min(512 - self.pending.len());
+            self.pending.extend_from_slice(&samples[..n]);
+            samples = &samples[n..];
+            if self.pending.len() < 512 {
+                break;
+            }
+            let frame: &[f32; 512] = self.pending.as_slice().try_into().unwrap();
+            self.energy.step(rms(frame), self.settings.mode);
+            if let Some(model) = self.model.as_mut() {
+                let start = Instant::now();
+                let p = model.step(frame);
+                self.frames += 1;
+                self.elapsed += start.elapsed().as_secs_f64();
+                if let Ok(raw) = p
+                    && (self.frames * 512 < 48000 || self.elapsed <= self.frames as f64 * 0.016)
+                {
+                    self.speech.step(raw)
+                } else {
+                    self.model = None
+                }
+            }
+            self.buffer.extend_from_slice(frame);
+            self.pending.clear();
+            let commit = if self.model.is_some() {
+                self.trim_idle();
+                self.speech
+                    .commit(self.settings.mode, self.settings.silence_ms)
+            } else {
+                self.energy.commit(self.settings.mode)
+            };
+            if commit && let Some(segment) = self.flush(false) {
+                segments.push(segment)
+            }
+        }
+        segments
+    }
+    // Swift evaluates the energy guard over the candidate prefix only.
+    fn trim_idle(&mut self) {
+        if self.speech.voiced > 0
+            || self.speech.run > 0
+            || self.speech.quiet < 8000
+            || self.buffer.len() <= 8192
+        {
+            return;
+        }
+        let drop = self.buffer.len() - 8192;
+        if self.buffer.len() < 192000 {
+            // Per-window evaluation can otherwise discard the first loud
+            // window before the 0.4 s protection threshold can be reached.
+            let loud = self.buffer[..drop]
+                .chunks(512)
+                .filter(|c| rms(c) >= self.energy.onset())
+                .map(<[f32]>::len)
+                .sum::<usize>();
+            if loud >= 6400 || (loud > 0 && drop < 6400) {
+                return;
+            }
+        }
+        self.buffer.drain(..drop);
+        self.discarded += usize::from(std::mem::take(&mut self.speech.bursts) > 0);
+        self.energy.reset()
+    }
+    /// Only for clients with a verifiable editable range. Commit takes priority.
+    pub fn draft(&mut self, busy: bool) -> Option<&[f32]> {
+        if self.settings.mode != Mode::Hybrid
+            || busy
+            || self.buffer.len() < self.last_partial + 19200
+            || if self.model.is_some() {
+                self.speech.voiced == 0
+            } else {
+                self.energy.activity.voiced == 0
+            }
+        {
+            return None;
+        }
+        self.last_partial = self.buffer.len();
+        Some(&self.buffer)
+    }
+    pub fn finish(&mut self) -> Option<Vec<f32>> {
+        self.buffer.append(&mut self.pending);
+        self.flush(true)
+    }
+    fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
+        let min = if manual || self.settings.mode == Mode::Standard {
+            500
+        } else {
+            4800
+        };
+        let threshold = if manual || self.model.is_some() {
+            0.002
+        } else {
+            0.005
+        };
+        self.speech = Activity {
+            smooth: self.speech.smooth,
+            ..Activity::default()
+        };
+        self.energy.reset();
+        self.last_partial = 0;
+        let data = std::mem::take(&mut self.buffer);
+        if data.len() > min && rms(&data) > threshold {
+            Some(data)
+        } else {
+            self.discarded += usize::from(!data.is_empty());
+            None
+        }
+    }
+}
