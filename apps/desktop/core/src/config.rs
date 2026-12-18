@@ -23,6 +23,8 @@ pub enum Engine {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
+    pub hotkey: char,
+    pub terminal_gestures: bool,
     pub transcription_mode: Mode,
     pub segmentation_engine: Engine,
     pub vad_silence_seconds: f64,
@@ -47,6 +49,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            hotkey: 'R',
+            terminal_gestures: true,
             transcription_mode: Mode::Standard,
             segmentation_engine: Engine::Silero,
             vad_silence_seconds: 0.8,

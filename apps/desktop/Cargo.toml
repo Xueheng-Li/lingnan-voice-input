@@ -9,3 +9,6 @@ anyhow = "1"
 
 [profile.dev]
 debug = 0
+
+[profile.dev.package.hdrshot-egui-backend]
+opt-level = 3

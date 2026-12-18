@@ -1,0 +1,334 @@
+use anyhow::{Context, Result, ensure};
+use egui::{Button, RichText, TextEdit, Ui};
+use lingnan_core::{
+    asr::Asr,
+    config::{Config, Engine, Mode, flatten},
+};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use unicode_segmentation::UnicodeSegmentation;
+
+pub fn default_path() -> Result<PathBuf> {
+    #[cfg(windows)]
+    let root = std::env::var_os("APPDATA").map(PathBuf::from);
+    #[cfg(unix)]
+    let root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    Ok(root
+        .context("请用 --config 指定配置文件")?
+        .join("Voice2Text/config.json"))
+}
+
+fn read(path: &Path, optional: bool) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(e) if optional && e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn decode(data: Option<&[u8]>) -> Result<Config> {
+    Ok(match data {
+        Some(raw) => serde_json::from_slice(raw)?,
+        None => Config::default(),
+    })
+}
+
+pub fn load(path: &Path, optional: bool) -> Result<Config> {
+    decode(read(path, optional)?.as_deref())
+}
+
+pub struct Editor {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    config: Config,
+    key: String,
+    pub words: bool,
+    feedback: String,
+    pub discard: bool,
+    reset: bool,
+}
+impl Editor {
+    pub fn open(path: PathBuf, words: bool) -> Result<Self> {
+        let original = read(&path, true)?;
+        let config = decode(original.as_deref())?;
+        Ok(Self {
+            path,
+            original,
+            key: config.hotkey.to_string(),
+            config,
+            words,
+            feedback: String::new(),
+            discard: false,
+            reset: false,
+        })
+    }
+    pub fn dirty(&self) -> bool {
+        let original = decode(self.original.as_deref()).unwrap();
+        self.key != original.hotkey.to_string()
+            || serde_json::to_value(&self.config).ok() != serde_json::to_value(original).ok()
+    }
+    fn save(&mut self) -> Result<()> {
+        let c = &mut self.config;
+        ensure!(
+            self.key.len() == 1 && self.key.as_bytes()[0].is_ascii_alphabetic(),
+            "热键需为英文字母"
+        );
+        c.hotkey = self.key.to_ascii_uppercase().chars().next().unwrap();
+        self.key = c.hotkey.to_string();
+        c.asr_base_url = c.asr_base_url.trim().to_owned();
+        Asr::new(&c.asr_base_url, None)?.configured(&c.asr_model, c.asr_context)?;
+        let mut json: serde_json::Value =
+            serde_json::from_slice(self.original.as_deref().unwrap_or(b"{}"))?;
+        // Keep extension keys from newer clients. Never read credentials from the environment here.
+        json.as_object_mut()
+            .context("配置必须为对象")?
+            .extend(serde_json::to_value(c)?.as_object().unwrap().clone());
+        let bytes = serde_json::to_vec_pretty(&json)?;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        ensure!(
+            read(&self.path, true)? == self.original,
+            "配置已更改，请重新打开"
+        );
+        temp.persist(&self.path)?;
+        self.original = Some(bytes);
+        Ok(())
+    }
+    pub fn draw(&mut self, ui: &mut Ui) -> bool {
+        let mut close = false;
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(22);
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(9., 9.);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.words, false, "服务地址与听写");
+                ui.selectable_value(&mut self.words, true, "ASR 热词库");
+            });
+            ui.separator();
+            if self.words {
+                self.words_ui(ui);
+            } else {
+                self.asr_ui(ui);
+            }
+            self.footer(ui, &mut close);
+        });
+        close
+    }
+    fn words_ui(&mut self, ui: &mut Ui) {
+        let c = &mut self.config;
+        ui.heading("编辑本地 ASR 热词库");
+        ui.label("每行一个词条，中英皆可。只放词条 / 专名 / 术语，不要写「把 X 改成 Y」这类指令。");
+        ui.checkbox(&mut c.hotword_enabled, "启用热词偏置");
+        ui.weak("词条越多偏置越强。过长的词表可能把生僻外文人名误贴成读音相近的列表词。");
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(218.)
+                .show(ui, |ui| {
+                    ui.add(
+                        TextEdit::multiline(&mut c.hotword_raw_text)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(11)
+                            .hint_text(
+                                "每行输入一个热词，例如：\nQwen3-ASR\n说话人识别\nClaude Code",
+                            ),
+                    );
+                });
+        });
+        let terms = flatten(&c.hotword_raw_text);
+        let count = c.hotword_raw_text.graphemes(true).count();
+        ui.label(format!(
+            "{} 个词条 · {count} 字{}",
+            terms.lines().count(),
+            if count > 8192 {
+                "（过长，注入时将截断到 8192 字）"
+            } else {
+                ""
+            }
+        ));
+    }
+    fn asr_ui(&mut self, ui: &mut Ui) {
+        let c = &mut self.config;
+        ui.heading("服务地址");
+        ui.label("设置语音转写服务的基础地址。保存后对新的听写会话生效。");
+        egui::Grid::new("asr").spacing([16., 9.]).show(ui, |ui| {
+            ui.label("基础地址");
+            ui.add(TextEdit::singleline(&mut c.asr_base_url).desired_width(375.));
+            ui.end_row();
+            ui.label("后端模式");
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut c.asr_model).desired_width(170.));
+                egui::ComboBox::from_id_salt("backend")
+                    .selected_text("快速选择")
+                    .show_ui(ui, |ui| {
+                        for name in ["Qwen3-ASR-1.7B", "Qwen3-ASR-0.6B", "faster-whisper-tiny"] {
+                            ui.selectable_value(&mut c.asr_model, name.into(), name);
+                        }
+                    });
+            });
+            ui.end_row();
+            ui.label("热词接口");
+            ui.horizontal(|ui| {
+                for (value, name) in [
+                    (None, "自动"),
+                    (Some(true), "context + prompt"),
+                    (Some(false), "仅 prompt"),
+                ] {
+                    ui.radio_value(&mut c.asr_context, value, name);
+                }
+            });
+            ui.end_row();
+        });
+        ui.weak("后端模式按服务端模型名选择。远程 ASR 请使用 HTTPS。");
+        ui.separator();
+        ui.heading("听写");
+        egui::Grid::new("dictation")
+            .spacing([16., 9.])
+            .show(ui, |ui| {
+                ui.label("听写热键");
+                ui.horizontal(|ui| {
+                    ui.label("Ctrl + Shift +");
+                    ui.add(
+                        TextEdit::singleline(&mut self.key)
+                            .desired_width(28.)
+                            .char_limit(1),
+                    );
+                    ui.checkbox(&mut c.terminal_gestures, "增强终端 F8 多击 / F9 按住说话");
+                });
+                ui.end_row();
+                ui.label("转写模式");
+                ui.horizontal(|ui| {
+                    for (v, name) in [
+                        (Mode::Standard, "标准"),
+                        (Mode::Realtime, "实时"),
+                        (Mode::Hybrid, "混合近实时"),
+                    ] {
+                        ui.radio_value(&mut c.transcription_mode, v, name);
+                    }
+                });
+                ui.end_row();
+                ui.label("切段方式");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut c.segmentation_engine, Engine::Energy, "能量法");
+                    ui.radio_value(
+                        &mut c.segmentation_engine,
+                        Engine::Silero,
+                        "Silero VAD（ONNX）",
+                    );
+                });
+                ui.end_row();
+                ui.label("静音时长");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(
+                        c.segmentation_engine == Engine::Silero
+                            && c.transcription_mode == Mode::Standard,
+                        |ui| {
+                            for v in [0.6, 0.8, 1.2] {
+                                ui.radio_value(&mut c.vad_silence_seconds, v, format!("{v} 秒"));
+                            }
+                        },
+                    );
+                });
+                ui.end_row();
+            });
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut c.remove_disfluencies, "去除语气词和口吃");
+            ui.checkbox(&mut c.copy_full_text, "结束后复制全文到剪贴板");
+        });
+        ui.weak("热键修改需重启。标准模式下能量法静音 1.8 秒切段，Silero 不可用时回退能量法。");
+    }
+    fn footer(&mut self, ui: &mut Ui, close: &mut bool) {
+        ui.separator();
+        if self.reset && !self.discard {
+            ui.label("恢复为内置种子词表？当前编辑区内容会被默认种子词表覆盖。");
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    self.reset = false;
+                }
+                if ui.button("恢复").clicked() {
+                    self.config.hotword_raw_text = Config::default().hotword_raw_text;
+                    self.reset = false;
+                    self.feedback.clear();
+                }
+            });
+        } else if self.discard {
+            ui.label("放弃未保存的修改？");
+            ui.horizontal(|ui| {
+                if ui.button("继续编辑").clicked() {
+                    self.discard = false;
+                }
+                *close = ui.button("放弃修改").clicked();
+            });
+        } else {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if self.words {
+                        "恢复默认种子词表"
+                    } else {
+                        "恢复默认地址"
+                    })
+                    .clicked()
+                {
+                    if self.words {
+                        self.reset = true;
+                    } else {
+                        self.config.asr_base_url = Config::default().asr_base_url;
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_sized(
+                            [90., 28.],
+                            Button::new(RichText::new("保存").color(egui::Color32::WHITE))
+                                .fill(super::BLUE),
+                        )
+                        .clicked()
+                    {
+                        self.feedback = match self.save() {
+                            Ok(()) => "已保存，对新的听写会话生效。".into(),
+                            Err(e) => format!("保存失败，{e}"),
+                        }
+                    }
+                });
+            });
+            ui.label(&self.feedback);
+        }
+    }
+}
+
+#[test]
+fn settings_round_trip_and_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    fs::write(&file, r#"{"future":42}"#).unwrap();
+    let mut edit = Editor::open(file.clone(), true).unwrap();
+    edit.config.hotword_raw_text = "岭南\nLingnan\nlingnan".into();
+    edit.key = "k".into();
+    edit.save().unwrap();
+    assert!(!edit.dirty());
+    let cfg = load(&file, false).unwrap();
+    assert_eq!(cfg.hotkey, 'K');
+    assert_eq!(cfg.snapshot(false, false).context(), Some("岭南\nLingnan"));
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("\"future\": 42")
+    );
+    edit.config.asr_base_url = "http://example.com".into();
+    assert!(edit.save().is_err());
+    edit.config.asr_base_url = Config::default().asr_base_url;
+    fs::write(&file, b"{}").unwrap();
+    assert!(edit.save().is_err());
+}

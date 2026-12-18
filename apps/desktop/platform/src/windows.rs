@@ -356,6 +356,53 @@ impl Desktop for Native {
         self.guarded(bound, None, &|| true)
     }
 }
+fn menu(hwnd: HWND, status: &str, active: bool) -> Option<Event> {
+    use crate::desktop::{MENU, available};
+    // SAFETY: invoked on the owning message thread. TrackPopupMenu is
+    // synchronous, strings live through AppendMenuW, and no menu is retained.
+    unsafe {
+        let m = CreatePopupMenu();
+        if m.is_null() {
+            return None;
+        }
+        let append = |flags, id, text: &str| {
+            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+            AppendMenuW(m, flags, id, wide.as_ptr());
+        };
+        append(MF_GRAYED, 0, &format!("状态：{status}"));
+        for (index, &(label, event)) in MENU.iter().enumerate() {
+            append(
+                if available(event, active) {
+                    MF_STRING
+                } else {
+                    MF_GRAYED
+                },
+                index + 1,
+                label,
+            );
+        }
+        let mut p = POINT::default();
+        GetCursorPos(&mut p);
+        let previous = GetForegroundWindow();
+        SetForegroundWindow(hwnd);
+        let selected = TrackPopupMenu(
+            m,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            p.x,
+            p.y,
+            0,
+            hwnd,
+            null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(m);
+        if GetForegroundWindow() == hwnd && !previous.is_null() {
+            SetForegroundWindow(previous);
+        }
+        MENU.get((selected as usize).wrapping_sub(1))
+            .map(|row| row.1)
+    }
+}
 pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
     // SAFETY: this thread creates, pumps and destroys its own hidden window.
     std::thread::spawn(move || unsafe {
@@ -386,7 +433,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         for (v, c) in icon
             .szTip
             .iter_mut()
-            .zip("Voice2Text 左键听写，右键取消，中键复制未插入文字".encode_utf16())
+            .zip("Voice2Text 左键听写，右键菜单，中键复制未插入文字".encode_utf16())
         {
             *v = c
         }
@@ -421,7 +468,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
             epoch = active;
             if status.has_changed().unwrap_or(false) {
                 let text = format!(
-                    "Voice2Text · {}\n左键听写，右键取消，中键复制最近未插入文字",
+                    "Voice2Text · {}\n左键听写，右键菜单，中键复制最近未插入文字",
                     status.borrow_and_update().as_str()
                 );
                 icon.szTip.fill(0);
@@ -439,7 +486,10 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
                     WM_HOTKEY if msg.wParam == 1 => Some(Event::Toggle),
                     WM_APP if msg.hwnd == hwnd => match msg.lParam as u32 {
                         WM_LBUTTONUP => Some(Event::Toggle),
-                        WM_RBUTTONUP => Some(Event::Cancel),
+                        WM_RBUTTONUP => {
+                            let label = status.borrow().clone();
+                            menu(hwnd, &label, tx.active().is_some())
+                        }
                         WM_MBUTTONUP => Some(Event::Copy),
                         _ => None,
                     },

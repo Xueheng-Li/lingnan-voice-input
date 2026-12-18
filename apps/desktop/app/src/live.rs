@@ -15,7 +15,9 @@ use std::{
 };
 use tokio::{sync::mpsc::Receiver, task::JoinSet};
 
+use crate::gui::{self, Face, Message, Tone};
 pub struct Ui {
+    pub gui: Option<gui::Handle>,
     pub recover_local: bool,
     pub capture: super::sound::Capture,
     pub fence: Fence,
@@ -31,6 +33,17 @@ impl Drop for ReviewScreen {
     }
 }
 impl Ui {
+    pub fn show(&self, m: Message) {
+        if let Some(gui) = &self.gui {
+            gui.send(m);
+        }
+    }
+    fn add_card(&mut self, card: Card, now: u64) {
+        if !self.stdout {
+            self.show(Message::Card(card.clone()));
+            self.cards.add(card, now);
+        }
+    }
     /// Show private content only on explicit review, never in scrollback,
     /// redirected stderr, a notification service or a tray tooltip.
     pub async fn review(&mut self, rx: &mut Receiver<Event>) -> Result<bool> {
@@ -123,6 +136,7 @@ impl Ui {
             "已取消".into()
         };
         eprintln!("【{status}】\r");
+        self.show(Message::State(Face::Terminal(Tone::Cancel, status.clone())));
         self.status.send_replace(status);
     }
 }
@@ -261,7 +275,7 @@ fn finalize(
     let committed = commit();
     let copied = t
         .clipboard(
-            settings.copy && !failed,
+            settings.copy && !failed && !t.private_target,
             !committed || !fence.still_committed(id),
         )
         .is_some_and(copy);
@@ -337,6 +351,7 @@ pub async fn run(
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
+    ui.show(Message::State(Face::Warming));
     ui.status.send_replace("准备麦克风…（Esc 可取消）".into());
     let mut audio = (ui.capture)(
         id,
@@ -378,6 +393,7 @@ pub async fn run(
                 anyhow::bail!("{message}")
             }
             if fence.silent(id) {
+                ui.show(Message::State(Face::Hidden));
                 ui.status.send_replace("待命".into());
             } else {
                 ui.cancelled(transcript.inserted);
@@ -402,6 +418,7 @@ pub async fn run(
         if let Some((_, at)) = stop {
             if session.phase != Phase::Draining {
                 session.phase = Phase::Draining;
+                ui.show(Message::State(Face::Finishing(session.fallback)));
                 ui.status.send_replace("识别中…".into());
                 eprintln!("\r【识别中…】\r");
             }
@@ -455,6 +472,7 @@ pub async fn run(
         let ms = start.elapsed().as_millis() as u64;
         match signal {
             Signal::Command(Some(Event::Copy)) => ui.copy(),
+            Signal::Command(Some(Event::Review)) => ui.show(Message::Review),
             Signal::Command(None) => anyhow::bail!("没有可用控制入口，已停止录音"),
             Signal::Command(_) => (),
             Signal::Clock => {
@@ -512,6 +530,11 @@ pub async fn run(
                     } else {
                         status
                     };
+                    ui.show(Message::State(Face::Recording {
+                        label: status.clone(),
+                        warning: session.visible(ms).is_some() || ms < long_until,
+                        busy: !pending.is_empty(),
+                    }));
                     if last_status != status {
                         eprint!("\r【{status}】    ");
                         ui.status.send_replace(status.clone());
@@ -585,6 +608,11 @@ pub async fn run(
                     Audio::Recovering => {
                         if session.phase != Phase::Draining {
                             session.phase = Phase::Recovering;
+                            ui.show(Message::State(Face::Recording {
+                                label: "录音中断，正在恢复".into(),
+                                warning: true,
+                                busy: false,
+                            }));
                             ui.status.send_replace("录音中断，正在恢复".into());
                         }
                     }
@@ -595,7 +623,12 @@ pub async fn run(
                         eprintln!("{msg}\r");
                         ui.status.send_replace(msg.into());
                     }
-                    Audio::Heartbeat => (),
+                    Audio::Heartbeat(level, speaking) => {
+                        ui.show(Message::Level(level));
+                        if speaking {
+                            session.input(ms);
+                        }
+                    }
                     Audio::Done(n) => {
                         done = true;
                         discarded = n
@@ -645,7 +678,7 @@ pub async fn run(
                     if let Failure::Incomplete(text) = e
                         && !text.is_empty()
                     {
-                        ui.cards.add(
+                        ui.add_card(
                             Card {
                                 text,
                                 reason: Reason::Incomplete,
@@ -670,7 +703,14 @@ pub async fn run(
                 let status = format!("{} · 可手动核对全文", card.message());
                 eprintln!("\r【{status}】\r");
                 ui.status.send_replace(status);
-                ui.cards.add(card, ms)
+                ui.show(Message::Slot("这段未插入，见右下角".into(), false));
+                ui.add_card(card, ms)
+            } else {
+                use unicode_segmentation::UnicodeSegmentation;
+                ui.show(Message::Slot(
+                    format!("已转写 {} 字", text.graphemes(true).count()),
+                    true,
+                ));
             }
         }
     }
@@ -685,6 +725,26 @@ pub async fn run(
         })
     {
         eprintln!("【{status}】\r");
+        let (tone, label) = if failed || transcript.uncertain() {
+            (
+                Tone::Error,
+                if transcript.inserted == 0 && transcript.withheld == 0 {
+                    "转写失败，没有插入内容".into()
+                } else {
+                    status.clone()
+                },
+            )
+        } else if transcript.withheld > 0 {
+            (
+                Tone::Partial,
+                status.replace("段未插入，可从终端或托盘复制", "段见右下角"),
+            )
+        } else if transcript.inserted > 0 {
+            (Tone::Done, status.clone())
+        } else {
+            (Tone::Empty, status.clone())
+        };
+        ui.show(Message::State(Face::Terminal(tone, label)));
         ui.status.send_replace(status);
     } else {
         ui.cancelled(transcript.inserted)
@@ -716,6 +776,23 @@ mod tests {
         }
         fn enter(&self, _: Bound) -> Bound {
             panic!("must never send")
+        }
+    }
+    #[test]
+    fn private_target_vetoes_even_an_earlier_safe_clipboard_write() {
+        let settings = Config::default().snapshot(false, false);
+        for reason in [Reason::Secure, Reason::Elevated, Reason::Unknown] {
+            let (tx, _rx, fence) = channel();
+            tx.emit(Event::Toggle);
+            let mock = Mock(tx);
+            let mut t = Transcript::default();
+            t.record("普通段", mock.target());
+            t.record("隐私段", Err(reason));
+            let status = finalize(1, &fence, &settings, &t, false, &mock, |_| {
+                panic!("silent write")
+            })
+            .unwrap();
+            assert!(!status.contains("全文已复制"));
         }
     }
     #[test]
@@ -1004,6 +1081,7 @@ mod tests {
         }
         let (events, mut rx, fence) = channel();
         let mut ui = Ui {
+            gui: None,
             capture: mock,
             recover_local: false,
             fence: fence.clone(),

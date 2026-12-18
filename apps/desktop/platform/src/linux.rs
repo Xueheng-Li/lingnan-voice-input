@@ -192,27 +192,17 @@ impl ksni::Tray for Tray {
             ..Default::default()
         };
         let mut menu = vec![status.into()];
-        menu.extend(
-            [
-                ("开始 / 停止听写", Event::Toggle),
-                ("本次请求 AI 润色（未配置时用原文）", Event::Polish),
-                ("取消", Event::Cancel),
-                ("复制最近未插入的文字", Event::Copy),
-                ("退出 Voice2Text", Event::Quit),
-            ]
-            .into_iter()
-            .map(|(label, event)| {
-                ksni::menu::StandardItem {
-                    enabled: !matches!(event, Event::Polish) || self.0.active().is_none(),
-                    label: label.into(),
-                    activate: Box::new(move |s: &mut Self| {
-                        s.0.emit(event);
-                    }),
-                    ..Default::default()
-                }
-                .into()
-            }),
-        );
+        menu.extend(crate::desktop::MENU.iter().copied().map(|(label, event)| {
+            ksni::menu::StandardItem {
+                enabled: crate::desktop::available(event, self.0.active().is_some()),
+                label: label.into(),
+                activate: Box::new(move |s: &mut Self| {
+                    s.0.emit(event);
+                }),
+                ..Default::default()
+            }
+            .into()
+        }));
         menu
     }
 }

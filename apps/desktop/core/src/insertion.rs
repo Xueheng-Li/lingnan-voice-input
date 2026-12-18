@@ -113,6 +113,9 @@ impl Cards {
         self.remaining = 1600;
         self.running = Some(now)
     }
+    pub fn remaining_ms(&self) -> u64 {
+        self.remaining
+    }
     pub fn tick(&mut self, now: u64, hover: bool) {
         if let Some(start) = self.running {
             self.remaining = self.remaining.saturating_sub(now.saturating_sub(start))
@@ -131,6 +134,7 @@ pub struct Transcript {
     pub withheld: usize,
     full: String,
     uncertain: bool,
+    pub private_target: bool,
     pub last: Option<Target>,
 }
 impl Transcript {
@@ -150,6 +154,10 @@ impl Transcript {
         let result = attempt.result;
         let possible_prefix = attempt.unconfirmed();
         self.uncertain |= possible_prefix;
+        self.private_target |= matches!(
+            result,
+            Err(Reason::Secure | Reason::Elevated | Reason::Unknown)
+        );
         use unicode_segmentation::UnicodeSegmentation;
         if text.is_empty() {
             return None;

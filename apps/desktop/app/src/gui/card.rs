@@ -1,0 +1,183 @@
+use super::{AMBER, BLUE, HUD};
+use egui::{Button, Color32, Frame, Label, RichText, Ui, vec2};
+use lingnan_core::insertion::{Card, Cards, Reason};
+use lingnan_platform::desktop::Clipboard;
+
+#[derive(Default)]
+pub struct View {
+    pub cards: Cards,
+    pub hover: bool,
+    feedback: Option<(Option<usize>, bool, u64)>,
+    clipboard: Clipboard,
+    generation: u64,
+}
+fn header(item: &Card, n: usize) -> (String, String) {
+    let (title, detail) = match item.reason {
+        Reason::Secure => (
+            "安全输入已开启，没有粘贴",
+            "密码框或终端「安全键盘输入」会开启它；可复制后粘贴",
+        ),
+        Reason::Changed => (
+            "这段没有粘贴到当前窗口",
+            "输入位置已改变，为免粘错位置，没有自动粘贴",
+        ),
+        Reason::Elevated => (
+            "目标权限较高，没有粘贴",
+            "当前窗口以管理员身份运行；可复制后粘贴",
+        ),
+        Reason::Incomplete => ("转写不完整，没有粘贴", "以下为残稿，请先核对内容"),
+        _ => ("这段没有插入", item.message()),
+    };
+    let detail = if item.possible_prefix {
+        Reason::Partial.message()
+    } else {
+        detail
+    };
+    if n > 1 {
+        (format!("{n} 段没有插入"), format!("最近一段：{detail}"))
+    } else {
+        (title.into(), detail.into())
+    }
+}
+impl View {
+    pub fn show(&mut self, item: Option<Card>, now: u64) {
+        self.feedback = None;
+        self.generation += 1;
+        if let Some(item) = item {
+            self.cards.add(item, now)
+        } else {
+            self.cards.reopen(now)
+        }
+    }
+    pub fn tick(&mut self, now: u64) {
+        self.cards.tick(now, self.hover);
+        if let Some((index, ok, until)) = self.feedback
+            && now >= until
+        {
+            if ok && index.is_none() {
+                self.cards.batch.clear();
+            }
+            self.feedback = None;
+        }
+        if self.cards.batch.is_empty() {
+            self.hover = false;
+        }
+    }
+    fn label(&self, index: Option<usize>) -> &'static str {
+        if let Some((i, ok, _)) = self.feedback
+            && i == index
+        {
+            if ok {
+                "已复制"
+            } else if i.is_some() {
+                "失败"
+            } else {
+                "复制失败，请重试"
+            }
+        } else if index.is_none() && self.cards.batch.len() > 1 {
+            "全部复制"
+        } else {
+            "复制"
+        }
+    }
+    pub fn draw(&mut self, ui: &mut Ui, now: u64) -> u32 {
+        let n = self.cards.batch.len();
+        let Some(item) = self.cards.batch.last() else {
+            return 160;
+        };
+        let (title, detail) = header(item, n);
+        let mut action = None;
+        let mut close = false;
+        ui.painter().rect_filled(ui.max_rect(), 0, HUD);
+        let content = Frame::NONE.inner_margin(14).show(ui, |ui| {
+            ui.set_width(312.);
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            ui.horizontal_top(|ui| {
+                ui.colored_label(AMBER, "▤");
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    ui.strong(title);
+                    ui.label(RichText::new(detail).size(11.).color(Color32::LIGHT_GRAY));
+                });
+            });
+            Frame::NONE
+                .inner_margin(8)
+                .fill(Color32::from_gray(59))
+                .corner_radius(8)
+                .show(ui, |ui| {
+                    ui.set_width(296.);
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.generation)
+                        .max_height(144.)
+                        .show(ui, |ui| {
+                            for (i, card) in self.cards.batch.iter().enumerate() {
+                                ui.horizontal_top(|ui| {
+                                    let width = ui.available_width() - if n > 1 { 55. } else { 0. };
+                                    ui.allocate_ui(vec2(width, 18.), |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&card.text)
+                                                    .size(13.)
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .wrap()
+                                            .selectable(false),
+                                        );
+                                    });
+                                    if n > 1 && ui.small_button(self.label(Some(i))).clicked() {
+                                        action = Some(Some(i));
+                                    }
+                                });
+                            }
+                        });
+                });
+            ui.horizontal(|ui| {
+                if ui
+                    .add_sized(
+                        [240., 27.],
+                        Button::new(RichText::new(self.label(None)).color(Color32::WHITE))
+                            .fill(BLUE),
+                    )
+                    .clicked()
+                {
+                    action = Some(None);
+                }
+                close = ui.add_sized([64., 27.], Button::new("关闭")).clicked();
+            });
+            let (line, _) = ui.allocate_exact_size(
+                vec2(312. * self.cards.remaining_ms() as f32 / 20000., 2.),
+                egui::Sense::hover(),
+            );
+            ui.painter().rect_filled(line, 1, BLUE);
+        });
+        if let Some(index) = action {
+            let ok = match index {
+                Some(i) => self.clipboard.write(&self.cards.batch[i].text),
+                None => self.clipboard.write(&self.cards.combined()),
+            }
+            .is_ok();
+            self.feedback = Some((index, ok, now + 1600));
+        }
+        if close {
+            self.cards.batch.clear();
+        }
+        content.response.rect.height().ceil() as u32
+    }
+}
+#[test]
+fn new_private_text_does_not_inherit_copy_feedback() {
+    let item = Card {
+        text: "甲".into(),
+        reason: Reason::Secure,
+        possible_prefix: false,
+    };
+    assert_eq!(header(&item, 1).0, "安全输入已开启，没有粘贴");
+    let mut view = View::default();
+    view.show(Some(item.clone()), 0);
+    view.feedback = Some((None, true, 1600));
+    view.show(Some(item), 1000);
+    view.tick(2000);
+    assert_eq!(view.label(None), "全部复制");
+    assert_eq!(view.cards.combined(), "甲甲");
+    assert!(view.feedback.is_none());
+}

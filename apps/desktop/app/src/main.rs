@@ -12,6 +12,8 @@ use lingnan_platform::{
 };
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
+mod gui;
+use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
 mod sound;
@@ -20,6 +22,15 @@ mod sound;
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
+    /// 打开服务地址与听写设置
+    #[arg(long, group = "gui")]
+    settings: bool,
+    /// 编辑 ASR 热词库
+    #[arg(long, group = "gui")]
+    hotwords: bool,
+    /// 离线演示胶囊和回退卡片，不启动麦克风或 ASR
+    #[arg(long, group = "gui")]
+    gui_demo: bool,
     /// PCM16 mono/stereo WAV. Output goes to stdout only.
     #[arg(long)]
     wav: Option<PathBuf>,
@@ -39,8 +50,8 @@ struct Args {
     #[arg(long, requires = "allow_fallback")]
     recover_local: bool,
     /// Ctrl+Shift+letter
-    #[arg(long, default_value = "R")]
-    key: char,
+    #[arg(long)]
+    key: Option<char>,
     /// Start microphone immediately.
     #[arg(long)]
     listen: bool,
@@ -163,10 +174,11 @@ impl Drop for Raw {
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
-fn terminal(tx: lingnan_platform::desktop::Events) -> Result<Raw> {
+fn terminal(tx: lingnan_platform::desktop::Events, gestures: bool) -> Result<Raw> {
     use crossterm::event::{self, KeyCode, KeyEventKind, KeyModifiers};
     crossterm::terminal::enable_raw_mode()?;
-    let enhanced = cfg!(unix)
+    let enhanced = gestures
+        && cfg!(unix)
         && std::io::stderr().is_terminal()
         && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
         && crossterm::execute!(
@@ -226,14 +238,36 @@ fn terminal(tx: lingnan_platform::desktop::Events) -> Result<Raw> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let mut config = if let Some(path) = &args.config {
-        serde_json::from_slice(&std::fs::read(path)?)?
-    } else {
-        Config::default()
+    let path = match &args.config {
+        Some(path) => path.clone(),
+        None => gui::settings::default_path()?,
     };
-    if let Some(url) = &args.endpoint {
-        config.asr_base_url = url.clone()
+    if args.settings || args.hotwords || args.gui_demo {
+        ensure!(
+            !(args.listen
+                || args.wav.is_some()
+                || args.dry_run
+                || args.self_check
+                || args.list_devices),
+            "图形入口不能与录音或文件选项同时启用"
+        );
+        return gui::standalone(
+            path,
+            if args.gui_demo {
+                Message::Demo
+            } else {
+                Message::Settings(args.hotwords)
+            },
+        );
     }
+    let read_config = || -> Result<Config> {
+        let mut config = gui::settings::load(&path, args.config.is_none())?;
+        if let Some(url) = &args.endpoint {
+            config.asr_base_url = url.clone();
+        }
+        Ok(config)
+    };
+    let config = read_config()?;
     ensure!(
         !args.listen
             || !(args.dry_run || args.self_check || args.wav.is_some() || args.list_devices),
@@ -252,27 +286,42 @@ async fn main() -> Result<()> {
     if args.dry_run || args.self_check || args.wav.is_some() {
         return tokio::select! {result=file(&args,&config)=>result,_=tokio::signal::ctrl_c()=>Ok(())};
     }
-    ensure!(args.key.is_ascii_alphabetic(), "热键需为英文字母");
-    ensure!(
-        !args.recover_local || config.asr_base_url == Config::default().asr_base_url,
-        "仅默认本地 ASR 可启用服务恢复"
-    );
-    let primary = Asr::new(&config.asr_base_url, std::env::var("ASR_API_KEY").ok())?
-        .configured(&config.asr_model, config.asr_context)?;
-    let fallback = args
-        .allow_fallback
-        .map(|url| {
-            Asr::new(&url, std::env::var("ASR_FALLBACK_API_KEY").ok())?
-                .configured(&config.fallback_model, config.fallback_context)
-        })
-        .transpose()?;
+    let key = args.key.unwrap_or(config.hotkey).to_ascii_uppercase();
+    ensure!(key.is_ascii_alphabetic(), "热键需为英文字母");
+    let clients = |cfg: &Config| -> Result<_> {
+        ensure!(
+            !args.recover_local || cfg.asr_base_url == Config::default().asr_base_url,
+            "仅默认本地 ASR 可启用服务恢复"
+        );
+        ensure!(
+            cfg.asr_base_url == config.asr_base_url || std::env::var_os("ASR_API_KEY").is_none(),
+            "已配置访问令牌，更改地址后请重启"
+        );
+        let primary = Asr::new(&cfg.asr_base_url, std::env::var("ASR_API_KEY").ok())?
+            .configured(&cfg.asr_model, cfg.asr_context)?;
+        let fallback = args
+            .allow_fallback
+            .as_ref()
+            .map(|url| {
+                Asr::new(url, std::env::var("ASR_FALLBACK_API_KEY").ok())?
+                    .configured(&cfg.fallback_model, cfg.fallback_context)
+            })
+            .transpose()?;
+        Ok((primary, fallback))
+    };
+    clients(&config)?;
     let (tx, mut rx, fence) = lingnan_platform::desktop::channel();
     let _raw = std::io::stdin()
         .is_terminal()
-        .then(|| terminal(tx.clone()))
+        .then(|| terminal(tx.clone(), config.terminal_gestures))
         .transpose()?;
     let (status, updates) = tokio::sync::watch::channel("待命".to_owned());
     let mut ui = live::Ui {
+        gui: if args.stdout {
+            None
+        } else {
+            gui::start(path.clone())
+        },
         capture: sound::start,
         recover_local: args.recover_local,
         status,
@@ -281,7 +330,7 @@ async fn main() -> Result<()> {
         clipboard: Clipboard::default(),
         cards: Default::default(),
     };
-    let key = args.key.to_ascii_uppercase();
+
     if args.seconds.is_none() {
         controls(tx.clone(), key, updates);
         eprintln!(
@@ -314,6 +363,9 @@ async fn main() -> Result<()> {
         match cmd {
             Event::Quit => break,
             Event::Copy => ui.copy(),
+            Event::Settings(words) => ui.show(Message::Settings(words)),
+            Event::Demo => ui.show(Message::Demo),
+            Event::Review if ui.gui.is_some() => ui.show(Message::Review),
             Event::Review if std::io::stderr().is_terminal() => {
                 if ui.review(&mut rx).await? {
                     break;
@@ -322,6 +374,19 @@ async fn main() -> Result<()> {
             Event::Review | Event::Next | Event::Previous => (),
             Event::Cancel | Event::Wake | Event::Toggle | Event::Polish => (),
             Event::Start(id, triple) => {
+                let reload = read_config().and_then(|cfg| Ok((clients(&cfg)?, cfg)));
+                let ((primary, fallback), config) = match reload {
+                    Ok(result) => result,
+                    Err(e) if args.stdout => return Err(e),
+                    Err(e) => {
+                        fence.commit(id);
+                        let label = "无法读取听写设置，请检查配置或重启".to_string();
+                        ui.show(Message::State(Face::Terminal(Tone::Error, label.clone())));
+                        ui.status.send_replace(label);
+                        eprintln!("听写设置错误 {e}\r");
+                        continue;
+                    }
+                };
                 let run = live::run(
                     (id, triple),
                     &config,
@@ -339,6 +404,10 @@ async fn main() -> Result<()> {
                     Ok(false) => (),
                     Err(e) if args.seconds.is_some() => bail!(e),
                     Err(e) => {
+                        ui.show(Message::State(Face::Terminal(
+                            Tone::Error,
+                            "录音中断，听写已停止".into(),
+                        )));
                         ui.status.send_replace("录音中断，听写已停止".into());
                         eprintln!("听写已停止 {e:#}\r")
                     }

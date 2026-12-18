@@ -233,6 +233,14 @@ impl Pipeline {
             discarded: 0,
         }
     }
+    /// Current frame only. A long utterance can precede its first ASR request by minutes.
+    pub fn speaking(&self) -> bool {
+        if self.model.is_some() {
+            self.speech.voiced > 0 && self.speech.quiet == 0
+        } else {
+            self.energy.active
+        }
+    }
     pub fn nearing_limit(&self) -> bool {
         self.buffer.len() + self.pending.len() >= 290 * 16000
     }
@@ -381,7 +389,23 @@ impl Pipeline {
         } else {
             self.energy.heard
         };
-        (manual || confirmed) && data.len() > min && rms(data) > threshold
+        // Idle trimming retains ~0.5 s of pre-roll. Don't upload a stationary
+        // noise floor at EOF, but preserve short stops and quiet, varying speech.
+        let level = rms(data);
+        if manual
+            && !confirmed
+            && data.len() >= 4096
+            && level < 0.012
+            && data
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .all(|f| (rms(f) - level).abs() < level * 0.25)
+            && rms(data.rchunks(512).next().unwrap()) < level * 1.5
+        {
+            return false;
+        }
+        (manual || confirmed) && data.len() > min && level > threshold
     }
     fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
         let accept = self.accepts(&self.buffer, manual);

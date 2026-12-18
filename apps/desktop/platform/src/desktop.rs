@@ -37,9 +37,25 @@ pub enum Event {
     Cancel,
     Copy,
     Review,
+    Settings(bool),
+    Demo,
     Previous,
     Next,
     Quit,
+}
+pub(crate) const MENU: &[(&str, Event)] = &[
+    ("开始 / 停止听写", Event::Toggle),
+    ("本次请求 AI 润色（未配置时用原文）", Event::Polish),
+    ("取消", Event::Cancel),
+    ("ASR 服务地址设置…", Event::Settings(false)),
+    ("编辑 ASR 热词库…", Event::Settings(true)),
+    ("最近未插入的文字", Event::Review),
+    ("复制最近未插入的文字", Event::Copy),
+    ("演示听写胶囊", Event::Demo),
+    ("退出 Voice2Text", Event::Quit),
+];
+pub(crate) fn available(event: Event, active: bool) -> bool {
+    !active || !matches!(event, Event::Settings(_) | Event::Demo | Event::Polish)
 }
 use std::{
     sync::{Arc, Mutex},

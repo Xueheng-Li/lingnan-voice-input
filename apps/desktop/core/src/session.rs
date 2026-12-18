@@ -46,6 +46,7 @@ pub struct Session {
     pub failures: u32,
     authorized: bool,
     last_speech: Option<u64>,
+    last_input: u64,
     success: u64,
     stall: bool,
     announced: bool,
@@ -63,6 +64,7 @@ impl Session {
             failures: 0,
             authorized,
             last_speech: None,
+            last_input: 0,
             success: 0,
             stall: false,
             announced: false,
@@ -72,11 +74,19 @@ impl Session {
             notice: None,
         }
     }
-    pub fn speech(&mut self, now: u64) {
+    /// Local VAD activity suppresses the silence prompt, but cannot signal
+    /// an ASR stall until an actual segment has gone out.
+    pub fn input(&mut self, now: u64) {
         if self.phase == Phase::Listening {
             if matches!(self.notice, Some((Notice::Silent, _))) {
                 self.notice = None;
             }
+            self.last_input = now;
+        }
+    }
+    pub fn speech(&mut self, now: u64) {
+        self.input(now);
+        if self.phase == Phase::Listening {
             self.last_speech = Some(now)
         }
     }
@@ -170,7 +180,7 @@ impl Session {
         }
         if t.notice.is_none()
             && !self.warned
-            && now.saturating_sub(self.last_speech.unwrap_or(0)) > 8000
+            && now.saturating_sub(self.last_input) > 8000
             && !self.stall
         {
             self.warned = true;

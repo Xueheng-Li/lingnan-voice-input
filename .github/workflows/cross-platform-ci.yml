@@ -63,9 +63,11 @@ jobs:
       - name: Offline ASR tests
         run: uv run --offline --no-project python -m pytest tests -q -m "not slow"
 
-      - name: Install Linux audio development headers
+      - name: Install Linux audio headers and isolated X11 smoke test runtime
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config xvfb libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fontconfig fonts-noto-cjk
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -92,6 +94,10 @@ jobs:
       - name: Test desktop
         working-directory: apps/desktop
         run: cargo test --workspace --locked
+      - name: Check overlay focus and explicit copy on an isolated display
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
       - name: Lint desktop
         working-directory: apps/desktop
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -106,6 +112,7 @@ jobs:
         working-directory: /
         run: |
           dnf -y --setopt=install_weak_deps=False install git-core tar gzip gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile
+          # GUI libraries are loaded at runtime. Check this build without X11/Wayland headers or a display.
           pkg-config --modversion alsa
           command -v bash && command -v curl
       - uses: actions/checkout@v6

@@ -188,3 +188,36 @@ fn transport_rejects_weak_prefix_even_at_partial_window() {
         assert_eq!(p.discarded, 1);
     }
 }
+
+#[test]
+fn stationary_pre_roll_is_not_a_manual_segment() {
+    for frames in [0, usize::MAX] {
+        let mut p = make(Mode::Standard, 0.8, frames);
+        let noise: Vec<_> = (0..80000)
+            .map(|i| 0.004 * ((i as f32) * 1.71).sin())
+            .collect();
+        assert!(p.push(&noise).is_empty());
+        assert!(p.finish().is_none());
+        p.push(&noise);
+        p.push(&[0.009; 1024]);
+        assert!(p.finish().is_some());
+    }
+}
+
+#[test]
+fn unsegmented_speech_suppresses_silence_without_starting_failover() {
+    use lingnan_core::session::{Notice, Phase, Session};
+    for frames in [2000, usize::MAX] {
+        let mut p = make(Mode::Standard, 0.8, frames);
+        let mut s = Session::new(1, true);
+        s.phase = Phase::Listening;
+        for i in 1..=5 {
+            assert!(p.push(&vec![0.05; 64000]).is_empty());
+            assert!(p.speaking());
+            s.input(i * 4000);
+            assert_eq!(s.tick(i * 4000).notice, None);
+            assert!(!s.fallback);
+        }
+        assert_eq!(s.tick(29000).notice, Some(Notice::Silent));
+    }
+}

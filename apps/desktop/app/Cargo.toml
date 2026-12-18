@@ -11,7 +11,32 @@ anyhow.workspace=true
 clap={version="4",features=["derive"]}
 serde_json="1"
 crossterm="0.29"
+egui="0.37"
+hdrshot-egui-backend="0.2"
+bytemuck="1"
+tempfile="3"
+unicode-segmentation="1"
 
 [dev-dependencies]
-tempfile="3"
 tokio = {workspace=true,features=["net"]}
+
+[dependencies.winit]
+version="0.30"
+default-features=false
+features=["x11","wayland","wayland-dlopen","rwh_06","wayland-csd-adwaita"]
+
+[dependencies.softbuffer]
+version="0.4.8"
+default-features=false
+features=["x11","x11-dlopen","wayland","wayland-dlopen"]
+
+[dependencies.egui-winit]
+version="0.37"
+default-features=false
+features=["x11","wayland","clipboard"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb={version="0.13",features=["shape","xtest"]}
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"]}

@@ -146,3 +146,26 @@ fn timed_mode_needs_explicit_delivery_before_start() {
     assert!(!out.status.success() && out.stdout.is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--stdout"));
 }
+
+#[test]
+fn noise_floor_never_reaches_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("noise.wav");
+    // Gate 5 fixture distribution: 5 s of uniform integer PCM16 in [-180,180].
+    let mut rng = 42u32;
+    let samples: Vec<_> = (0..80000)
+        .map(|_| {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng % 361) as f32 - 180.) / 32768.
+        })
+        .collect();
+    std::fs::write(&path, lingnan_core::audio::wav(&samples).unwrap()).unwrap();
+    let out = client()
+        .env_remove("SILERO_MODEL")
+        .args(["--endpoint", "http://127.0.0.1:0", "--wav"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+}

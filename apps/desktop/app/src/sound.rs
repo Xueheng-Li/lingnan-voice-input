@@ -16,7 +16,7 @@ use tokio::sync::mpsc::{self, Receiver, Sender};
 
 pub enum Audio {
     Ready(String),
-    Heartbeat,
+    Heartbeat(f32, bool),
     Recovering,
     Fallback,
     Long,
@@ -257,10 +257,14 @@ fn record<M: Input>(
                 confirmed = true;
                 send(tx, Audio::Ready(mic.label()))?;
             }
-            if heartbeat.elapsed() >= Duration::from_millis(150) {
-                send(tx, Audio::Heartbeat)?;
-                heartbeat = Instant::now()
-            }
+            let report = heartbeat.elapsed() >= Duration::from_millis(50);
+            let level = if report {
+                (chunk.samples.iter().map(|s| s * s).sum::<f32>()
+                    / chunk.samples.len().max(1) as f32)
+                    .sqrt()
+            } else {
+                0.
+            };
             feed(&mut pipe, chunk, tx, || {
                 if stdout {
                     Err(Reason::Unknown)
@@ -268,6 +272,10 @@ fn record<M: Input>(
                     fence.binding(id, || Native.target())
                 }
             })?;
+            if report {
+                send(tx, Audio::Heartbeat(level, pipe.speaking()))?;
+                heartbeat = Instant::now()
+            }
         } else {
             std::thread::sleep(Duration::from_millis(4))
         }
@@ -478,6 +486,7 @@ mod recovery {
             Some(Event::Start(1, false))
         ));
         let mut ui = Ui {
+            gui: None,
             fence: fence.clone(),
             capture: start_with::<Device>,
             recover_local: false,
