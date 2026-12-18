@@ -344,6 +344,7 @@ impl Editor {
                             .desired_width(28.)
                             .char_limit(1),
                     );
+                    #[cfg(unix)]
                     ui.checkbox(&mut c.terminal_gestures, "增强终端 F8 多击 / F9 按住说话");
                 });
                 ui.end_row();

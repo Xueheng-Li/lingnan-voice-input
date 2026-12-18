@@ -78,8 +78,6 @@ pub fn endpoint_summary(url: &str) -> String {
         "本地"
     } else if local || ip.is_some_and(|ip| ip.is_private() || ip.is_loopback()) {
         "局域网"
-    } else if ip.is_some_and(|ip| ip.octets()[0] == 100) {
-        "ZeroTier"
     } else {
         "自定义"
     };
@@ -123,7 +121,7 @@ impl Asr {
     }
     pub fn fallback_summary(&self) -> String {
         format!(
-            "临时备用（{}）⤳ 本地恢复后自动切回",
+            "临时备用（{}）⤳ 主服务恢复后自动切回",
             self.base.host_str().unwrap_or("备用端点")
         )
     }
@@ -410,4 +408,18 @@ mod tests {
         );
         server.join().unwrap()
     }
+}
+
+#[test]
+fn custom_endpoints_do_not_infer_provider_or_primary_location() {
+    assert_eq!(
+        endpoint_summary("https://100.100.10.1"),
+        "自定义 · 100.100.10.1"
+    );
+    assert_eq!(
+        Asr::new("https://backup.example", None)
+            .unwrap()
+            .fallback_summary(),
+        "临时备用（backup.example）⤳ 主服务恢复后自动切回"
+    );
 }

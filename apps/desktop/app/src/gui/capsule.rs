@@ -96,9 +96,7 @@ impl Capsule {
                     (label, Color32::WHITE)
                 }
             }
-            Face::Warming if now >= self.since + 250 => {
-                ("准备麦克风…（Esc 可取消）", Color32::LIGHT_GRAY)
-            }
+            Face::Warming if now >= self.since + 250 => ("准备麦克风…", Color32::LIGHT_GRAY),
             Face::Finishing(false) => ("识别中…", Color32::WHITE),
             Face::Finishing(true) => ("识别中…  公网", super::AMBER),
             Face::Terminal(t, label) => (label, t.color()),

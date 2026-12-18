@@ -142,7 +142,15 @@ fn has_x11() -> bool {
 pub fn start(path: PathBuf, tray: Publisher) -> Option<Handle> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        struct Online(Publisher);
+        impl Drop for Online {
+            fn drop(&mut self) {
+                self.0.send_modify(|s| s.gui = false);
+            }
+        }
         let result = event_loop().and_then(|el| {
+            let _online = Online(tray.clone());
+            tray.send_modify(|s| s.gui = true);
             if tx.send(Handle(el.create_proxy())).is_err() {
                 return Ok(());
             }

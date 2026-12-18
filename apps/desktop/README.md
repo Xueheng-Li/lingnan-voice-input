@@ -6,6 +6,8 @@
 
 使用 Rust stable。在 Debian / Ubuntu 安装 `build-essential pkg-config libasound2-dev`，Fedora 安装 `gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`，Windows 使用本机 MSVC 工具链与 Windows SDK。以下命令在 `apps/desktop` 执行。
 
+Windows 原生构建需要 SDK 中的 `rc.exe`。交叉链接 MSVC 需要 LLVM 的 `llvm-rc`，GNU LLVM 使用 `llvm-rc` 和 `llvm-cvtres`，传统 GNU 使用目标架构的 MinGW windres。Windows 原生测试检查最终 EXE 的七幅图标、图标组及产品版本资源。
+
 ```sh
 cargo build --workspace --locked
 cargo run --locked -- --self-check
@@ -19,7 +21,8 @@ cargo run --locked -- --listen --seconds 8 --stdout
 cargo run --locked -- --config /path/to/config.json
 ```
 
-- Windows 双击可执行文件即可启动 Voice2Text，任务栏通知区域的麦克风可能位于「显示隐藏的图标」内。右键打开「ASR 服务地址设置…」或「编辑 ASR 热词库…」，关闭窗口仍在后台运行。终端带命令行参数时连接父控制台，保留管道和文件重定向。交互式 cmd 如需等待 GUI 子系统程序结束，可用 `start /wait "" Voice2Text.exe --self-check`。
+- Windows 双击可执行文件即可启动 Voice2Text，任务栏通知区域的麦克风可能位于「显示隐藏的图标」内。右键打开「ASR 服务地址设置…」或「编辑 ASR 热词库…」，关闭窗口仍在后台运行。同一 Windows 会话只启动一个常驻实例，重复双击时提示已有实例。独立设置窗、文件处理、检查和定时录音可单独运行。
+- Windows 默认文件名是 `lingnan-voice-desktop.exe`，可重命名为 `Voice2Text.exe`。无参启动和独立图形入口（包括附加 `--config`）不主动附加父控制台。命令行检查、文件等参数尝试连接父控制台，保留文件、管道和 NUL 重定向。交互式 cmd 使用 `start /wait "" lingnan-voice-desktop.exe --terminal`，PowerShell 使用 `Start-Process .\lingnan-voice-desktop.exe -ArgumentList '--terminal' -NoNewWindow -Wait`。等待离线检查结束时可把 `--terminal` 换成 `--self-check`。
 - `--gui-demo` 约 16 秒，离线展示准备麦克风、模拟电平、识别、完成、右下角示例卡片、取消、空结果和失败。仅点击「复制」会改动剪贴板。录屏前请用示例卡片检查位置和字体，真实听写时卡片会显示私密正文。示例不会写入最近记录。
 - `--settings` 与 `--hotwords` 可单独使用，也可从托盘进入。每行一个词条，编辑或删除相应行后点「保存」。重新读取配置时经核心去重并按端点能力发送 `context` / `prompt`。后端模型名对应客户端请求的 model，实际推理引擎由服务进程选择。命令行指定的地址优先。保存后的地址、模型、分段方式、口语清理、热词等从下次会话开始生效。更改热键或增强终端手势后重启客户端。设置了 `ASR_API_KEY` 时更换基础地址也需要重启，以免将现有令牌意外发给其他服务。
 - 图形界面使用 winit、egui 和 softbuffer 软件绘制，动态加载 Linux 显示库。构建与常规测试不依赖 GPU、桌面会话、GTK 或 WebView。Linux 图形运行需要桌面常用的 X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体，例如 Debian 的 `fonts-noto-cjk`。Windows 选用系统微软雅黑或宋体。纯英文 Windows 请先安装简体中文补充字体。
@@ -27,9 +30,9 @@ cargo run --locked -- --config /path/to/config.json
 - Windows 为未插入或无法确认的段落逐段显示全文卡片。遇到迟到结果或异常收尾时，全文卡片会替换本次已显示的分段卡片和对应历史。若有部分文字可能已写入，请先核对再补齐。本次会话不会自动重发该段、按回车或复制全文。Linux 在听写结束后将未交付内容汇总为一张全文卡片，部分成功时请先核对已插入的文字。异常中断保留已转写的未交付文字供手动核对，主动取消则丢弃。卡片悬停暂停 20 秒倒计时。托盘「最近未插入的文字」只保留进程内最近 20 条。开启「结束后复制全文到剪贴板」时，只有转写完整、投递结果明确且停止时复核通过才会自动复制。会话中出现密码框、提权或安全状态不明时禁止自动复制。
 - `--self-check` 与 `--dry-run` 均离线执行，默认使用内存合成信号，可带 PCM16 单 / 双声道 WAV。不会启动麦克风、请求 ASR 或操作剪贴板。
 - `--wav` 单独使用时读取本地文件，转成 16 kHz 单声道，逐段请求已运行的 ASR，标准输出只写清理后的全文。默认端点为 `http://127.0.0.1:19527`。要完全离线听写，需先运行已备好权重的 [本地服务](../../services/local-asr/README.md)。`--listen --seconds 8 --stdout` 用于虚拟麦验收，只向标准输出交付全文。定时录音必须显式指定 `--stdout`，避免录完退出时丢失私密卡片。两种模式的标准输出均含敏感内容，单次文件或听写累计文本超过 16 MiB 时停止，标准输出不交付残稿。
-- 无参数进入托盘模式。终端空格切换、Esc 取消、q 退出。系统组合键默认 Ctrl+Shift+R，`--key K` 可改末键，Wayland 以 Portal 实际授权为准。Linux 通过托盘菜单操作，Windows 托盘左键切换、右键打开菜单（含取消）、中键查看未插入文字。Windows 与原生 X11 在会话期间尝试注册全局 Esc，冲突时使用托盘或终端取消。Wayland 仅使用 Portal 授权的切换。Linux 有图形界面但没有托盘和终端时会打开控制窗口，可切换听写、取消、查看卡片、打开设置或退出。关闭该窗口会退出程序。仅有热键时拒绝起录，失去最后一个交付入口时停止录音并退出。X11 根据当前修饰键映射为主热键和 Esc 注册相同的锁定键组合。
-- 具备按放事件的增强终端还支持 F8 双击启动、三击请求本次标准模式润色，监听中单击停止。F9 按下启动，短按锁定，再按放停止，按满 350 ms 后释放结束。组合键撤销或按住期间 Esc 取消后，须先松开 F9 再等待 400 ms。终端 p 也能请求本次润色。未配置 LLM 时降级为原文并提示。
-- 图形界面下，终端 c、托盘「最近未插入的文字（N）」和 Windows 托盘中键均打开卡片，核对范围并点击卡片的复制按钮才写入剪贴板。待命时按 v 查看回退卡片。无图形界面时，终端 c 明确复制最近未插入的文字（最多 20 段，包含安全输入段），v 在交互终端的备用屏幕显示正文，左右键选择，c 只复制当前条，Esc 收起。复制失败时保留卡片，可重试或手动选择。
+- 无参数进入托盘模式。交互式终端内空格切换、Esc 取消、q 退出，Windows 请按上文加 `--terminal`。系统组合键默认 Ctrl+Shift+R，`--key K` 可改末键，Wayland 以 Portal 实际授权为准。Linux 通过托盘菜单操作，Windows 托盘左键切换、右键打开菜单（含取消）、中键查看未插入文字。Windows 与原生 X11 在会话期间尝试注册全局 Esc，冲突时使用托盘或终端取消。Wayland 仅使用 Portal 授权的切换。Linux 有图形界面但没有托盘和终端时会打开控制窗口，可切换听写、取消、查看卡片、打开设置或退出。关闭该窗口会退出程序。仅有热键时拒绝起录，失去最后一个交付入口时停止录音。Windows 在 Explorer 暂不可用时保留进程和已有卡片，等待托盘恢复后再接受新会话。X11 根据当前修饰键映射为主热键和 Esc 注册相同的锁定键组合。
+- Linux 具备按放事件的增强终端还支持 F8 双击启动、三击请求本次标准模式润色，监听中单击停止。F9 按下启动，短按锁定，再按放停止，按满 350 ms 后释放结束。组合键撤销或按住期间 Esc 取消后，须先松开 F9 再等待 400 ms。终端 p 也能请求本次润色。未配置 LLM 时降级为原文并提示。
+- 图形界面下，终端 c、托盘「最近未插入的文字（N）」和 Windows 托盘中键均打开卡片，核对范围并点击卡片的复制按钮才写入剪贴板。待命时按 v 查看回退卡片。图形界面不可用时，托盘禁用设置和热词项，Windows 中键停用。托盘「复制最近未插入的文字（N）」和终端 c 明确复制最近未插入的文字（最多 20 段，包含安全输入段），v 在交互终端的备用屏幕显示正文，左右键选择，c 只复制当前条，Esc 收起。复制失败时保留卡片，可重试或手动选择。
 - `--endpoint` 覆盖主端点。只有麦克风会话显式指定 `--allow-fallback URL` 才允许向备用端点发送录音和热词。远端只接受 HTTPS，禁用重定向。令牌分别从进程环境 `ASR_API_KEY`、`ASR_FALLBACK_API_KEY` 读取，不写入配置。主备模型名独立配置。回环服务默认同时发送 context 和 prompt，非回环服务默认仅发送 prompt。只有端点确认支持扩展时才将其对应的 asrContext 或 fallbackContext 设为 true。关闭热词后两个字段均省略。
 - 仅对默认本地主地址，可在授权备用端点时额外指定 `--recover-local`。切换到备用时并行请求系统启动已安装的用户服务 `lingnan-local-asr.service`（Linux）或 `LingnanLocalASR`（Windows），不安装服务或请求提权。服务不存在或权限不足时提示，仍会探测主线路。
 
@@ -65,7 +68,7 @@ GlobalShortcuts 和 RemoteDesktop 共享注册。注册、创建会话、后续�
 
 ## Silero 6.2.3
 
-可将可信的 `silero_vad.onnx` 和对应架构的 `onnxruntime.dll`（Windows）或 `libonnxruntime.so`（Linux）放在可执行文件所在目录。只在你信任且有写入权限控制的安装目录使用此功能。程序不会搜索工作目录。也可以手动设置绝对路径，分别覆盖上述文件。设置 `ORT_DYLIB_PATH` 为可信 ONNX Runtime 1.23 动态库的绝对路径，`SILERO_MODEL` 为 [silero-vad 6.2.3](https://pypi.org/project/silero-vad/6.2.3/) wheel 内 `silero_vad/data/silero_vad.onnx` 的绝对路径。SHA-256 为 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`。不自动下载，缺失或失败时本次回退能量法。分发模型时附带 [MIT 声明](../../shared/vad/LICENSE-silero-vad.txt)。
+可将可信的 `silero_vad.onnx` 和对应架构的 `onnxruntime.dll`（Windows）或 `libonnxruntime.so`（Linux）放在可执行文件所在目录。只在你信任且有写入权限控制的安装目录使用此功能。程序不会搜索工作目录。自动发现只接受同目录的普通文件，拒绝符号链接与 Windows 重解析点。Windows 对动态库依赖限定 DLL 所在目录和 System32。也可以手动设置绝对路径，分别覆盖上述文件。设置 `ORT_DYLIB_PATH` 为可信 ONNX Runtime 1.23 动态库的绝对路径，`SILERO_MODEL` 为 [silero-vad 6.2.3](https://pypi.org/project/silero-vad/6.2.3/) wheel 内 `silero_vad/data/silero_vad.onnx` 的绝对路径。SHA-256 为 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`。不自动下载，缺失或失败时本次回退能量法。分发模型时附带 [MIT 声明](../../shared/vad/LICENSE-silero-vad.txt)。
 
 ```sh
 cargo fmt --all --check
@@ -85,7 +88,7 @@ cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
 
 ## 待独立复核的边界
 
-- 胶囊、卡片按原版尺寸和时序使用不透明深色底，设置与热词合并为两个标签页。焦点变化卡片不采集目标应用名称。光标圆点、系统材质与动效、动态菜单（条数、空记录、热词勾选）、地址预设及预览、系统级左右修饰键手势及 46 张快照仍待实现或验收。热词开关需点击「保存」，保留编辑原文，注入时截取前 8192 字。尚未接入 LLM、历史或会议。
+- 胶囊、卡片按原版尺寸和时序使用不透明深色底，设置与热词使用独立窗口，热词开关即时保存，正文草稿单独保存。保留编辑原文，注入时截取前 8192 字。菜单按最近条数与热词偏置动态更新，服务地址有本地和 HTTPS 示例预设及接口预览。焦点变化卡片不采集目标应用名称。光标圆点、系统材质与动效、系统级左右修饰键手势及 46 张快照仍待实现或验收。尚未接入 LLM、历史或会议。
 - Wayland 热键使用 GlobalShortcuts。点击托盘或设置中的「授权自动上屏」可单独申请 RemoteDesktop 键盘权限。若系统允许持久授权，客户端将恢复令牌保存在 `$XDG_STATE_HOME/Voice2Text/remote-desktop.token`（默认 `~/.local/state/Voice2Text/`）。服务断开后有可用令牌时会有限重试，不重发旧按键。拒绝或主动关闭会话后请手动重新授权。X11 使用原生热键、窗口焦点与进程复核以及 XTest。
 - Linux 通过 freedesktop 和 GNOME ScreenSaver 检查锁屏状态，并核对当前会话的 systemd-logind `LockedHint`。任一来源报告锁定时禁止自动上屏。无法连接系统总线、查询 logind 会话或订阅锁屏事件时，客户端暂停自动上屏并重试。收到 `Lock` 信号、锁屏状态变化或服务更换时，此前的焦点失效。
 - Linux 依赖 AT-SPI 核验焦点、可编辑状态和文本角色。目标须支持文本变更通知。无法核验时转手动复制。终端请核对后按 Ctrl+Shift+V。Wayland 临时剪贴板仅支持可确定唯一席位的会话，焦点 X 窗口的 XRes 进程与 AT-SPI 目标一致时直接使用 X11 Selection，其余情况优先使用 data-control，缺少该协议时尝试 XWayland 桥接。Wayland 会话始终由 Portal 发送粘贴按键。快照超过 16 MiB、格式超过 64 个或需要 X11 INCR 时不尝试粘贴。

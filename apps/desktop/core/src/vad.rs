@@ -29,6 +29,18 @@ fn install_runtime(path: &Path) -> Result<()> {
     // SAFETY: only a user-selected, trusted native library is accepted. GetApi
     // negotiates the exact table layout. Keep its code mapped for process lifetime.
     unsafe {
+        #[cfg(windows)]
+        let lib: Library = {
+            use libloading::os::windows::{
+                self, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+            };
+            windows::Library::load_with_flags(
+                &path,
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )?
+            .into()
+        };
+        #[cfg(not(windows))]
         let lib = Library::new(&path)?;
         let get: Symbol<unsafe extern "system" fn() -> *const ort::sys::OrtApiBase> =
             lib.get(b"OrtGetApiBase")?;

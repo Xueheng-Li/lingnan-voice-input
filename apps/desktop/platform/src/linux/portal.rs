@@ -2,7 +2,9 @@ use crate::desktop::{Event, Events, Surface};
 use anyhow::{Context, Result, bail, ensure};
 use ashpd::desktop::{
     Response, ResponseError,
-    global_shortcuts::{Activated, BindShortcuts, ListShortcuts, NewShortcut},
+    global_shortcuts::{
+        Activated, BindShortcuts, ListShortcuts, NewShortcut, Shortcut, ShortcutsChanged,
+    },
 };
 use futures_util::StreamExt;
 use serde::{Serialize, de::DeserializeOwned};
@@ -212,10 +214,19 @@ impl Session {
     async fn listen(&self, tx: &Events, key: char) -> Result<()> {
         let handle = self.session.path();
         let mut down = self.portal.receive_signal("Activated").await?;
+        let mut changed = self.portal.receive_signal("ShortcutsChanged").await?;
+        let description = |items: &[Shortcut]| {
+            items
+                .iter()
+                .find(|s| s.id() == TOGGLE)
+                .map(|s| s.trigger_description().to_owned())
+        };
         let saved: ListShortcuts = self
             .request("ListShortcuts", |options| (handle, options))
             .await??;
-        if !saved.shortcuts().iter().any(|s| s.id() == TOGGLE) {
+        let initial = if let Some(label) = description(saved.shortcuts()) {
+            label
+        } else {
             let trigger = format!("CTRL+SHIFT+{key}");
             let bindings = vec![
                 NewShortcut::new(TOGGLE, "开始或停止听写").preferred_trigger(trigger.as_str()),
@@ -223,19 +234,30 @@ impl Session {
             let response: BindShortcuts = self
                 .request("BindShortcuts", |options| (handle, bindings, "", options))
                 .await??;
-            ensure!(
-                response.shortcuts().iter().any(|s| s.id() == TOGGLE),
-                "未授权全局热键"
-            );
-        }
-        let _key = tx.attach(Surface::Hotkey);
-        while let Some(message) = down.next().await {
-            let event: Activated = message.body().deserialize()?;
-            if handle.as_str() == event.session_handle().as_str() && event.shortcut_id() == TOGGLE {
-                tx.emit(Event::Toggle)
+            description(response.shortcuts()).context("未授权全局热键")?
+        };
+        *tx.portal_key.lock().unwrap() = Some(initial);
+        let mut lease = Some(tx.attach(Surface::Hotkey));
+        loop {
+            tokio::select! {
+                msg=changed.next()=>{
+                    let event:ShortcutsChanged=msg.context("热键不可用")?.body().deserialize()?;
+                    if handle.as_str()==event.session_handle().as_str(){
+                        let label=description(event.shortcuts());
+                        if label.is_none(){lease.take();}
+                        let bound=label.is_some();
+                        *tx.portal_key.lock().unwrap()=label;
+                        if bound {lease.get_or_insert_with(||tx.attach(Surface::Hotkey));}
+                    }
+                }
+                msg=down.next()=>{
+                    let event:Activated=msg.context("热键不可用")?.body().deserialize()?;
+                    if lease.is_some() && handle.as_str()==event.session_handle().as_str() && event.shortcut_id()==TOGGLE {
+                        tx.emit(Event::Toggle)
+                    }
+                }
             }
         }
-        bail!("热键不可用")
     }
 }
 

@@ -43,6 +43,14 @@ impl Icon {
     }
 }
 
+// Resource entries need not be aligned, even inside an aligned ICO.
+#[cfg(any(windows, test))]
+pub(crate) fn aligned_dib(bytes: &[u8]) -> Vec<u32> {
+    let (words, tail) = bytes.as_chunks::<4>();
+    assert!(tail.is_empty(), "expected a DWORD-padded DIB");
+    words.iter().copied().map(u32::from_ne_bytes).collect()
+}
+
 #[test]
 fn distinct_multisize_icons() {
     let mut seen = std::collections::HashSet::new();
@@ -58,6 +66,14 @@ fn distinct_multisize_icons() {
         );
         for (n, dib) in icon.frames() {
             assert_eq!(dib[14], 32);
+            let aligned = aligned_dib(dib);
+            assert!(aligned.as_ptr().is_aligned());
+            assert!(
+                aligned
+                    .iter()
+                    .flat_map(|p| p.to_ne_bytes())
+                    .eq(dib.iter().copied())
+            );
             let pixels = Icon::rgba(n, dib);
             assert_eq!(pixels.len(), n * n * 4);
             assert!(seen.insert(pixels));

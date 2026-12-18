@@ -121,7 +121,7 @@ impl Ui {
     }
 
     pub fn copy(&mut self) {
-        if self.gui.is_some() {
+        if self.gui.is_some() && self.tray.borrow().gui {
             self.show(Message::Review);
             return;
         }
@@ -130,8 +130,10 @@ impl Ui {
         if !text.is_empty() {
             if self.clipboard.write(&text).is_ok() {
                 self.cards.copied(0);
+                self.status.send_replace("已复制最近未插入的文字".into());
                 eprintln!("已复制最近未插入的文字\r")
             } else {
+                self.status.send_replace("剪贴板不可用".into());
                 eprintln!("剪贴板不可用\r")
             }
         }
@@ -555,7 +557,7 @@ async fn run_inner(
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
     ui.show(Message::State(Face::Warming));
-    ui.status.send_replace("准备麦克风…（Esc 可取消）".into());
+    ui.status.send_replace("准备麦克风…".into());
     let mut audio = (ui.capture)(
         id,
         fence.clone(),

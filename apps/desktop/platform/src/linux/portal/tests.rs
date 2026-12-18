@@ -202,6 +202,24 @@ impl Replace {
 }
 
 async fn activate(c: &Connection, session: OwnedObjectPath) {
+    if case() == "rebound" {
+        let shortcuts = vec![(
+            "toggle",
+            HashMap::from([
+                ("description", Value::from("开始或停止听写")),
+                ("trigger_description", Value::from("Meta+V")),
+            ]),
+        )];
+        c.emit_signal(
+            None::<&str>,
+            BASE,
+            "org.freedesktop.portal.GlobalShortcuts",
+            "ShortcutsChanged",
+            &(&session, shortcuts),
+        )
+        .await
+        .unwrap();
+    }
     c.emit_signal(
         None::<&str>,
         BASE,
@@ -218,6 +236,7 @@ async fn stable_shortcut_identity() -> Result<()> {
     let Ok(mode) = std::env::var("VOICE2TEXT_SHORTCUT_TEST_BUS") else {
         for case in [
             "fresh",
+            "rebound",
             "saved",
             "legacy",
             "replace",
@@ -285,8 +304,20 @@ async fn stable_shortcut_identity() -> Result<()> {
 
 pub(in crate::linux) async fn assert_activated() -> Result<()> {
     let (tx, mut rx, _) = crate::desktop::channel();
-    let task = tokio::spawn(shortcuts(tx, 'R'));
+    let task = tokio::spawn(shortcuts(tx.clone(), 'R'));
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await?;
+    let expected = if case() == "rebound" {
+        "Meta+V"
+    } else {
+        "Ctrl+Shift+K"
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while tx.keys('R', true).0.as_deref() != Some(expected) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("未反映 Portal 实际授权的按键")?;
     drop(rx);
     task.await??;
     assert!(matches!(event, Some(Event::Start(1, false))));

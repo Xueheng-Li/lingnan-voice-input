@@ -15,6 +15,8 @@ use lingnan_platform::{
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
 mod gui;
+#[cfg(windows)]
+mod startup;
 use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
@@ -22,6 +24,10 @@ mod sound;
 #[derive(Parser)]
 #[command(about = "Voice2Text 桌面听写。默认启动托盘，受限环境可在终端按空格切换")]
 struct Args {
+    /// 连接父终端并启用交互按键（Windows 建议使用 start /wait）。
+    #[cfg(windows)]
+    #[arg(long,conflicts_with_all=["gui","wav","dry_run","self_check","list_devices","seconds"])]
+    terminal: bool,
     #[arg(long)]
     config: Option<PathBuf>,
     /// 打开服务地址与听写设置
@@ -75,9 +81,29 @@ fn vad_files(
     model: Option<PathBuf>,
 ) -> Option<(PathBuf, PathBuf)> {
     let locate = |explicit: Option<PathBuf>, name: &str| {
-        explicit
-            .or_else(|| Some(exe.as_ref()?.parent()?.join(name)))
-            .filter(|p| p.is_absolute() && p.is_file())
+        if let Some(p) = explicit {
+            return (p.is_absolute() && p.is_file()).then_some(p);
+        }
+        let parent = exe.as_ref()?.parent()?;
+        if !parent.is_absolute() {
+            return None;
+        }
+        let parent = parent.canonicalize().ok()?;
+        let path = parent.join(name);
+        let meta = path.symlink_metadata().ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return None;
+            }
+        }
+        if !meta.is_file() {
+            return None;
+        }
+        let resolved = path.canonicalize().ok()?;
+        (resolved.parent() == Some(parent.as_path())).then_some(resolved)
     };
     Some((
         locate(runtime, ORT_FILE)?,
@@ -247,55 +273,57 @@ fn terminal(tx: lingnan_platform::desktop::Events, gestures: bool) -> Result<Raw
     Ok(Raw(enhanced))
 }
 
-#[cfg(any(windows, test))]
-fn needs_console(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
-    args.skip(1)
-        .any(|a| a != "--settings" && a != "--hotwords" && a != "--gui-demo")
-}
-
-#[cfg(windows)]
-fn attach_console() {
-    use windows_sys::Win32::{
-        Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
-        System::Console::*,
-    };
-    if !needs_console(std::env::args_os()) {
-        return;
+impl Args {
+    fn graphical(&self) -> bool {
+        self.settings || self.hotwords || self.gui_demo
     }
-    // SAFETY: before the runtime and clap touch stdio. Keep redirected handles
-    // (including test harness pipes) even when the parent also has a console.
-    unsafe {
-        let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
-            let handle = GetStdHandle(id);
-            (
-                id,
-                handle,
-                matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE),
-            )
-        });
-        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
-            for (id, handle, redirected) in saved {
-                if redirected {
-                    SetStdHandle(id, handle);
-                }
-            }
-        }
+    #[cfg(any(windows, test))]
+    fn resident(&self) -> bool {
+        !self.graphical()
+            && !self.list_devices
+            && !self.dry_run
+            && !self.self_check
+            && self.wav.is_none()
+            && self.seconds.is_none()
     }
 }
 fn main() -> Result<()> {
+    let parsed = Args::try_parse();
     #[cfg(windows)]
-    attach_console();
-    run()
+    if startup::needs_console(&parsed, std::env::args_os().len() > 1) {
+        startup::attach_console()?;
+    }
+    let args = parsed.unwrap_or_else(|e| e.exit());
+    #[cfg(windows)]
+    let notify =
+        (args.resident() || args.graphical()) && !args.terminal && !startup::has_error_output();
+    let result = run(args);
+    #[cfg(windows)]
+    if notify && let Err(e) = &result {
+        startup::alert(&e.to_string());
+    }
+    result
 }
 
 #[tokio::main]
-async fn run() -> Result<()> {
-    let args = Args::parse();
+async fn run(args: Args) -> Result<()> {
+    #[cfg(windows)]
+    let _instance = if args.resident() {
+        if args.terminal {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "请在交互式终端中启动 --terminal"
+            );
+        }
+        Some(startup::Instance::acquire("Local\\Voice2Text.Tray")?)
+    } else {
+        None
+    };
     let path = match &args.config {
         Some(path) => path.clone(),
         None => gui::settings::default_path()?,
     };
-    if args.settings || args.hotwords || args.gui_demo {
+    if args.graphical() {
         ensure!(
             !(args.listen
                 || args.wav.is_some()
@@ -400,12 +428,16 @@ async fn run() -> Result<()> {
     if args.seconds.is_none() {
         controls(tx.clone(), key, updates, snapshots);
         if _raw.is_some() {
-            eprintln!("Ctrl+Shift+{key} 或空格切换听写，Esc 取消，c 复制，v 查看卡片，q 退出\r");
+            eprintln!("终端内空格切换听写，Esc 取消，c 复制，v 查看卡片，q 退出\r");
         }
         let started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let mut requested = false;
-        while !fence.capabilities().ready() {
+        loop {
+            let caps = fence.capabilities();
+            if caps.ready() || (caps.recovering && !args.listen) {
+                break;
+            }
             #[cfg(target_os = "linux")]
             if !requested && ui.gui.is_some() && started.elapsed() >= Duration::from_millis(750) {
                 requested = true;
@@ -425,8 +457,9 @@ async fn run() -> Result<()> {
     let _timer = args.seconds.map(|_| tx.clone());
     drop(tx);
     loop {
+        let caps = fence.capabilities();
         ensure!(
-            args.stdout || fence.capabilities().ready(),
+            args.stdout || caps.ready() || caps.recovering,
             "没有可用控制入口或卡片交付通道，请重新启用托盘或终端"
         );
         if fence.quitting() {
@@ -454,7 +487,7 @@ async fn run() -> Result<()> {
                     }
                 }
             }
-            Event::Review if ui.gui.is_some() => ui.show(Message::Review),
+            Event::Review if ui.gui.is_some() && tray.borrow().gui => ui.show(Message::Review),
             Event::Review if std::io::stderr().is_terminal() => {
                 if ui.review(&mut rx).await? {
                     break;
@@ -476,7 +509,10 @@ async fn run() -> Result<()> {
                         continue;
                     }
                 };
-                tray.send_modify(|s| s.refresh(&config));
+                tray.send_modify(|s| {
+                    s.refresh(&config);
+                    s.fell_back = false;
+                });
                 let run = live::run(
                     (id, triple),
                     &config,
@@ -492,7 +528,6 @@ async fn run() -> Result<()> {
                 tray.send_modify(|s| {
                     s.input = None;
                     s.icon = Default::default();
-                    s.fell_back = false;
                     s.backup = None;
                 });
                 match result {
@@ -525,27 +560,29 @@ fn text_limit_precedes_partial_output() {
 }
 
 #[test]
-fn console_routing() {
-    let route = |s: &str| needs_console(s.split_whitespace().map(Into::into));
-    for gui in [
-        "Voice2Text",
-        "app --settings",
+fn resident_routing() {
+    for args in ["app", "app --config p", "app --listen", "app --key T"] {
+        assert!(
+            Args::try_parse_from(args.split_whitespace())
+                .unwrap()
+                .resident()
+        );
+    }
+    for args in [
+        "app --settings --config p",
         "app --hotwords",
         "app --gui-demo",
+        "app --self-check",
+        "app --dry-run",
+        "app --list-devices",
+        "app --wav x",
+        "app --listen --stdout --seconds 1",
     ] {
-        assert!(!route(gui))
-    }
-    for flag in [
-        "--help",
-        "--self-check",
-        "--wav",
-        "--list-devices",
-        "--stdout",
-        "--listen",
-        "--config",
-        "--invalid",
-    ] {
-        assert!(route(&format!("app {flag}")))
+        assert!(
+            !Args::try_parse_from(args.split_whitespace())
+                .unwrap()
+                .resident()
+        );
     }
 }
 #[test]
@@ -561,7 +598,7 @@ fn vad_search_is_local_and_respects_explicit_paths() {
     std::fs::write(&lib, []).unwrap();
     assert_eq!(
         vad_files(exe.clone(), None, None),
-        Some((lib.clone(), model.clone()))
+        Some((lib.canonicalize().unwrap(), model.canonicalize().unwrap()))
     );
     assert!(vad_files(exe.clone(), Some(ORT_FILE.into()), None).is_none());
     assert!(vad_files(exe.clone(), None, Some(file("missing"))).is_none());
@@ -569,6 +606,46 @@ fn vad_search_is_local_and_respects_explicit_paths() {
     std::fs::write(&other, []).unwrap();
     assert_eq!(
         vad_files(exe, Some(other.clone()), None),
-        Some((other, model))
+        Some((other, model.canonicalize().unwrap()))
     );
+}
+
+#[test]
+fn vad_automatic_discovery_rejects_links_but_allows_explicit_external_files() {
+    let root = tempfile::tempdir().unwrap();
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let exe = Some(bin.join("Voice2Text"));
+    for name in [ORT_FILE, "silero_vad.onnx"] {
+        let outside = root.path().join(name);
+        std::fs::write(&outside, []).unwrap();
+        let inferred = bin.join(name);
+        let other = bin.join(if name == ORT_FILE {
+            "silero_vad.onnx"
+        } else {
+            ORT_FILE
+        });
+        std::fs::write(&other, []).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &inferred).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&outside, &inferred) {
+            if e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{e}");
+        }
+        assert!(vad_files(exe.clone(), None, None).is_none());
+        let explicit = Some(outside);
+        assert!(
+            if name == ORT_FILE {
+                vad_files(exe.clone(), explicit, None)
+            } else {
+                vad_files(exe.clone(), None, explicit)
+            }
+            .is_some()
+        );
+        std::fs::remove_file(inferred).unwrap();
+        std::fs::remove_file(other).unwrap();
+    }
 }

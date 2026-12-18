@@ -574,16 +574,12 @@ fn menu(hwnd: HWND, rows: Vec<Row>) -> Option<Event> {
     }
 }
 
-fn load_icon(icon: Icon) -> HICON {
-    // SAFETY: all ICOs are built-in validated 32-bit DIBs, not user input.
+fn create_icon(frame: &[u8], n: i32) -> HICON {
+    let aligned = tray::icon::aligned_dib(frame);
+    // SAFETY: DWORD-aligned copy of the entire trusted DIB, alive through the call.
     unsafe {
-        let n = GetSystemMetrics(SM_CXSMICON).max(16);
-        let (_, frame) = icon
-            .frames()
-            .min_by_key(|(size, _)| size.abs_diff(n as usize))
-            .unwrap();
         CreateIconFromResourceEx(
-            frame.as_ptr(),
+            aligned.as_ptr().cast(),
             frame.len() as u32,
             1,
             0x00030000,
@@ -594,8 +590,35 @@ fn load_icon(icon: Icon) -> HICON {
     }
 }
 
+fn load_icon(icon: Icon) -> HICON {
+    // SAFETY: read-only query, no pointer arguments.
+    let n = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let (_, frame) = icon
+        .frames()
+        .min_by_key(|(size, _)| size.abs_diff(n as usize))
+        .unwrap();
+    create_icon(frame, n)
+}
+#[test]
+fn windows_creates_and_releases_every_tray_frame() {
+    for face in [
+        Icon::Idle,
+        Icon::Recording,
+        Icon::Recovering,
+        Icon::Processing,
+    ] {
+        for (size, dib) in face.frames() {
+            let handle = create_icon(dib, size as i32);
+            assert!(!handle.is_null(), "{face:?} {size}");
+            // SAFETY: created without LR_SHARED, released once.
+            assert_ne!(unsafe { DestroyIcon(handle) }, 0);
+        }
+    }
+}
+
 const TRAY_EVENT: u32 = WM_APP + 1;
-const RESTORE: u32 = WM_APP + 2;
+// A posted RESTORE can be consumed by TrackPopupMenu's nested loop.
+thread_local! { static RESTARTED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)}; }
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     // The shell can send as well as post messages. Defer the popup to the
     // pump so neither a shell call nor TrackPopupMenu re-enters our state.
@@ -605,7 +628,8 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             return 0;
         }
         if msg >= 0xc000 && msg == RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) {
-            PostMessageW(hwnd, RESTORE, 0, 0);
+            RESTARTED.set(true);
+            EndMenu();
             return 0;
         }
         DefWindowProcW(hwnd, msg, w, l)
@@ -642,6 +666,10 @@ pub fn controls(
             instance,
             null(),
         );
+        if hwnd.is_null() {
+            eprintln!("无法创建托盘窗口");
+            return;
+        }
         let mut face = Icon::Idle;
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -655,9 +683,8 @@ pub fn controls(
         for (v, c) in icon.szTip.iter_mut().zip(tray::NAME.encode_utf16()) {
             *v = c
         }
-        let mut lease = None;
-        let mut restore = true;
-        let mut attempts = 0;
+        let mut registration =
+            tray::registration::Registration::new(&tx, std::time::Instant::now());
         let hotkey = RegisterHotKey(
             null_mut(),
             1,
@@ -682,53 +709,44 @@ pub fn controls(
                 escape = false
             }
             epoch = active;
+            let now = std::time::Instant::now();
+            if RESTARTED.replace(false) {
+                registration.restart(now);
+            }
             let next = state.borrow_and_update().icon;
-            if next != face {
+            let mut changed = false;
+            if next != face || icon.hIcon.is_null() {
                 let new = load_icon(next);
                 if !new.is_null() {
-                    DestroyIcon(icon.hIcon);
+                    if !icon.hIcon.is_null() {
+                        DestroyIcon(icon.hIcon);
+                    }
                     icon.hIcon = new;
                     face = next;
-                    if !restore && Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
-                        restore = true;
-                    }
+                    changed = true;
                 }
             }
-            if restore && attempts % 10 == 0 {
-                if !hwnd.is_null()
-                    && !icon.hIcon.is_null()
-                    && (Shell_NotifyIconW(NIM_ADD, &icon) != 0
+            registration.update(&tx, now, changed, |online| {
+                !icon.hIcon.is_null()
+                    && ((!online && Shell_NotifyIconW(NIM_ADD, &icon) != 0)
                         || Shell_NotifyIconW(NIM_MODIFY, &icon) != 0)
-                {
-                    lease.get_or_insert_with(|| tx.attach(Surface::Tray));
-                    restore = false;
-                    attempts = 0;
-                } else if attempts >= 40 || active.is_some() {
-                    lease.take();
-                    restore = false;
-                    if !hotkey {
-                        break;
-                    }
-                }
-            }
-            if restore {
-                attempts += 1
-            }
+            });
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+            while !RESTARTED.get() && PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let event = match msg.message {
                     WM_HOTKEY if msg.wParam == 2 => Some(Event::Cancel),
                     WM_HOTKEY if msg.wParam == 1 => Some(Event::Toggle),
-                    RESTORE if msg.hwnd == hwnd => {
-                        restore = true;
-                        attempts = 0;
-                        None
-                    }
                     TRAY_EVENT if msg.hwnd == hwnd => match msg.lParam as u32 {
                         WM_LBUTTONUP => Some(Event::Toggle),
                         WM_RBUTTONUP => {
                             let epoch = tx.active();
-                            let rows = state.borrow().menu(&status.borrow(), key, epoch.is_some());
+                            let hint = hotkey.then(|| format!("Ctrl+Shift+{key}"));
+                            let rows = state.borrow().menu(
+                                &status.borrow(),
+                                hint.as_deref(),
+                                epoch.is_some(),
+                                escape,
+                            );
                             if escape {
                                 UnregisterHotKey(null_mut(), 2);
                             }
@@ -742,7 +760,7 @@ pub fn controls(
                                 !matches!(e, Event::Toggle | Event::Cancel) || tx.active() == epoch
                             })
                         }
-                        WM_MBUTTONUP => Some(Event::Copy),
+                        WM_MBUTTONUP if state.borrow().gui => Some(Event::Review),
                         _ => None,
                     },
                     _ => {
@@ -751,6 +769,9 @@ pub fn controls(
                         None
                     }
                 };
+                if RESTARTED.get() {
+                    break;
+                }
                 if let Some(e) = event {
                     if matches!(e, Event::Quit) {
                         // The main task may finish before the pump's next tick.

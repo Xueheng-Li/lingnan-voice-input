@@ -240,7 +240,7 @@ fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool, begin: impl FnOnce()) -> 
     result.and(released)
 }
 use crate::tray::{self, Row};
-struct Tray(Events, String, char, tray::State);
+struct Tray(Events, String, (Option<String>, bool), tray::State);
 
 fn item(row: Row) -> ksni::MenuItem<Tray> {
     use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
@@ -324,7 +324,12 @@ impl ksni::Tray for Tray {
         self.0.emit(Event::Toggle);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        let rows = self.3.menu(&self.1, self.2, self.0.active().is_some());
+        let rows = self.3.menu(
+            &self.1,
+            self.2.0.as_deref(),
+            self.0.active().is_some(),
+            self.2.1,
+        );
         let settings = rows
             .iter()
             .position(|r| {
@@ -365,7 +370,11 @@ pub fn controls(
         let mut auth = remote::subscribe();
         let initial = status.borrow_and_update().clone();
         let snapshot = state.borrow_and_update().clone();
-        match Tray(tray.clone(), initial, key, snapshot).spawn().await {
+        let mut keys = tray.keys(key, wayland());
+        match Tray(tray.clone(), initial, keys.clone(), snapshot)
+            .spawn()
+            .await
+        {
             Ok(handle) => {
                 let _tray = tray.attach(Surface::Tray);
                 loop {
@@ -373,13 +382,16 @@ pub fn controls(
                         changed=state.changed()=>if changed.is_err(){break},
                         changed=auth.changed()=>if changed.is_err(){break},
                         changed=status.changed()=>if changed.is_err(){break},
-                        _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else{continue}
+                        _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else if keys==tray.keys(key,wayland()){continue}
                     }
+                    keys = tray.keys(key, wayland());
+                    let updated = keys.clone();
                     let latest = status.borrow_and_update().clone();
                     let snapshot = state.borrow_and_update().clone();
                     if handle
                         .update(move |t| {
                             t.1 = latest;
+                            t.2 = updated;
                             t.3 = snapshot;
                         })
                         .await

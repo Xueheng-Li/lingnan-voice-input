@@ -11,6 +11,8 @@ pub const SETTINGS: &str = "服务地址";
 pub const HOTWORDS: &str = "ASR 热词库";
 pub const TIERS: [u16; 3] = [600, 800, 1200];
 pub mod icon;
+#[cfg(any(windows, test))]
+pub(crate) mod registration;
 use icon::Icon;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +45,7 @@ pub struct State {
     send: bool,
     copy: bool,
     words: bool,
+    pub gui: bool,
     pub recent: usize,
     pub input: Option<String>,
     pub fell_back: bool,
@@ -107,7 +110,13 @@ fn seconds(ms: u16) -> String {
 }
 
 impl State {
-    pub(crate) fn menu(&self, status: &str, key: char, active: bool) -> Vec<Row> {
+    pub(crate) fn menu(
+        &self,
+        status: &str,
+        key: Option<&str>,
+        active: bool,
+        escape: bool,
+    ) -> Vec<Row> {
         use Event::{Configure, Settings};
         use Row::{Info, Separator, Sub};
         let mut rows = vec![Info(format!("状态：{status}"))];
@@ -130,7 +139,10 @@ impl State {
             }
             Sub(title, children)
         };
-        let key_hint = format!("Ctrl+Shift+{key}");
+        let key_hint = key.unwrap_or("未注册，请使用托盘");
+        if !self.gui {
+            rows.push(Info("图形界面不可用，设置与热词窗口已停用".into()));
+        }
         rows.extend([
             Separator,
             action(
@@ -148,7 +160,7 @@ impl State {
                 vec![
                     Info(format!("当前：{key_hint}")),
                     Separator,
-                    action("ASR 服务地址设置…", Settings(false), !active),
+                    action("ASR 服务地址设置…", Settings(false), self.gui && !active),
                 ],
                 false,
             ),
@@ -158,7 +170,7 @@ impl State {
                 self.backup.as_ref().unwrap_or(&self.endpoint)
             )),
             Separator,
-            action("ASR 服务地址设置…", Settings(false), !active),
+            action("ASR 服务地址设置…", Settings(false), self.gui && !active),
             Separator,
             check(
                 "去除语气词和口吃",
@@ -192,7 +204,7 @@ impl State {
                 engines.push(Info(format!("   {hint}")))
             }
         }
-        let fallback = silero && self.fell_back && active;
+        let fallback = silero && self.fell_back;
         if fallback {
             engines.extend([
                 Separator,
@@ -246,21 +258,34 @@ impl State {
                 self.copy,
                 !active,
             ),
-            check("编辑 ASR 热词库…", Settings(true), self.words, !active),
+            check(
+                "编辑 ASR 热词库…",
+                Settings(true),
+                self.words,
+                self.gui && !active,
+            ),
         ]);
         if self.recent > 0 {
             rows.extend([
                 Separator,
                 action(
-                    &format!("最近未插入的文字（{}）", self.recent),
-                    Event::Review,
+                    &format!(
+                        "{}最近未插入的文字（{}）",
+                        if self.gui { "" } else { "复制" },
+                        self.recent
+                    ),
+                    if self.gui { Event::Review } else { Event::Copy },
                     true,
                 ),
             ]);
         }
         rows.extend([
             Separator,
-            Info(format!("热键：{key_hint}")),
+            Info(if active && escape {
+                format!("热键：{key_hint} · Esc 取消")
+            } else {
+                format!("热键：{key_hint}")
+            }),
             Info(
                 if active && self.icon == Icon::Processing {
                     "正在收尾本次听写，完成后才能再次开始"
@@ -305,7 +330,8 @@ mod tests {
             ("Voice2Text", "服务地址", "ASR 热词库")
         );
         let mut s = State::new(&Config::default(), None);
-        let menu = s.menu("待命", 'R', false);
+        s.gui = true;
+        let menu = s.menu("待命", Some("Ctrl+Shift+R"), false, false);
         assert!(matches!(&menu[0],Row::Info(label) if label=="状态：待命"));
         assert!(
             menu.iter()
@@ -338,10 +364,35 @@ mod tests {
         assert_eq!(a.iter().any(|r| r.0 == "停止监听后自动发送"), cfg!(windows));
         s.recent = 2;
         assert!(
-            actions(&s.menu("待命", 'R', false))
+            actions(&s.menu("待命", Some("Ctrl+Shift+R"), false, false))
                 .iter()
                 .any(|r| matches!(r, ("最近未插入的文字（2）", None, true, Event::Review)))
         );
+    }
+    #[test]
+    fn unavailable_controls_keep_explicit_copy_and_report_actual_keys() {
+        let mut s = State::new(&Config::default(), None);
+        s.recent = 1;
+        let rows = s.menu("待命", None, false, false);
+        let a = actions(&rows);
+        assert!(
+            a.iter()
+                .all(|r| !matches!(r.3, Event::Settings(_) | Event::Review) || !r.2)
+        );
+        assert!(
+            a.iter()
+                .any(|r| matches!(r, ("复制最近未插入的文字（1）", None, true, Event::Copy)))
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r,Row::Info(t) if t.contains("未注册")))
+        );
+        for escape in [true, false] {
+            let rows = s.menu("录音中", Some("Meta+V"), true, escape);
+            assert!(rows.iter().any(
+                |r| matches!(r,Row::Info(t) if t.contains("Meta+V") && t.contains("Esc")==escape)
+            ));
+        }
     }
     #[test]
     fn snapshot_drives_checks_and_locks() {
@@ -350,7 +401,7 @@ mod tests {
         for ms in TIERS {
             Change::Silence(ms).apply(&mut c);
             s.refresh(&c);
-            let menu = s.menu("待命", 'K', false);
+            let menu = s.menu("待命", Some("Ctrl+Shift+K"), false, false);
             let tiers: Vec<_> = actions(&menu)
                 .into_iter()
                 .filter(|a| matches!(a.3, Event::Configure(Change::Silence(_))))
@@ -360,6 +411,8 @@ mod tests {
         }
         assert_eq!(s.endpoint, "自定义 · asr.example.com");
         s.fell_back = true;
+        let previous = s.menu("待命", None, false, false);
+        assert!(previous.iter().any(|row|matches!(row,Row::Sub(_,children) if children.iter().any(|r|matches!(r,Row::Info(label) if label.contains("下次录音会重新尝试"))))));
         for face in [
             Icon::Idle,
             Icon::Recording,
@@ -367,7 +420,7 @@ mod tests {
             Icon::Processing,
         ] {
             s.icon = face;
-            let menu = s.menu("听写中…", 'K', true);
+            let menu = s.menu("听写中…", Some("Ctrl+Shift+K"), true, false);
             assert!(menu.iter().any(|r|matches!(r,Row::Sub(label,_) if label=="切段方式：Silero VAD（本次已回退能量法，当前会话不可切换）")));
             for (_, _, enabled, event) in actions(&menu) {
                 match event {
@@ -381,7 +434,7 @@ mod tests {
         Change::Engine(Engine::Energy).apply(&mut c);
         s.refresh(&c);
         assert!(
-            actions(&s.menu("待命", 'K', false))
+            actions(&s.menu("待命", Some("Ctrl+Shift+K"), false, false))
                 .iter()
                 .all(|r| !matches!(r.3, Event::Configure(Change::Silence(_))) || !r.2)
         );

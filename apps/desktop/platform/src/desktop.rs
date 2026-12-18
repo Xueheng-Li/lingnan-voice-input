@@ -64,6 +64,8 @@ pub enum Surface {
     Escape,
     CopyTerminal,
     ControlWindow,
+    /// Lives for the Win32 message loop, even during Explorer outages.
+    TrayPump,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Capabilities {
@@ -71,6 +73,9 @@ pub struct Capabilities {
     pub cancel: bool,
     pub review: bool,
     pub copy: bool,
+    pub recovering: bool,
+    pub hotkey: bool,
+    pub escape: bool,
 }
 impl Capabilities {
     pub fn ready(self) -> bool {
@@ -84,7 +89,8 @@ impl Drop for Lease {
         let mut s = f.0.lock().unwrap();
         let before = s.capabilities().ready();
         s.users[self.1 as usize] -= 1;
-        if !before || s.capabilities().ready() {
+        let pump_closed = matches!(self.1, Surface::TrayPump);
+        if (!before && !pump_closed) || s.capabilities().ready() {
             return;
         }
         if s.active && !s.cancelled {
@@ -100,7 +106,7 @@ impl Drop for Lease {
 }
 #[derive(Default)]
 struct State {
-    users: [usize; 6],
+    users: [usize; 7],
     generation: u64,
     active: bool,
     cancelled: bool,
@@ -124,6 +130,9 @@ impl State {
             cancel: manual || attached(Surface::Escape),
             review: terminal || window,
             copy: manual,
+            recovering: !manual && attached(Surface::TrayPump),
+            hotkey: attached(Surface::Hotkey),
+            escape: attached(Surface::Escape),
         }
     }
 }
@@ -324,6 +333,8 @@ pub struct Events {
     tx: mpsc::Sender<Event>,
     fence: Fence,
     _owners: Arc<Owners>,
+    #[cfg(target_os = "linux")]
+    pub(crate) portal_key: Arc<Mutex<Option<String>>>,
 }
 struct Owners(Fence);
 impl Drop for Owners {
@@ -340,6 +351,8 @@ pub fn channel() -> (Events, mpsc::Receiver<Event>, Fence) {
         Events {
             tx,
             fence: fence.clone(),
+            #[cfg(target_os = "linux")]
+            portal_key: Default::default(),
             _owners: Arc::new(Owners(fence.clone())),
         },
         rx,
@@ -347,6 +360,23 @@ pub fn channel() -> (Events, mpsc::Receiver<Event>, Fence) {
     )
 }
 impl Events {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keys(&self, key: char, wayland: bool) -> (Option<String>, bool) {
+        let caps = self.fence.capabilities();
+        let hint = caps.hotkey.then(|| {
+            if wayland {
+                self.portal_key
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "以系统设置为准".into())
+            } else {
+                format!("Ctrl+Shift+{key}")
+            }
+        });
+        (hint, caps.escape)
+    }
     pub fn valid(&self, id: u64) -> bool {
         self.fence.valid(id)
     }
@@ -398,7 +428,7 @@ impl Events {
             }
             Event::Toggle | Event::Polish => {
                 let mut s = self.fence.0.lock().unwrap();
-                if s.quit {
+                if s.quit || s.capabilities().recovering {
                     return;
                 }
                 if !s.active {
