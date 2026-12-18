@@ -58,6 +58,7 @@ services/diarization/models/
 !shared/vad/Resources/SileroVAD16k.mlmodelc/**
 
 # Local ASR uploads, hotwords, transcripts and recovery state
+/jobs/
 /services/local-asr/jobs/
 
 # Personal audio & scratch artifacts
