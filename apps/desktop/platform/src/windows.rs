@@ -303,13 +303,7 @@ fn send(
             events.as_ptr(),
             size_of::<INPUT>() as i32,
         );
-        if n == 0 {
-            return Err(Reason::Unsupported);
-        }
-        *dispatched = true;
-        if n as usize != events.len() {
-            return Err(Reason::Partial);
-        }
+        crate::desktop::check_send_input(n, events.len(), dispatched)?;
     }
     if let Some(expected) = expected {
         // A busy Edit can take multiple message-pump turns. Retry only

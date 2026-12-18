@@ -579,6 +579,56 @@ fn user_copy_wins() {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn check_send_input(
+    sent: u32,
+    requested: usize,
+    dispatched: &mut bool,
+) -> Result<(), Reason> {
+    *dispatched = sent != 0;
+    if sent == 0 {
+        // Focus can change after preflight. A zero return cannot rule out
+        // UIPI, so this segment must stay out of the automatic clipboard.
+        return Err(Reason::Unknown);
+    }
+    if sent as usize != requested {
+        return Err(Reason::Partial);
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_send_input_keeps_the_segment_private_without_claiming_a_prefix() {
+    use lingnan_core::insertion::{Attempt, Transcript};
+
+    let target = Target {
+        pid: 1,
+        window: 2,
+        focus: 3,
+    };
+    let mut transcript = Transcript::default();
+    transcript.record("A", Ok(target));
+    let mut dispatched = false;
+    let result = check_send_input(0, 2, &mut dispatched).map(|()| target);
+    assert_eq!(result, Err(Reason::Unknown));
+    assert!(!dispatched);
+    let card = transcript
+        .record_attempt("秘密", Attempt { result, dispatched })
+        .unwrap();
+    assert!(!card.possible_prefix);
+    assert_eq!(card.text, "秘密");
+    transcript.record("B", Ok(target));
+    assert_eq!(transcript.clipboard(true, false), Some("AB"));
+
+    assert_eq!(
+        check_send_input(1, 2, &mut dispatched),
+        Err(Reason::Partial)
+    );
+    assert!(dispatched);
+    assert_eq!(check_send_input(2, 2, &mut dispatched), Ok(()));
+    assert!(dispatched);
+}
+
 /// GUITHREADINFO allows GUI_CARETBLINKING, but no unknown or modal flags.
 pub fn safe_gui_flags(flags: u32) -> bool {
     flags & !1 == 0
