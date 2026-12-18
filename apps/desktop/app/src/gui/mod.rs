@@ -328,6 +328,7 @@ impl App {
             if stage == 8 && self.standalone {
                 self.view.show(
                     Some(Card {
+                        scope: Default::default(),
                         text: "岭南语音输入，今天我们一起测试专有名词和长句听写。".into(),
                         reason: Reason::Secure,
                         possible_prefix: false,
@@ -503,6 +504,7 @@ fn render_all_surfaces_without_a_display() {
     for reason in [Reason::Elevated, Reason::Secure, Reason::Changed] {
         view.show(
             Some(Card {
+                scope: Default::default(),
                 text: "听写正文".repeat(40),
                 reason,
                 possible_prefix: false,

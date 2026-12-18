@@ -7,7 +7,7 @@ pub trait Desktop {
         &self,
         bound: Bound,
         text: &str,
-        valid: &dyn Fn() -> bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> lingnan_core::insertion::Attempt {
         lingnan_core::insertion::Attempt {
             result: self.guarded(bound, Some(text), valid),
@@ -17,7 +17,12 @@ pub trait Desktop {
     fn target(&self) -> Bound;
     fn insert(&self, bound: Bound, text: &str) -> Bound;
     fn enter(&self, bound: Bound) -> Bound;
-    fn guarded(&self, bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+    fn guarded(
+        &self,
+        bound: Bound,
+        text: Option<&str>,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Bound {
         if !valid() {
             return Err(Reason::Unknown);
         }

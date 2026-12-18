@@ -188,6 +188,41 @@ def test_cpu_mandarin_65_tokens_survives_budget(cpu, tmp_path):
         assert model.transcribe.call_args.kwargs["max_new_tokens"] == limit
 
 
+@pytest.mark.parametrize("text,reason", [
+    ("你好" * 36, "repetition"),
+    ("谢谢大家，" * 16, "repetition"),
+    ("正常开头" + "再见" * 32, "repetition"),
+    ("你好，今天我们来练习发音。你好，再见。", "eos"),
+    ("谢谢大家，接下来请各位同学依次介绍自己，之后我们按小组讨论。", "eos"),
+])
+def test_cpu_chinese_loop_below_token_cap(cpu, tmp_path, text, reason):
+    path = tmp_path / "loop.wav"
+    sf.write(path, np.ones(69440, dtype=np.int16), 16000)
+    mid = len(text) // 2
+    segments = [SimpleNamespace(start=i * 2.17, end=(i + 1) * 2.17,
+                                tokens=[1] * 36, text=part)
+                for i, part in enumerate([text[:mid], text[mid:]])]
+    cpu[1].transcribe.side_effect = lambda *a, **kw: (iter(segments), None)
+    with TestClient(server.app) as client:
+        out = upload(client, str(path)).json()
+    assert out["max_tokens"] == 85 and out["generation_tokens"] == 72
+    assert out["stopped"] == reason and out["text"] == text
+
+
+def test_cpu_cancellation_after_capped_window_keeps_draft(cpu, quiet_wav):
+    cancel = threading.Event()
+    def stream():
+        cancel.set()
+        yield SimpleNamespace(start=0, end=15, tokens=[1] * 216, text="第一窗")
+
+    _, model = cpu
+    model.transcribe.side_effect = lambda *a, **kw: (stream(), None)
+    result = cpu_backend.infer(model, quiet_wav(30), max_tokens=400, deadline_s=10,
+                               cancel=cancel, system_prompt=None)
+    assert result.stopped == "cancelled" and result.text == "第一窗"
+    assert model.transcribe.call_count == 1
+
+
 def test_cpu_runaway_cannot_consume_the_next_windows_budget(cpu, quiet_wav):
     segment = SimpleNamespace(start=0, end=1, tokens=[1] * 108, text="片段")
     def stream():
@@ -200,6 +235,7 @@ def test_cpu_runaway_cannot_consume_the_next_windows_budget(cpu, quiet_wav):
     result = cpu_backend.infer(model, quiet_wav(30), max_tokens=324, deadline_s=10,
                                cancel=None, system_prompt=None)
     assert result.stopped == "max_tokens" and result.generation_tokens == 324
+    assert result.text == "片段" * 3
     assert [s["start"] for s in result.segments] == [0, 0, 15]
     assert [c.kwargs["max_new_tokens"] for c in model.transcribe.call_args_list] == [216, 108]
 

@@ -241,7 +241,7 @@ fn edit_snapshot_rejects_unstable_preflight_and_distinguishes_prefixes() {
 fn send(
     bound: Bound,
     text: Option<&str>,
-    valid: &dyn Fn() -> bool,
+    valid: &(dyn Fn() -> bool + Sync),
     dispatched: &mut bool,
 ) -> Bound {
     let target = check(bound, foreground())?;
@@ -328,13 +328,18 @@ impl Desktop for Native {
         &self,
         bound: Bound,
         text: &str,
-        valid: &dyn Fn() -> bool,
+        valid: &(dyn Fn() -> bool + Sync),
     ) -> lingnan_core::insertion::Attempt {
         let mut dispatched = false;
         let result = send(bound, Some(text), valid, &mut dispatched);
         lingnan_core::insertion::Attempt { result, dispatched }
     }
-    fn guarded(&self, bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+    fn guarded(
+        &self,
+        bound: Bound,
+        text: Option<&str>,
+        valid: &(dyn Fn() -> bool + Sync),
+    ) -> Bound {
         if let Some(text) = text {
             let a = self.deliver(bound, text, valid);
             if a.unconfirmed() {

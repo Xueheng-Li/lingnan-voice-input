@@ -29,6 +29,7 @@ use wayland_protocols_wlr::data_control::v1::client::{
 struct State {
     name: Option<String>,
     revision: u64,
+    requests: Vec<OwnedFd>,
     invalid: bool,
     id: u32,
 }
@@ -114,31 +115,35 @@ fn target_pipe(pid: u32, fd: &OwnedFd) -> bool {
 struct Payload {
     transfer: Transfer,
     marker: String,
-    text: Vec<u8>,
 }
 impl Payload {
-    fn send(&self, mime: &str, fd: OwnedFd) {
-        let body = TEXT.contains(&mime);
-        let data: &[u8] = if body {
-            &self.text
+    fn request(&self, mime: &str, fd: OwnedFd, requests: &mut Vec<OwnedFd>) {
+        if TEXT.contains(&mime) {
+            // The event source holds no dictation. Only the scoped paste
+            // worker can serve a body while its focus guard remains valid.
+            if self.transfer.started() && requests.len() < 8 {
+                requests.push(fd);
+            }
         } else if mime == HINT {
-            b"secret"
+            let _ = write_pipe(&fd, b"secret", &|| true);
         } else if mime == self.marker {
-            &[1]
-        } else {
-            return;
-        };
-        let target = body && self.transfer.started() && target_pipe(self.transfer.pid, &fd);
-        // The target may wait for EOF before inserting. Record a successful
-        // full transfer while the descriptor is still open.
-        if write_pipe(&fd, data).is_ok() && target {
-            self.transfer.complete();
+            let _ = write_pipe(&fd, &[1], &|| true);
         }
     }
 }
 
+fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> bool) {
+    if transfer.started()
+        && target_pipe(transfer.pid, &fd)
+        && write_pipe(&fd, text.as_bytes(), valid).is_ok()
+    {
+        // Arm before closing the descriptor (the target may wait for EOF).
+        transfer.complete();
+    }
+}
+
 // A stalled reader must not pin the source thread indefinitely.
-fn write_pipe(fd: &OwnedFd, mut bytes: &[u8]) -> Result<()> {
+fn write_pipe(fd: &OwnedFd, mut bytes: &[u8], valid: &dyn Fn() -> bool) -> Result<()> {
     use rustix::{
         fs::{OFlags, fcntl_getfl, fcntl_setfl},
         io::{Errno, write},
@@ -146,7 +151,10 @@ fn write_pipe(fd: &OwnedFd, mut bytes: &[u8]) -> Result<()> {
     fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
     let deadline = Instant::now() + Duration::from_millis(550);
     while !bytes.is_empty() {
-        ensure!(Instant::now() < deadline, "写入剪贴板超时");
+        ensure!(
+            valid() && Instant::now() < deadline,
+            "焦点已变化或写入剪贴板超时"
+        );
         match write(fd, bytes) {
             Ok(0) => anyhow::bail!("剪贴板未写入"),
             Ok(n) => bytes = &bytes[n..],
@@ -165,7 +173,7 @@ macro_rules! monitor {
                 data: &Payload, _: &Connection, _: &QueueHandle<Self>,
             ) {
                 match event {
-                    $source::Event::Send { mime_type, fd } => data.send(&mime_type, fd),
+                    $source::Event::Send { mime_type, fd } => data.request(&mime_type, fd, &mut s.requests),
                     $source::Event::Cancelled => s.invalid = true,
                     _ => (),
                 }
@@ -274,18 +282,25 @@ impl Seat {
             name,
         }))
     }
-    pub fn serve(mut self, transfer: &Transfer, marker: &str, text: &str) -> Result<()> {
+    pub fn serve(
+        mut self,
+        transfer: &Transfer,
+        marker: &str,
+    ) -> Result<impl FnMut(&str, &dyn Fn() -> bool) -> Result<()> + Send> {
+        let transfer = transfer.clone();
         (self.publish)(Payload {
             transfer: transfer.clone(),
             marker: marker.into(),
-            text: text.as_bytes().to_vec(),
         });
         self.queue.roundtrip(&mut self.state)?;
-        // Continue serving even on an unconfirmed paste until superseded.
-        thread::spawn(move || {
-            while !self.state.invalid && self.queue.blocking_dispatch(&mut self.state).is_ok() {}
-        });
-        Ok(())
+        Ok(move |text: &str, valid: &dyn Fn() -> bool| {
+            self.queue.roundtrip(&mut self.state)?;
+            ensure!(!self.state.invalid, "剪贴板已变化");
+            for fd in self.state.requests.drain(..) {
+                serve_body(fd, &transfer, text, valid);
+            }
+            Ok(())
+        })
     }
     pub fn current(&mut self, writes: u64) -> bool {
         self.queue.roundtrip(&mut self.state).is_ok()
@@ -307,25 +322,29 @@ fn only_target_body_transfer_after_dispatch_counts() -> Result<()> {
     let payload = Payload {
         transfer: transfer.clone(),
         marker: "marker".into(),
-        text: b"1".to_vec(),
     };
-    let read = |mime: &str| -> Result<Vec<u8>> {
+    let read = |mime: &str, valid: bool| -> Result<Vec<u8>> {
         let (mut reader, writer) = std::io::pipe()?;
-        payload.send(mime, writer.into());
+        let mut requests = vec![];
+        payload.request(mime, writer.into(), &mut requests);
+        for fd in requests {
+            serve_body(fd, &transfer, "1", &|| valid);
+        }
         let mut data = vec![];
         reader.read_to_end(&mut data)?;
         Ok(data)
     };
-    assert_eq!(read(TEXT[0])?, b"1");
+    assert!(read(TEXT[0], true)?.is_empty());
     transfer.begin();
     assert!(!transfer.sent());
-    assert_eq!(read(HINT)?, b"secret");
-    assert_eq!(read("marker")?, [1]);
+    assert_eq!(read(HINT, true)?, b"secret");
+    assert_eq!(read("marker", true)?, [1]);
     let (reader, writer) = std::io::pipe()?;
     drop(reader);
-    payload.send(TEXT[0], writer.into());
+    serve_body(writer.into(), &transfer, "1", &|| true);
+    assert!(read(TEXT[0], false)?.is_empty());
     assert!(!transfer.sent());
-    assert_eq!(read(TEXT[0])?, b"1");
+    assert_eq!(read(TEXT[0], true)?, b"1");
     assert!(transfer.sent());
     assert!(!Transfer::new(transfer.pid).sent());
     Ok(())

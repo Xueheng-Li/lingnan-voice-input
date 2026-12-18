@@ -86,10 +86,18 @@ pub(super) fn focused_client(pid: u32) -> Option<Window> {
     (focus > 1 && client_pid(&c, focus) == Some(pid)).then_some(focus)
 }
 
+// Also stop scoped workers if a caller unwinds during dispatch.
+struct StopServing<'a>(&'a AtomicBool);
+impl Drop for StopServing<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 pub(super) fn transaction(
     transfer: &Transfer,
     text: &str,
-    valid: &dyn Fn() -> bool,
+    valid: &(dyn Fn() -> bool + Sync),
     confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
@@ -123,16 +131,25 @@ pub(super) fn transaction(
     // Serve requests while the portal is processing NotifyKeyboardKeycode.
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
-        let worker = scope.spawn(|| x.serve(Some(text), Some((&done, transfer))));
+        let offer = Offer {
+            text,
+            transfer,
+            done: &done,
+            valid: &current,
+        };
+        let x_ref = &x;
+        let worker = scope.spawn(move || x_ref.serve(Some(&offer)));
+        let stop = StopServing(&done);
         let result = delivered(transfer, send(&current), confirmed);
-        done.store(true, Ordering::Release);
+        drop(stop);
         let _ = worker.join();
         result
     });
-    let keep = (result == Err(Reason::Partial)).then(|| text.to_owned());
-    if x.owns() && (keep.is_some() || !x.saved.is_empty()) {
+    // Never leave an unconfirmed draft globally readable. Drop ownership
+    // instead of substituting the old clipboard under a delayed paste.
+    if result != Err(Reason::Partial) && x.owns() && !x.saved.is_empty() {
         thread::spawn(move || {
-            let _ = x.serve(keep.as_deref(), None);
+            let _ = x.serve(None);
         });
     }
     result
@@ -209,7 +226,7 @@ fn wayland_transaction(
     mut seat: seat::Seat,
     transfer: &Transfer,
     text: &str,
-    valid: &dyn Fn() -> bool,
+    valid: &(dyn Fn() -> bool + Sync),
     confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
@@ -232,13 +249,25 @@ fn wayland_transaction(
         return Err(Reason::Changed);
     }
     let scope = copy::Seat::Specific(seat.name.clone());
-    owner
-        .serve(transfer, &marker, text)
+    let mut serve = owner
+        .serve(transfer, &marker)
         .map_err(|_| Reason::Unsupported)?;
     let name = seat.name.clone();
+    // Keep the source alive until restoration, but never serve after stop.
     let seat = std::cell::RefCell::new(seat);
     let ours = || types(&name).is_ok_and(|t| t.contains(&marker)) && seat.borrow_mut().current(1);
-    let result = delivered(transfer, send(&|| ours() && valid()), confirmed);
+    let done = AtomicBool::new(false);
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            let current =
+                || !done.load(Ordering::Acquire) && valid() && !done.load(Ordering::Acquire);
+            while !done.load(Ordering::Acquire) && serve(text, &current).is_ok() {
+                thread::sleep(Duration::from_millis(3));
+            }
+        });
+        let _stop = StopServing(&done);
+        delivered(transfer, send(&|| ours() && valid()), confirmed)
+    });
     if result != Err(Reason::Partial) && ours() {
         let restored = if saved.is_empty() {
             copy::clear(copy::ClipboardType::Regular, scope)
@@ -257,6 +286,21 @@ x11rb::atom_manager! {
         CLIPBOARD, TARGETS, UTF8_STRING, TEXT, MULTIPLE, TIMESTAMP, SAVE_TARGETS, INCR, DELETE,
         UTF8: b"text/plain;charset=utf-8", UPPER:b"text/plain;charset=UTF-8", PLAIN: b"text/plain",
         HINT: b"x-kde-passwordManagerHint",
+    }
+}
+struct Offer<'a> {
+    transfer: &'a Transfer,
+    text: &'a str,
+    done: &'a AtomicBool,
+    valid: &'a (dyn Fn() -> bool + Sync),
+}
+impl Offer<'_> {
+    fn allows(&self, pid: impl FnOnce() -> Option<u32>) -> bool {
+        self.transfer.started()
+            && pid() == Some(self.transfer.pid)
+            && !self.done.load(Ordering::Acquire)
+            && (self.valid)()
+            && !self.done.load(Ordering::Acquire)
     }
 }
 struct Selection {
@@ -369,30 +413,23 @@ impl Selection {
         ensure!(self.owns(), "未取得剪贴板");
         Ok(())
     }
-    fn serve(&self, text: Option<&str>, active: Option<(&AtomicBool, &Transfer)>) -> Result<()> {
-        while !active.is_some_and(|(d, _)| d.load(Ordering::Acquire)) {
-            let event = if active.is_some() {
+    fn serve(&self, offer: Option<&Offer<'_>>) -> Result<()> {
+        while !offer.is_some_and(|o| o.done.load(Ordering::Acquire)) {
+            let event = if offer.is_some() {
                 self.c.poll_for_event()?
             } else {
                 Some(self.c.wait_for_event()?)
             };
             match event {
                 Some(XEvent::SelectionClear(_)) => break,
-                Some(XEvent::SelectionRequest(r)) => {
-                    self.reply(r, text, active.map(|(_, transfer)| transfer))?
-                }
+                Some(XEvent::SelectionRequest(r)) => self.reply(r, offer)?,
                 None => thread::sleep(Duration::from_millis(3)),
                 _ => (),
             }
         }
         Ok(())
     }
-    fn reply(
-        &self,
-        r: SelectionRequestEvent,
-        text: Option<&str>,
-        transfer: Option<&Transfer>,
-    ) -> Result<()> {
+    fn reply(&self, r: SelectionRequestEvent, offer: Option<&Offer<'_>>) -> Result<()> {
         // Only serve conversions routed by the server for this selection.
         if r.response_type != SELECTION_REQUEST_EVENT
             || r.owner != self.window
@@ -409,7 +446,7 @@ impl Selection {
         let string = Atom::from(AtomEnum::STRING);
         let formats = [a.UTF8_STRING, a.UTF8, a.PLAIN, a.TEXT, string, a.HINT];
         if r.target == a.TARGETS {
-            let mut list = if text.is_some() {
+            let mut list = if offer.is_some() {
                 formats.to_vec()
             } else {
                 self.saved.iter().map(|s| s.0).collect()
@@ -417,27 +454,29 @@ impl Selection {
             list.push(a.TARGETS);
             self.c
                 .change_property32(PropMode::REPLACE, r.requestor, p, AtomEnum::ATOM, &list)?;
-        } else if let Some(s) = text
+        } else if let Some(offer) = offer
             && formats.contains(&r.target)
         {
-            let read = r.target != a.HINT;
-            let transfer = transfer
-                .filter(|t| t.started() && read && client_pid(&self.c, r.requestor) == Some(t.pid));
-            self.c
-                .change_property8(
-                    PropMode::REPLACE,
-                    r.requestor,
-                    p,
-                    r.target,
-                    if read { s.as_bytes() } else { b"secret" },
-                )?
-                .check()?;
-            // The server has placed these bytes on the requestor. Arm before
-            // SelectionNotify allows that client to process the paste.
-            if let Some(t) = transfer {
-                t.complete();
+            if r.target == a.HINT {
+                self.c
+                    .change_property8(PropMode::REPLACE, r.requestor, p, r.target, b"secret")?
+                    .check()?;
+            } else if offer.allows(|| client_pid(&self.c, r.requestor)) {
+                self.c
+                    .change_property8(
+                        PropMode::REPLACE,
+                        r.requestor,
+                        p,
+                        r.target,
+                        offer.text.as_bytes(),
+                    )?
+                    .check()?;
+                // Only arm after the server placed the bytes on the requestor.
+                offer.transfer.complete();
+            } else {
+                p = 0;
             }
-        } else if text.is_none()
+        } else if offer.is_none()
             && let Some((_, v)) = self.saved.iter().find(|v| v.0 == r.target)
         {
             self.c.change_property(
@@ -484,12 +523,12 @@ fn isolated_wayland_selection() -> Result<()> {
     let mut clip = arboard::Clipboard::new()?;
     clip.set_html("<b>原文</b>", Some("原文"))?;
     // The offer identity must change even if both versions offer HTML/text.
-    let checked = std::cell::Cell::new(false);
+    let checked = AtomicBool::new(false);
     let result = transaction(
         &Transfer::new(std::process::id()),
         "跳过",
         &|| {
-            if checked.replace(true) {
+            if checked.swap(true, Ordering::AcqRel) {
                 arboard::Clipboard::new()
                     .unwrap()
                     .set_html("<b>更新</b>", Some("更新"))
@@ -546,13 +585,13 @@ fn isolated_wayland_selection() -> Result<()> {
         |valid| {
             assert!(valid());
             unrelated.begin();
-            assert_eq!(clip.get_text().unwrap(), "未确认");
+            assert!(clip.get_text().unwrap_or_default().is_empty());
             Ok(())
         },
     );
     assert_eq!(result, Err(Reason::Partial));
     assert!(!unrelated.sent());
-    assert_eq!(clip.get_text()?, "未确认");
+    assert!(clip.get_text().unwrap_or_default().is_empty());
     Ok(())
 }
 
@@ -587,6 +626,33 @@ fn isolated_xwayland_selection() -> Result<()> {
         ensure!(Instant::now() < until, "XWayland focus unavailable");
         thread::sleep(Duration::from_millis(20));
     }
+    // A pre-dispatch conversion and a request after the target changed
+    // must both be denied, including when the requestor PID is correct.
+    let transfer = Transfer::new(pid);
+    let focused = AtomicBool::new(true);
+    let read = || {
+        reader.get(
+            reader.atoms.UTF8_STRING,
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
+    let result = transaction(
+        &transfer,
+        "拒绝",
+        &|| focused.load(Ordering::Acquire),
+        || true,
+        |valid| {
+            assert!(valid());
+            assert!(read().is_err());
+            transfer.begin();
+            focused.store(false, Ordering::Release);
+            assert!(read().is_err());
+            Ok(())
+        },
+    );
+    assert_eq!(result, Err(Reason::Partial));
+    assert!(!transfer.sent());
+    assert!(read().is_err());
     for _ in 0..3 {
         let transfer = Transfer::new(pid);
         let result = transaction(
@@ -612,6 +678,32 @@ fn isolated_xwayland_selection() -> Result<()> {
         assert_eq!(result, Ok(()));
     }
     Ok(())
+}
+
+#[test]
+fn temporary_body_requires_current_dispatch_reader_and_focus() {
+    let transfer = Transfer::new(42);
+    let done = AtomicBool::new(false);
+    let focus = AtomicBool::new(true);
+    let offer = Offer {
+        text: "临时",
+        transfer: &transfer,
+        done: &done,
+        valid: &|| focus.load(Ordering::Acquire),
+    };
+    assert!(!offer.allows(|| panic!("must not query XRes before dispatch")));
+    transfer.begin();
+    assert!(!offer.allows(|| None));
+    assert!(!offer.allows(|| Some(99)));
+    assert!(offer.allows(|| Some(42)));
+    focus.store(false, Ordering::Release);
+    assert!(!offer.allows(|| Some(42)));
+    done.store(true, Ordering::Release);
+    focus.store(true, Ordering::Release);
+    let next = Transfer::new(42);
+    next.begin();
+    assert!(!offer.allows(|| Some(42)));
+    assert!(!next.sent());
 }
 
 #[test]
@@ -649,6 +741,6 @@ pub(super) fn targets_without_consumption() -> Result<()> {
         },
     );
     assert_eq!(result, Err(Reason::Partial));
-    assert_eq!(arboard::Clipboard::new()?.get_text()?, "仍在粘贴");
+    assert!(arboard::Clipboard::new()?.get_text().is_err());
     Ok(())
 }

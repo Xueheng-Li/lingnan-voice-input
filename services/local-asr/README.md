@@ -23,7 +23,7 @@ uv pip install "transformers>=5.27.1,<6"
 uv run --no-project python server.py --backend transformers
 ```
 
-两种新后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。默认同步限制为 16 MiB 和 300 秒，可用 `ASR_SYNC_MAX_BYTES`、`ASR_SYNC_MAX_SECONDS` 调整。更长录音请使用 `/v1/jobs`。所有后端的异步任务都需要另装 ffmpeg。CPU 同步听写的默认预算为 `min(8192, ceil(12 × 音频秒数) + 32)`，其余后端默认每秒 5 个 token。可通过 `ASR_TOKENS_PER_SEC` 覆盖速率。达到预算时 CPU 保留已解出的文字并标记 `stopped=max_tokens`，请核对残稿。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
+两种新后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。默认同步限制为 16 MiB 和 300 秒，可用 `ASR_SYNC_MAX_BYTES`、`ASR_SYNC_MAX_SECONDS` 调整。更长录音请使用 `/v1/jobs`。所有后端的异步任务都需要另装 ffmpeg。CPU 同步听写的默认预算为 `min(8192, ceil(12 × 音频秒数) + 32)`，其余后端默认每秒 5 个 token。可通过 `ASR_TOKENS_PER_SEC` 覆盖速率。达到预算时 CPU 保留已解出的文字并标记 `stopped=max_tokens`。未触顶但检测到高密度或长串中文短周期复读时标记 `stopped=repetition`，同样保留残稿供核对。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
 
 ## 任务隐私与恢复
 

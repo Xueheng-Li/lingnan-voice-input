@@ -163,6 +163,9 @@ impl Asr {
         {
             return Err(Failure::Incomplete(text));
         }
+        if crate::filter::chinese_loop(&text) {
+            return Err(Failure::Incomplete(text));
+        }
         Ok(text)
     }
     pub async fn transcribe(
@@ -207,6 +210,20 @@ mod tests {
             let wav = crate::audio::wav(&vec![0.; samples]).unwrap();
             assert_eq!(recognition_seconds(&wav), seconds);
         }
+    }
+    #[test]
+    fn chinese_eos_loop_is_reviewable_even_on_older_servers() {
+        for text in ["你好".repeat(36), "谢谢大家，".repeat(16)] {
+            assert_eq!(
+                Asr::parse(serde_json::json!({"text": text, "stopped":"eos"})),
+                Err(Failure::Incomplete(text))
+            );
+        }
+        let valid = "谢谢大家。今天我们讨论中文语音识别的常见问题，稍后会请大家说明各自的看法。";
+        assert_eq!(
+            Asr::parse(serde_json::json!({"text":valid,"stopped":"eos"})),
+            Ok(valid.into())
+        );
     }
     #[test]
     fn stop_reason_and_endpoint_profiles() {

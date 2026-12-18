@@ -19,12 +19,30 @@ def load(repo: str):
     return WhisperModel(repo, device="cpu", compute_type="int8")
 
 
+def _repetition(text: str, seconds: float) -> bool:
+    """Detect short loops even when Whisper emits EOS below its token limit."""
+    han = "".join(c for c in text if "\u3400" <= c <= "\u9fff")
+    n = len(han)
+    # Short legitimate repetitions are common. Require either very dense
+    # speech or a long loop, and six cycles covering at least 80% of Han.
+    if n < 16 or (n < 32 and n < 12 * seconds):
+        return False
+    for period in range(1, min(12, n // 6) + 1):
+        run = period
+        for i in range(period, n):
+            run = run + 1 if han[i] == han[i - period] else period
+            if run >= 6 * period and run * 5 >= n * 4:
+                return True
+    return False
+
+
 def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
     import soundfile as sf
     stop = StopCheck(deadline_s, cancel)
     segments = []
     total = 0
     capped = False
+    repeated = False
     # One Whisper decode per window. Leave space for the 223-token initial
     # prompt and control tokens in the 448-token decoder context.
     with sf.SoundFile(path) as audio:
@@ -40,6 +58,7 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
                 temperature=0.0, beam_size=1, without_timestamps=True,
                 condition_on_previous_text=False,
             )
+            first = len(segments)
             window_tokens = 0
             for segment in stream:
                 n = len(segment.tokens)
@@ -60,6 +79,11 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
                                      "text": segment.text})
                 if stop() or window_tokens >= limit:
                     break
+            window = "".join(s["text"] for s in segments[first:])
+            repeated |= _repetition(window, len(samples) / audio.samplerate)
             stop()
-    reason = stop.reason or ("max_tokens" if capped or total >= max_tokens else "eos")
+    reason = "repetition" if repeated else "eos"
+    if capped or total >= max_tokens:
+        reason = "max_tokens"
+    reason = stop.reason or reason
     return Transcript("".join(s["text"] for s in segments), segments, total, reason)

@@ -205,47 +205,40 @@ fn rms(frame: &[f32]) -> f32 {
 const IDLE_LIMIT: usize = 16000;
 const FRAME: usize = 512;
 
-// The retained pre-roll alone is not evidence of noise. Require at least
-// two seconds of matching uncorrelated frames, including the history
-// trimmed from the buffer. A voiced frame, device change or cut resets it.
-#[derive(Default)]
-struct NoiseHistory {
-    level: f32,
-    samples: usize,
+fn uncorrelated(frame: &[f32], level: f32) -> bool {
+    let lag = frame.windows(2).map(|pair| pair[0] * pair[1]).sum::<f32>();
+    lag.abs() < 0.30 * frame.len() as f32 * level * level
 }
-impl NoiseHistory {
-    fn matches(frame: &[f32], level: f32, baseline: f32) -> bool {
-        level > 0.
-            && (level - baseline).abs() <= baseline * 0.20
-            && Self::uncorrelated(frame, level)
+
+// Only unconfirmed manual tails reach this check. Inspect the actual
+// retained samples, so a partial final frame and trailing digital silence
+// cannot erase evidence of steady noise. A single voiced frame vetoes it.
+fn stationary_noise(data: &[f32]) -> bool {
+    let Some(first) = data.iter().position(|&v| v != 0.) else {
+        return true;
+    };
+    let last = data.iter().rposition(|&v| v != 0.).unwrap();
+    let sound = &data[first..=last];
+    let baseline = rms(sound);
+    let steady = |frame: &[f32]| {
+        let level = rms(frame);
+        (level - baseline).abs() <= 0.20 * baseline && uncorrelated(frame, level)
+    };
+    if sound.len() < 2 * FRAME {
+        // Manual stop accepts as few as 501 samples. Compare two halves
+        // when two full frames aren't available, excluding tiny impulses.
+        let (a, b) = sound.split_at(sound.len() / 2);
+        return a.len() >= 192 && steady(a) && steady(b);
     }
-    fn uncorrelated(frame: &[f32], level: f32) -> bool {
-        let lag = frame.windows(2).map(|pair| pair[0] * pair[1]).sum::<f32>();
-        lag.abs() < 0.30 * frame.len() as f32 * level * level
-    }
-    fn observe(&mut self, level: f32, broadband: bool, speech: bool) {
-        if speech || !broadband {
-            *self = Self::default();
-        } else {
-            if (level - self.level).abs() > self.level * 0.20 {
-                self.level = level;
-                self.samples = 0;
-            }
-            self.samples = self.samples.saturating_add(FRAME);
-        }
-    }
-    fn noise_tail(&self, data: &[f32]) -> bool {
-        self.samples >= 32000
-            // Only complete frames are subject to idle trimming. finish() can
-            // append up to FRAME - 1 samples, also after a stream reset.
-            && data.len() < IDLE_LIMIT + FRAME
-            && data
-                .last_chunk::<FRAME>()
-                .is_some_and(|f| Self::matches(f, rms(f), self.level))
-    }
+    // Overlap the last complete window instead of judging a few samples.
+    sound
+        .as_chunks::<FRAME>()
+        .0
+        .iter()
+        .chain(sound.last_chunk::<FRAME>())
+        .all(|frame| steady(frame))
 }
 pub struct Pipeline {
-    noise: NoiseHistory,
     settings: Settings,
     model: Option<Box<dyn Probability>>,
     speech: Activity,
@@ -265,7 +258,6 @@ impl Pipeline {
             None
         };
         Self {
-            noise: NoiseHistory::default(),
             settings,
             model,
             speech: Activity::default(),
@@ -303,7 +295,6 @@ impl Pipeline {
         }
     }
     pub fn reset_stream(&mut self) {
-        self.noise = NoiseHistory::default();
         self.buffer.append(&mut self.pending);
         self.speech.smooth = None;
         if self.speech.voiced == 0 {
@@ -324,7 +315,7 @@ impl Pipeline {
             }
             let frame: &[f32; FRAME] = self.pending.as_slice().try_into().unwrap();
             let level = rms(frame);
-            let broadband = NoiseHistory::uncorrelated(frame, level);
+            let broadband = uncorrelated(frame, level);
             self.energy.step(level, self.settings.mode, broadband);
             if let Some(model) = self.model.as_mut() {
                 let start = Instant::now();
@@ -339,8 +330,6 @@ impl Pipeline {
                     self.model = None
                 }
             }
-            self.noise
-                .observe(level, broadband, self.energy.active || self.speech.run > 0);
             self.buffer.extend_from_slice(frame);
             self.pending.clear();
             let commit = if self.model.is_some() {
@@ -399,7 +388,7 @@ impl Pipeline {
                 .chunks(512)
                 .filter(|c| {
                     let level = rms(c);
-                    level >= self.energy.onset() && !NoiseHistory::uncorrelated(c, level)
+                    level >= self.energy.onset() && !uncorrelated(c, level)
                 })
                 .map(<[f32]>::len)
                 .sum::<usize>();
@@ -453,11 +442,10 @@ impl Pipeline {
         (manual || confirmed)
             && data.len() > min
             && rms(data) > threshold
-            && (confirmed || !self.noise.noise_tail(data))
+            && (confirmed || !stationary_noise(data))
     }
     fn flush(&mut self, manual: bool) -> Option<Vec<f32>> {
         let accept = self.accepts(&self.buffer, manual);
-        self.noise = NoiseHistory::default();
         self.speech = Activity {
             smooth: self.speech.smooth,
             ..Activity::default()

@@ -263,6 +263,37 @@ fn energy_preserves_full_low_gain_mandarin_and_rejects_white_noise() {
     }
 }
 
+#[test]
+fn short_white_noise_and_noise_before_silence_stay_local() {
+    let mut state = 17_u32;
+    let mut random = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (f64::from(state) + 1.) / 4294967296.
+    };
+    let gaussian: Vec<_> = (0..80000)
+        .map(|_| ((-2. * random().ln()).sqrt() * (std::f64::consts::TAU * random()).cos()) as f32)
+        .collect();
+    for level in [0.005, 0.006, 0.008] {
+        let noise: Vec<_> = gaussian
+            .iter()
+            .map(|s| (s * level * 32768.).round() / 32768.)
+            .collect();
+        for len in [
+            501, 512, 1023, 1024, 1600, 2048, 4096, 16000, 24000, 31744, 32000, 32512, 80000,
+        ] {
+            for silence in [0, 1, 511, 1024] {
+                let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+                assert!(p.push(&noise[..len]).is_empty());
+                assert!(p.push(&vec![0.; silence]).is_empty());
+                assert!(
+                    p.finish().is_none(),
+                    "rms={level} samples={len} silence={silence}"
+                );
+            }
+        }
+    }
+}
+
 fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),

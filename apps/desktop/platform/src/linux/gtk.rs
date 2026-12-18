@@ -125,7 +125,8 @@ Gtk.main()
             assert_eq!(lines.next().unwrap()?, "queued");
             let queued = Instant::now();
             if monitor {
-                assert_eq!(arboard::Clipboard::new()?.get_text()?, text);
+                // This monitor is a different PID from the GTK target.
+                assert!(arboard::Clipboard::new()?.get_text().is_err());
             }
             if let Some(key) = key {
                 std::thread::sleep(Duration::from_millis(100).saturating_sub(queued.elapsed()));

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use lingnan_core::{
     asr::{Asr, Failure, Source},
     config::{Config, Mode, Settings},
-    insertion::{Attempt, Bound, Card, Cards, Reason, Transcript},
+    insertion::{Attempt, Bound, Card, CardScope, Cards, Reason, Transcript},
     session::{Job, Key, Ordered, Phase, Session},
 };
 use lingnan_platform::{
@@ -321,6 +321,13 @@ impl SessionCard {
             self.pending_focus = target.ok().map(|t| t.focus);
         }
     }
+    fn segment(&mut self, session: u64, text: &str, mut card: Option<Card>) -> Option<Card> {
+        self.record(text, card.as_ref());
+        if let Some(item) = &mut card {
+            item.scope = CardScope::Segment(session);
+        }
+        card
+    }
     fn record(&mut self, text: &str, card: Option<&Card>) {
         self.text.push_str(text);
         if let Some(card) = card {
@@ -337,7 +344,7 @@ impl SessionCard {
             self.inserted = true
         }
     }
-    fn finish(mut self) -> Option<Card> {
+    fn finish(mut self, session: u64) -> Option<Card> {
         if !self.waiting.is_empty() {
             self.reason = Some(Reason::Incomplete);
             for text in self.waiting.into_values() {
@@ -345,6 +352,7 @@ impl SessionCard {
             }
         }
         Some(Card {
+            scope: CardScope::Session(session),
             text: self.text,
             reason: self.reason?,
             possible_prefix: self.uncertain || self.inserted,
@@ -388,7 +396,7 @@ fn finalize_at(
     failed: bool,
     desktop: &impl Desktop,
     copy: impl FnOnce(&str) -> bool,
-    now: impl Fn() -> Instant,
+    now: impl Fn() -> Instant + Sync,
 ) -> Option<Completion> {
     if !fence.valid(id) {
         return None;
@@ -400,7 +408,7 @@ fn finalize_at(
     };
     // Enter and clipboard share a commit. Native guarded() invokes this
     // after its own checks, immediately before submitting Enter.
-    let decision = std::cell::OnceCell::new();
+    let decision = std::sync::OnceLock::new();
     let commit = || *decision.get_or_init(|| fence.commit(id));
     // A pending stop query is Unknown. Missing/failed snapshots never
     // authorize Enter or a clipboard write, even if ASR returned no tail.
@@ -508,7 +516,7 @@ pub async fn run(
         && !ui.stdout
         && !ui.fence.quitting()
         && (ui.fence.valid(id) || ui.fence.fault(id).is_some() || rx.is_closed())
-        && let Some(mut card) = recovery.finish()
+        && let Some(mut card) = recovery.finish(id)
     {
         card.reason = Reason::Incomplete;
         ui.add_card(card, false);
@@ -833,41 +841,32 @@ async fn run_inner(
                 recovery.waiting.remove(&recovery.next);
                 recovery.next += 1;
             }
-            let text = match result {
-                Ok(text) => text,
+            let (text, incomplete) = match result {
+                Ok(text) => (text, false),
                 Err(e) => {
                     failed = true;
                     eprintln!("有段落转写不完整\r");
-                    if let Failure::Incomplete(text) = e
-                        && !text.is_empty()
-                    {
-                        let card = Card {
-                            text,
-                            reason: Reason::Incomplete,
-                            possible_prefix: false,
-                        };
-                        if !ui.stdout {
-                            recovery.record(&card.text, Some(&card));
-                            if !cfg!(target_os = "linux") && !transcript.late {
-                                ui.add_card(card, false)
-                            }
-                        }
-                    }
-                    continue;
+                    let Failure::Incomplete(text) = e else {
+                        continue;
+                    };
+                    (text, true)
                 }
             };
             if text.is_empty() {
                 continue;
             }
             if ui.stdout {
-                output.push_str(&text);
+                if !incomplete {
+                    output.push_str(&text);
+                }
                 continue;
             }
             let expired = fence
                 .stop(id)
-                .is_some_and(|(_, at)| at.elapsed() >= AUTO_INSERT_WINDOW);
-            let card = if expired || target == Err(Reason::Late) {
-                transcript.record(&text, Err(Reason::Late))
+                .is_some_and(|(_, at)| at.elapsed() >= AUTO_INSERT_WINDOW)
+                || target == Err(Reason::Late);
+            let card = if expired || incomplete {
+                transcript.record_draft(&text, expired, incomplete)
             } else if recovery.blocked(target) {
                 transcript.record(&text, Err(Reason::Unsupported))
             } else {
@@ -875,8 +874,7 @@ async fn run_inner(
                 recovery.observe_attempt(target, &attempt);
                 transcript.record_attempt(&text, attempt)
             };
-            recovery.record(&text, card.as_ref());
-            if let Some(card) = card {
+            if let Some(card) = recovery.segment(id, &text, card) {
                 failed |= card.possible_prefix;
                 if cfg!(target_os = "linux") || transcript.late {
                     continue;
@@ -909,7 +907,7 @@ async fn run_inner(
     }) {
         eprintln!("【{status}】\r");
         if (cfg!(target_os = "linux") || transcript.late)
-            && let Some(card) = std::mem::take(recovery).finish()
+            && let Some(card) = std::mem::take(recovery).finish(id)
         {
             ui.add_card(card, copied);
         }
@@ -948,7 +946,7 @@ mod tests {
             ..SAFE
         })));
         assert!(!SessionCard::default().blocked(Ok(SAFE)));
-        let card = session.finish().unwrap();
+        let card = session.finish(1).unwrap();
         assert!(card.possible_prefix && card.text == "未确认");
         assert!(transcript.clipboard(true, false).is_none());
     }
@@ -997,7 +995,7 @@ mod tests {
                 .unwrap();
                 let allowed = enabled && reason == Reason::Unsupported;
                 assert_eq!(result.copied, allowed);
-                let card = recovery.finish().unwrap();
+                let card = recovery.finish(1).unwrap();
                 assert_eq!(card.text, "第一段，第二段。");
                 assert_eq!(card.possible_prefix, reason == Reason::Partial);
                 if allowed {
@@ -1009,12 +1007,59 @@ mod tests {
         }
     }
     #[test]
+    fn windows_session_recovery_replaces_segments_in_view_and_history() {
+        for abort in [false, true] {
+            let mut cards = Cards::default();
+            let mut t = Transcript::default();
+            let mut recovery = SessionCard::default();
+            let mut old = t.record("上次", Err(Reason::Changed)).unwrap();
+            old.scope = CardScope::Segment(1);
+            cards.add(old, 0);
+            let first = t.record("甲", Err(Reason::Changed));
+            cards.add(recovery.segment(2, "甲", first).unwrap(), 1);
+            if abort {
+                // Capture failed while a later result waited for a missing segment.
+                recovery.waiting.insert(2, "乙".into());
+            } else {
+                let last = t.record_draft("乙", true, false);
+                recovery.segment(2, "乙", last);
+                assert!(t.late);
+            }
+            let full = recovery.finish(2).unwrap();
+            if abort {
+                assert_eq!(full.reason, Reason::Incomplete);
+            }
+            cards.add(full, 2);
+            assert_eq!(cards.combined(), "上次甲乙");
+            cards.batch.clear();
+            cards.reopen(3);
+            assert_eq!(cards.combined(), "上次甲乙");
+            assert_eq!(cards.batch.len(), 2);
+        }
+    }
+
+    #[test]
+    fn windows_late_incomplete_tail_includes_successful_prefix_once() {
+        let mut t = Transcript::default();
+        let mut recovery = SessionCard::default();
+        let first = t.record("甲", Ok(SAFE));
+        assert!(recovery.segment(1, "甲", first).is_none());
+        let last = t.record_draft("乙", true, true);
+        recovery.segment(1, "乙", last);
+        assert!(t.late && t.clipboard(true, false).is_none());
+        let full = recovery.finish(1).unwrap();
+        assert_eq!(full.reason, Reason::Incomplete);
+        assert!(full.possible_prefix);
+        assert_eq!(full.text, "甲乙");
+    }
+
+    #[test]
     fn preserve_out_of_order_results_when_an_earlier_segment_is_lost() {
         let mut card = SessionCard::default();
         card.record("甲", None);
         card.waiting.insert(3, "丁".into());
         card.waiting.insert(2, "丙".into());
-        let card = card.finish().unwrap();
+        let card = card.finish(1).unwrap();
         assert_eq!(card.text, "甲丙丁");
         assert_eq!(card.reason, Reason::Incomplete);
         assert!(card.possible_prefix);
@@ -1023,18 +1068,19 @@ mod tests {
     fn silent_delivery_and_mixed_session_recovery() {
         let mut recovery = SessionCard::default();
         recovery.record("成功", None);
-        assert!(recovery.finish().is_none());
+        assert!(recovery.finish(1).is_none());
         let mut recovery = SessionCard::default();
         recovery.record("成功", None);
         recovery.record(
             "后段",
             Some(&Card {
+                scope: CardScope::Segment(1),
                 text: "后段".into(),
                 reason: Reason::Changed,
                 possible_prefix: false,
             }),
         );
-        let card = recovery.finish().unwrap();
+        let card = recovery.finish(1).unwrap();
         assert!(card.possible_prefix);
         assert_eq!(card.text, "成功后段");
     }
@@ -1062,14 +1108,15 @@ mod tests {
     };
     #[derive(Default)]
     struct TimedDesktop {
-        elapsed_ms: std::cell::Cell<u64>,
+        elapsed_ms: std::sync::atomic::AtomicU64,
         enters: std::cell::Cell<u32>,
         delay_ms: u64,
         changed: bool,
     }
     impl Desktop for TimedDesktop {
         fn target(&self) -> Bound {
-            self.elapsed_ms.set(self.elapsed_ms.get() + self.delay_ms);
+            self.elapsed_ms
+                .fetch_add(self.delay_ms, std::sync::atomic::Ordering::Relaxed);
             Ok(if self.changed {
                 Target { focus: 4, ..SAFE }
             } else {
@@ -1110,7 +1157,9 @@ mod tests {
                 changed,
                 ..Default::default()
             };
-            desktop.elapsed_ms.set(start_ms);
+            desktop
+                .elapsed_ms
+                .store(start_ms, std::sync::atomic::Ordering::Relaxed);
             let result = finalize_at(
                 (1, &fence),
                 &settings,
@@ -1118,11 +1167,22 @@ mod tests {
                 false,
                 &desktop,
                 |_| panic!("unexpected copy"),
-                || at + Duration::from_millis(desktop.elapsed_ms.get()),
+                || {
+                    at + Duration::from_millis(
+                        desktop
+                            .elapsed_ms
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    )
+                },
             )
             .unwrap();
             assert_eq!(desktop.enters.get(), u32::from(sent));
-            assert_eq!(desktop.elapsed_ms.get(), start_ms + delay_ms);
+            assert_eq!(
+                desktop
+                    .elapsed_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                start_ms + delay_ms
+            );
             let expected = if sent {
                 "已插入 5 字并发送"
             } else {
@@ -1373,7 +1433,12 @@ mod tests {
             fn enter(&self, _: Bound) -> Bound {
                 panic!("unexpected enter")
             }
-            fn guarded(&self, _: Bound, _: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+            fn guarded(
+                &self,
+                _: Bound,
+                _: Option<&str>,
+                valid: &(dyn Fn() -> bool + Sync),
+            ) -> Bound {
                 self.0.emit(Event::Cancel);
                 assert!(!valid());
                 Err(Reason::Unknown)
@@ -1422,7 +1487,7 @@ mod tests {
             fn enter(&self, _: Bound) -> Bound {
                 panic!("send")
             }
-            fn deliver(&self, _: Bound, _: &str, valid: &dyn Fn() -> bool) -> Attempt {
+            fn deliver(&self, _: Bound, _: &str, valid: &(dyn Fn() -> bool + Sync)) -> Attempt {
                 if let Some(reply) = &self.1 {
                     std::thread::sleep(Duration::from_millis(2100));
                     reply.send(valid()).unwrap();

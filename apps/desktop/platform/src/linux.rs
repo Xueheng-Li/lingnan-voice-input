@@ -48,14 +48,14 @@ impl Desktop for Native {
     fn insert(&self, b: Bound, text: &str) -> Bound {
         self.deliver(b, text, &|| true).result
     }
-    fn deliver(&self, b: Bound, text: &str, valid: &dyn Fn() -> bool) -> Attempt {
+    fn deliver(&self, b: Bound, text: &str, valid: &(dyn Fn() -> bool + Sync)) -> Attempt {
         let mut dispatched = false;
         let result = (|| {
             let target = check(b, self.target())?;
             if target.window == 0 {
                 return Err(Reason::Unsupported);
             }
-            let current = || valid() && self.target() == b;
+            let current = || valid() && self.target() == b && valid();
             let transfer = clipboard::Transfer::new(target.pid);
             let receipt = focus::arm(target.focus, text, transfer.clone())?;
             let result = clipboard::transaction(
@@ -80,7 +80,7 @@ impl Desktop for Native {
         })();
         Attempt { dispatched, result }
     }
-    fn guarded(&self, b: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+    fn guarded(&self, b: Bound, text: Option<&str>, valid: &(dyn Fn() -> bool + Sync)) -> Bound {
         match text {
             Some(t) => self.deliver(b, t, valid).result,
             None => self.enter(b),
@@ -510,8 +510,7 @@ fn paste_on_isolated_display() -> Result<()> {
                         if concurrent {
                             clipboard.set_text("用户复制")?;
                         } else {
-                            // A background client read the text first. Only the
-                            // later target acknowledgement permits restoration.
+                            // A read by the bound process still needs acknowledgement.
                             std::thread::sleep(Duration::from_millis(500));
                             assert_eq!(clipboard.get_text()?, "新文字");
                         }

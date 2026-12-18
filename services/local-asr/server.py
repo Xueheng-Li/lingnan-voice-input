@@ -709,7 +709,7 @@ async def transcribe(
     as the Qwen3-ASR *system prompt* to bias recognition toward proper nouns.
     Backward compatible: when both are absent, behaves exactly as before.
 
-    Extra response fields (additive): `stopped` (eos / max_tokens / deadline /
+    Extra response fields (additive): `stopped` (eos / max_tokens / repetition / deadline /
     cancelled), `generation_tokens`, `max_tokens`.
     """
     global _busy, _queued
