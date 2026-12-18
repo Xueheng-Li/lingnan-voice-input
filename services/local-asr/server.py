@@ -720,12 +720,16 @@ async def transcribe(
             return JSONResponse(status_code=413, content=too_long)
 
     suffix = os.path.splitext(file.filename or "audio.wav")[1] or ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(audio_bytes)
-        tmp_path = tmp.name
-
+    tmp_path = None
     acquired = False
     try:
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+                tmp_path = tmp.name
+                tmp.write(audio_bytes)
+        except OSError:
+            return JSONResponse(status_code=503, content={"error": "audio storage unavailable"})
+
         current_model = model
         if current_model is None:
             return JSONResponse(
@@ -807,7 +811,8 @@ async def transcribe(
     finally:
         if acquired:
             inference_semaphore.release()
-        os.unlink(tmp_path)
+        if tmp_path is not None:
+            os.unlink(tmp_path)
 
     return {"text": text.strip(), "segments": segments, "stopped": result.stopped,
             "generation_tokens": int(result.generation_tokens), "max_tokens": mt}

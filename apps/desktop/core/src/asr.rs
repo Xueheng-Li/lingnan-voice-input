@@ -12,15 +12,25 @@ pub struct Asr {
     client: Client,
     base: Url,
     token: Option<String>,
+    model: String,
+    context: bool,
 }
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Automatic,
+    Manual,
+    Retry,
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub enum Failure {
     Network,
     Status(u16),
     Invalid,
+    Incomplete(String),
 }
 impl Failure {
-    pub fn retryable(self) -> bool {
+    pub fn retryable(&self) -> bool {
         matches!(
             self,
             Self::Network | Self::Status(408 | 429 | 500 | 502 | 503 | 504)
@@ -66,7 +76,17 @@ impl Asr {
             client,
             base,
             token,
+            model: "Qwen3-ASR-1.7B".into(),
+            context: local,
         })
+    }
+    pub fn configured(mut self, model: &str, extension: Option<bool>) -> Result<Self> {
+        ensure!(!model.trim().is_empty(), "需要模型名");
+        self.model = model.trim().into();
+        if let Some(flag) = extension {
+            self.context = flag
+        }
+        Ok(self)
     }
     async fn request(
         &self,
@@ -76,11 +96,18 @@ impl Asr {
         if let Some(key) = &self.token {
             req = req.bearer_auth(key)
         }
-        let response = req.timeout(Duration::from_secs(timeout)).send().await?;
+        let mut response = req.timeout(Duration::from_secs(timeout)).send().await?;
         if response.status() != 200 {
             return Err(Failure::Status(response.status().as_u16()));
         }
-        response.json().await.map_err(Into::into)
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if data.len() + chunk.len() > 1024 * 1024 {
+                return Err(Failure::Invalid);
+            }
+            data.extend_from_slice(&chunk)
+        }
+        serde_json::from_slice(&data).map_err(|_| Failure::Invalid)
     }
     pub async fn models(&self) -> Result<String, Failure> {
         let req = self.client.get(self.base.join("models").unwrap());
@@ -100,29 +127,41 @@ impl Asr {
             .mime_str("audio/wav")?;
         let mut form = Form::new()
             .part("file", file)
-            .text("model", "Qwen3-ASR-1.7B");
+            .text("model", self.model.clone());
         if let Some(value) = bias(context, None) {
-            form = form
-                .text("context", value.to_owned())
-                .text("prompt", value.to_owned());
+            if self.context {
+                form = form.text("context", value.to_owned());
+            }
+            form = form.text("prompt", value.to_owned());
         }
         let req = self
             .client
             .post(self.base.join("audio/transcriptions").unwrap())
             .multipart(form);
-        self.request(req, timeout).await?["text"]
+        Self::parse(self.request(req, timeout).await?)
+    }
+    fn parse(response: Value) -> Result<String, Failure> {
+        let text = response["text"]
             .as_str()
-            .map(|s| s.trim().to_owned())
-            .ok_or(Failure::Invalid)
+            .ok_or(Failure::Invalid)?
+            .trim()
+            .to_owned();
+        if let Some(reason) = response.get("stopped")
+            && reason != "eos"
+        {
+            return Err(Failure::Incomplete(text));
+        }
+        Ok(text)
     }
     pub async fn transcribe(
         &self,
         audio: &[u8],
         context: Option<&str>,
         mode: Mode,
-        retry: bool,
+        source: Source,
     ) -> Result<String, Failure> {
-        let seconds = if retry {
+        let bounded = source != Source::Automatic || mode == Mode::Hybrid;
+        let seconds = if bounded {
             10
         } else {
             match mode {
@@ -133,14 +172,14 @@ impl Asr {
         };
         let work = async {
             match self.once(audio, context, seconds).await {
-                Err(e) if e.retryable() => {
+                Err(e) if source != Source::Manual && e.retryable() => {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     self.once(audio, context, seconds).await
                 }
                 result => result,
             }
         };
-        if retry || mode == Mode::Hybrid {
+        if bounded {
             tokio::time::timeout(Duration::from_secs(12), work)
                 .await
                 .unwrap_or(Err(Failure::Network))
@@ -157,6 +196,25 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+    #[test]
+    fn stop_reason_and_endpoint_profiles() {
+        for reason in ["cancelled", "deadline", "max_tokens", "unknown"] {
+            assert_eq!(
+                Asr::parse(serde_json::json!({"text":"draft","stopped":reason})),
+                Err(Failure::Incomplete("draft".into()))
+            )
+        }
+        let a = Asr::new("https://example.com", None)
+            .unwrap()
+            .configured("remote", None)
+            .unwrap();
+        let b = Asr::new("https://backup.example.com", None)
+            .unwrap()
+            .configured("backup", Some(true))
+            .unwrap();
+        assert!(!a.context && b.context);
+        assert_ne!(a.model, b.model)
+    }
     #[test]
     fn hotword_priority_and_privacy() {
         assert_eq!(bias(Some(" context "), Some("prompt")), Some("context"));
@@ -179,6 +237,8 @@ mod tests {
                 (503, "{}"),
                 (200, r#"{"text":" hi "}"#),
                 (401, "{}"),
+                (200, r#"{"text":"remote"}"#),
+                (500, "{}"),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut data = vec![];
@@ -209,10 +269,15 @@ mod tests {
                                     payload
                                         .contains(&format!("name=\"{field}\"\r\n\r\nClaude Code")),
                                     status != 401
+                                        && (field == "prompt" || !body.contains("remote"))
                                 )
                             }
                             assert!(
-                                payload.contains("Qwen3-ASR-1.7B") && payload.contains("audio/wav")
+                                payload.contains(if body.contains("remote") {
+                                    "remote-model"
+                                } else {
+                                    "Qwen3-ASR-1.7B"
+                                }) && payload.contains("audio/wav")
                             )
                         }
                         break;
@@ -223,14 +288,43 @@ mod tests {
         });
         assert_eq!(api.models().await.unwrap(), "test");
         assert_eq!(
-            api.transcribe(b"audio", Some("Claude Code"), Mode::Realtime, false)
-                .await
-                .unwrap(),
+            api.transcribe(
+                b"audio",
+                Some("Claude Code"),
+                Mode::Realtime,
+                Source::Automatic
+            )
+            .await
+            .unwrap(),
             "hi"
         );
         assert_eq!(
-            api.transcribe(b"audio", None, Mode::Standard, false).await,
+            api.transcribe(b"audio", None, Mode::Standard, Source::Automatic)
+                .await,
             Err(Failure::Status(401))
+        );
+        let remote = api.clone().configured("remote-model", Some(false)).unwrap();
+        assert_eq!(
+            remote
+                .transcribe(
+                    b"audio",
+                    Some("Claude Code"),
+                    Mode::Standard,
+                    Source::Manual
+                )
+                .await
+                .unwrap(),
+            "remote"
+        );
+        assert_eq!(
+            api.transcribe(
+                b"audio",
+                Some("Claude Code"),
+                Mode::Standard,
+                Source::Manual
+            )
+            .await,
+            Err(Failure::Status(500))
         );
         server.join().unwrap()
     }

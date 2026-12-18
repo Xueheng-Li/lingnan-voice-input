@@ -146,3 +146,27 @@ fn confirmed_weak_segments_and_mode_specific_silence() {
         }
     }
 }
+
+#[test]
+fn long_idle_and_transport_budget() {
+    let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+    p.push(&[0.1; 1024]);
+    for _ in 0..301 {
+        assert!(p.push(&[0.; 16000]).is_empty())
+    }
+    p.push(&[0.04; 16000]);
+    let chunks = p.push(&[0.; 32000]);
+    assert_eq!(chunks.len(), 1);
+    assert!(chunks[0].len() <= 64000);
+    let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+    let mut parts = vec![];
+    for _ in 0..300 {
+        parts.extend(p.push(&[0.1; 16000]))
+    }
+    assert!(parts.is_empty() && p.nearing_limit());
+    parts.extend(p.push(&[0.1; 16000]));
+    parts.extend(p.finish());
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|c| c.len() <= 300 * 16000));
+    assert_eq!(parts.concat(), vec![0.1; 301 * 16000]);
+}

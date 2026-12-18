@@ -78,7 +78,7 @@ fn foreground() -> Bound {
             || thread == 0
             || GetGUIThreadInfo(thread, &mut gui) == 0
             || gui.hwndActive != window
-            || gui.flags != 0
+            || !crate::desktop::safe_gui_flags(gui.flags)
         {
             return Err(Reason::Unknown);
         }
@@ -135,7 +135,7 @@ fn foreground() -> Bound {
             || GetGUIThreadInfo(thread, &mut gui) == 0
             || gui.hwndFocus != focus
             || gui.hwndActive != window
-            || gui.flags != 0
+            || !crate::desktop::safe_gui_flags(gui.flags)
         {
             return Err(Reason::Unknown);
         }
@@ -146,7 +146,60 @@ fn foreground() -> Bound {
         })
     }
 }
-fn send(bound: Bound, text: Option<&str>) -> Bound {
+fn query(target: Target, message: u32, w: usize, l: isize) -> Result<usize, Reason> {
+    let mut result = 0;
+    // SAFETY: only standard system-marshalled messages below WM_USER are
+    // used. The WM_GETTEXT destination is live for the synchronous call.
+    if unsafe {
+        SendMessageTimeoutW(
+            target.focus as HWND,
+            message,
+            w,
+            l,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            75,
+            &mut result,
+        )
+    } == 0
+    {
+        return Err(Reason::Unknown);
+    }
+    Ok(result)
+}
+fn read_edit(target: Target) -> Result<Vec<u16>, Reason> {
+    check(Ok(target), foreground())?;
+    let n = query(target, WM_GETTEXTLENGTH, 0, 0)?;
+    if n >= 65535 {
+        return Err(Reason::Unsupported);
+    }
+    let mut units = vec![0u16; n + 2];
+    if query(target, WM_GETTEXT, units.len(), units.as_mut_ptr() as isize)? != n {
+        return Err(Reason::Unknown);
+    }
+    units.truncate(n);
+    Ok(units)
+}
+fn send(bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+    let target = check(bound, foreground())?;
+    let expected = if let Some(text) = text {
+        let before = read_edit(target)?;
+        let range = query(target, 0x00b0, 0, 0)?; // EM_GETSEL
+        let limit = query(target, 0x00d5, 0, 0)?; // EM_GETLIMITTEXT
+        let expected = crate::desktop::expected_edit(
+            before.clone(),
+            range & 65535,
+            (range >> 16) & 65535,
+            limit,
+            text,
+        )
+        .ok_or(Reason::Unsupported)?;
+        if expected == before {
+            return Err(Reason::Unsupported);
+        }
+        Some(expected)
+    } else {
+        None
+    };
     let mut events = vec![];
     for code in text.unwrap_or("\r").encode_utf16() {
         for up in [0, KEYEVENTF_KEYUP] {
@@ -177,6 +230,9 @@ fn send(bound: Bound, text: Option<&str>) -> Bound {
         {
             return Err(Reason::Unsupported);
         }
+        if !valid() {
+            return Err(Reason::Unknown);
+        }
         let n = SendInput(
             events.len() as u32,
             events.as_ptr(),
@@ -189,17 +245,35 @@ fn send(bound: Bound, text: Option<&str>) -> Bound {
             return Err(Reason::Partial);
         }
     }
+    if let Some(expected) = expected {
+        for _ in 0..5 {
+            if !valid() {
+                return Err(Reason::Partial);
+            }
+            std::thread::sleep(Duration::from_millis(12));
+            match read_edit(target) {
+                Ok(actual) if actual == expected => return check(Ok(target), foreground()),
+                Err(Reason::Secure | Reason::Unknown) => return Err(Reason::Unknown),
+                Err(_) => break,
+                _ => (),
+            }
+        }
+        return Err(Reason::Partial);
+    }
     Ok(target)
 }
 impl Desktop for Native {
+    fn guarded(&self, bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+        send(bound, text, valid)
+    }
     fn target(&self) -> Bound {
         foreground()
     }
     fn insert(&self, bound: Bound, text: &str) -> Bound {
-        send(bound, Some(text))
+        send(bound, Some(text), &|| true)
     }
     fn enter(&self, bound: Bound) -> Bound {
-        send(bound, None)
+        send(bound, None, &|| true)
     }
 }
 pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
@@ -236,19 +310,33 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         {
             *v = c
         }
-        if hwnd.is_null() || Shell_NotifyIconW(NIM_ADD, &icon) == 0 {
+        let tray = !hwnd.is_null() && Shell_NotifyIconW(NIM_ADD, &icon) != 0;
+        if !tray {
             eprintln!("托盘不可用")
         }
-        if RegisterHotKey(
+        let hotkey = RegisterHotKey(
             null_mut(),
             1,
             MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
             key as u32,
-        ) == 0
-        {
+        ) != 0;
+        if !hotkey {
             eprintln!("热键冲突，请重绑或使用托盘")
         }
-        while !tx.is_closed() {
+        let mut escape = false;
+        let mut epoch = None;
+        while !tx.is_closed() && (tray || hotkey) {
+            let active = tx.active();
+            if active.is_some() && active != epoch && !escape {
+                escape = RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_ESCAPE.into()) != 0;
+                if !escape {
+                    eprintln!("Esc 注册失败，请使用托盘取消")
+                }
+            } else if active.is_none() && escape {
+                UnregisterHotKey(null_mut(), 2);
+                escape = false
+            }
+            epoch = active;
             if status.has_changed().unwrap_or(false) {
                 let text = format!(
                     "Voice2Text · {}\n左键听写，右键取消，中键复制最近未插入文字",
@@ -263,6 +351,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let event = match msg.message {
+                    WM_HOTKEY if msg.wParam == 2 => Some(Event::Cancel),
                     WM_HOTKEY if msg.wParam == 1 => Some(Event::Toggle),
                     WM_APP if msg.hwnd == hwnd => match msg.lParam as u32 {
                         WM_LBUTTONUP => Some(Event::Toggle),
@@ -277,10 +366,13 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
                     }
                 };
                 if let Some(e) = event {
-                    let _ = tx.try_send(e);
+                    tx.emit(e);
                 }
             }
             std::thread::sleep(Duration::from_millis(20))
+        }
+        if escape {
+            UnregisterHotKey(null_mut(), 2);
         }
         UnregisterHotKey(null_mut(), 1);
         Shell_NotifyIconW(NIM_DELETE, &icon);

@@ -52,7 +52,7 @@ async fn portal(tx: Events, key: char) -> Result<()> {
             event = down.next() => {
                 let event = event.context("热键不可用")?;
                 if handle == event.session_handle().as_str() && event.shortcut_id() == "toggle" {
-                    tx.send(Event::Toggle).await?
+                    tx.emit(Event::Toggle)
                 }
             },
             event = up.next() => { event.context("热键不可用")?; }
@@ -92,10 +92,33 @@ fn x11(tx: Events, key: char) -> Result<()> {
         .check()?
     }
     let mut last = None;
+    let esc = code(&c, 0xff1b)?;
+    let mut listening = false;
     while !tx.is_closed() {
+        if tx.active().is_some() != listening {
+            listening = !listening;
+            if listening {
+                if c.grab_key(
+                    false,
+                    root,
+                    ModMask::default(),
+                    esc,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )?
+                .check()
+                .is_err()
+                {
+                    eprintln!("Esc 冲突，请通过托盘取消");
+                }
+            } else {
+                c.ungrab_key(esc, root, ModMask::default())?.check()?
+            }
+        }
         match c.poll_for_event()? {
+            Some(XEvent::KeyPress(e)) if e.detail == esc && listening => tx.emit(Event::Cancel),
             Some(XEvent::KeyPress(e)) if e.detail == key && last != Some(e.time) => {
-                tx.blocking_send(Event::Toggle)?
+                tx.emit(Event::Toggle)
             }
             Some(XEvent::KeyRelease(e)) if e.detail == key => last = Some(e.time),
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -126,6 +149,9 @@ pub fn simulate_paste(focus: u32) -> Result<()> {
 }
 struct Tray(Events, String);
 impl ksni::Tray for Tray {
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        false
+    }
     fn id(&self) -> String {
         "lingnan-voice-desktop".into()
     }
@@ -136,7 +162,7 @@ impl ksni::Tray for Tray {
         "audio-input-microphone".into()
     }
     fn activate(&mut self, _: i32, _: i32) {
-        let _ = self.0.try_send(Event::Toggle);
+        self.0.emit(Event::Toggle);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         let status = ksni::menu::StandardItem {
@@ -148,6 +174,7 @@ impl ksni::Tray for Tray {
         menu.extend(
             [
                 ("开始 / 停止听写", Event::Toggle),
+                ("本次请求 AI 润色（未配置时用原文）", Event::Polish),
                 ("取消", Event::Cancel),
                 ("复制最近未插入的文字", Event::Copy),
                 ("退出 Voice2Text", Event::Quit),
@@ -155,9 +182,10 @@ impl ksni::Tray for Tray {
             .into_iter()
             .map(|(label, event)| {
                 ksni::menu::StandardItem {
+                    enabled: !matches!(event, Event::Polish) || self.0.active().is_none(),
                     label: label.into(),
                     activate: Box::new(move |s: &mut Self| {
-                        let _ = s.0.try_send(event);
+                        s.0.emit(event);
                     }),
                     ..Default::default()
                 }
@@ -172,14 +200,16 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
     tokio::spawn(async move {
         let initial = status.borrow_and_update().clone();
         match Tray(tray.clone(), initial).spawn().await {
-            Ok(handle) => {
-                while status.changed().await.is_ok() {
-                    let latest = status.borrow_and_update().clone();
-                    if handle.update(move |t| t.1 = latest).await.is_none() {
-                        break;
-                    }
+            Ok(handle) => loop {
+                tokio::select! {
+                    changed=status.changed()=>if changed.is_err(){break},
+                    _=tokio::time::sleep(std::time::Duration::from_secs(1))=>if handle.is_closed(){break}else{continue}
                 }
-            }
+                let latest = status.borrow_and_update().clone();
+                if handle.update(move |t| t.1 = latest).await.is_none() {
+                    break;
+                }
+            },
             Err(_) => eprintln!("托盘不可用，请使用终端"),
         }
     });

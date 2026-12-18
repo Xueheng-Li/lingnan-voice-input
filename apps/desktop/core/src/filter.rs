@@ -108,12 +108,13 @@ pub fn clean(text: &str, terms: &str) -> String {
     if !trigger(&g) {
         return text.into();
     }
+    use unicode_normalization::UnicodeNormalization;
     let mut protected = vec![false; g.len()];
     for term in terms.lines() {
         let t: Vec<_> = term.graphemes(true).collect();
         if t.len() >= 2 && trigger(&t) {
             for (i, w) in g.windows(t.len()).enumerate() {
-                if w == t {
+                if w.iter().zip(&t).all(|(a, b)| a.nfc().eq(b.nfc())) {
                     protected[i..i + t.len()].fill(true)
                 }
             }
@@ -222,5 +223,12 @@ fn swift_examples() {
     ] {
         assert_eq!(clean(raw, "璐璐\n嗯"), want);
         assert_eq!(clean(want, "璐璐\n嗯"), want);
+    }
+}
+
+#[test]
+fn canonical_protection_preserves_input() {
+    for word in ["嗯e\u{301}", "嗯𠀀", "嗯漢\u{fe00}"] {
+        assert_eq!(clean(word, "嗯é\n嗯𠀀\n嗯漢\u{fe00}"), word)
     }
 }

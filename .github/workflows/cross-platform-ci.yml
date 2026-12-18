@@ -69,6 +69,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Check native Rust host
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          rustc -vV
+          case "$RUNNER_LABEL" in
+            ubuntu-latest) host=x86_64-unknown-linux-gnu ;;
+            ubuntu-24.04-arm) host=aarch64-unknown-linux-gnu ;;
+            windows-latest) host=x86_64-pc-windows-msvc ;;
+            windows-11-arm) host=aarch64-pc-windows-msvc ;;
+            *) exit 1 ;;
+          esac
+          rustc -vV | tr -d '\r' | grep -Fx "host: $host"
       - name: Check desktop formatting
         working-directory: apps/desktop
         run: cargo fmt --all --check
@@ -93,6 +107,7 @@ jobs:
         run: |
           dnf -y --setopt=install_weak_deps=False install git-core tar gzip gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile
           pkg-config --modversion alsa
+          command -v bash && command -v curl
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -108,6 +123,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Check Fedora Rust host
+        run: |
+          rustc -vV
+          rustc -vV | grep -Fx "host: x86_64-unknown-linux-gnu"
       - name: Check desktop formatting
         working-directory: apps/desktop
         run: cargo fmt --all --check

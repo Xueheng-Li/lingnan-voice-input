@@ -1,15 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use lingnan_core::{
-    asr::{Asr, Failure},
-    audio,
+    asr::{Asr, Failure, Source},
     config::{Config, Mode, Settings},
-    insertion::{Bound, Cards, Transcript},
+    insertion::{Bound, Card, Cards, Reason, Transcript},
     session::{Job, Key, Ordered, Phase, Session},
 };
 use lingnan_platform::{
     Native,
-    capture::Mic,
-    desktop::{Clipboard, Desktop, Event},
+    desktop::{Clipboard, Desktop, Event, Fence},
 };
 use std::{
     collections::VecDeque,
@@ -18,6 +16,9 @@ use std::{
 use tokio::{sync::mpsc::Receiver, task::JoinSet};
 
 pub struct Ui {
+    pub recover_local: bool,
+    pub capture: super::sound::Capture,
+    pub fence: Fence,
     pub status: tokio::sync::watch::Sender<String>,
     pub clipboard: Clipboard,
     pub stdout: bool,
@@ -74,9 +75,24 @@ impl Ui {
                 Ok(Some(Event::Previous)) => index = index.saturating_sub(1),
                 Ok(Some(Event::Next)) => index = (index + 1).min(self.cards.batch.len() - 1),
                 Ok(Some(Event::Copy)) => {
-                    self.clipboard.write(&item.text)?;
-                    self.cards.copied(start.elapsed().as_millis() as u64);
+                    if !self
+                        .cards
+                        .copy_card(index, start.elapsed().as_millis() as u64, |text| {
+                            self.clipboard.write(text).is_ok()
+                        })
+                    {
+                        self.status
+                            .send_replace("剪贴板不可用，卡片已保留，可重试或手动选择正文".into());
+                        eprintln!("剪贴板不可用，按 c 重试或手动选择正文\r");
+                        tokio::time::sleep(Duration::from_millis(800)).await;
+                        continue;
+                    }
                     copied = true;
+                }
+                Ok(Some(Event::Start(id, _))) => {
+                    self.fence.cancel(id);
+                    self.fence.commit(id);
+                    break;
                 }
                 Ok(Some(Event::Quit) | None) => return Ok(true),
                 _ => break,
@@ -99,57 +115,173 @@ impl Ui {
             }
         }
     }
-    fn finish(&mut self, settings: &Settings, t: &Transcript, failed: bool) {
-        let sent = settings.send
-            && t.last
-                .is_some_and(|target| Native.enter(Ok(target)).is_ok());
-        let copied = t
-            .clipboard(settings.copy, false)
-            .is_some_and(|s| self.clipboard.write(s).is_ok());
-        let status = if t.withheld > 0 {
-            format!(
-                "已插入 {} 字 · {} 段未插入，按 c 复制最近未插入文字",
-                t.inserted, t.withheld
-            )
-        } else if t.inserted > 0 {
-            format!(
-                "已插入 {} 字{}",
-                t.inserted,
-                if sent { "并发送" } else { "" }
-            )
-        } else if failed {
-            "转写失败，没有插入内容".to_string()
+
+    fn cancelled(&self, kept: usize) {
+        let status = if kept > 0 {
+            format!("已取消 · 已输入的 {kept} 字保留")
         } else {
-            "没识别到内容".to_string()
+            "已取消".into()
         };
-        let status = format!("{status}{}", if copied { " · 全文已复制" } else { "" });
         eprintln!("【{status}】\r");
         self.status.send_replace(status);
     }
 }
-type Segment = Job<(Vec<u8>, Bound)>;
+use crate::sound::Audio;
+type Segment = Job<(Vec<u8>, Bound, Source)>;
 type Reply = (Segment, Result<String, Failure>);
+type Item = (Bound, Result<String, Failure>);
 enum Signal {
     Command(Option<Event>),
     Clock,
     Probe(u64, bool),
     Reply(Reply),
-    Audio(Vec<f32>, usize),
+    Audio(Audio),
 }
-fn dispatch(tasks: &mut JoinSet<Reply>, api: &Asr, settings: &Settings, job: Segment) {
+fn dispatch(
+    tasks: &mut JoinSet<Reply>,
+    api: &Asr,
+    settings: &Settings,
+    job: Segment,
+    fence: &Fence,
+) {
     let api = api.clone();
     let mode = settings.mode;
     let context = settings.context().map(str::to_owned);
+    let fence = fence.clone();
     tasks.spawn(async move {
-        let result = api
-            .transcribe(&job.payload.0, context.as_deref(), mode, job.attempts > 0)
-            .await;
+        let source = if job.attempts > 0 {
+            Source::Retry
+        } else {
+            job.payload.2
+        };
+        let result = tokio::select! {
+            biased;
+            _=fence.invalidated(job.key.session)=>Err(Failure::Invalid),
+            result=api.transcribe(&job.payload.0,context.as_deref(),mode,source)=>result,
+        };
         (job, result)
     });
 }
 
-pub async fn run(
+/// Ask the service manager to start a *preinstalled* unit. No shell, endpoint
+/// arguments, elevation, or second ASR process when the unit is already active.
+async fn recover_local() {
+    use std::process::Stdio;
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("/usr/bin/systemctl");
+        c.args(["--user", "--no-block", "start", "lingnan-local-asr.service"]);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let Some(root) = std::env::var_os("SystemRoot") else {
+            return;
+        };
+        let mut c = tokio::process::Command::new(
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("sc.exe"),
+        );
+        c.args(["start", "LingnanLocalASR"]);
+        c
+    };
+    let status = cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("ASR_API_KEY")
+        .env_remove("ASR_FALLBACK_API_KEY")
+        .status();
+    if !matches!(tokio::time::timeout(Duration::from_secs(5),status).await, Ok(Ok(s)) if s.success())
+    {
+        eprintln!("未能确认本地服务启动，请检查服务状态\r")
+    }
+}
+fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> String {
+    if failed {
+        return format!(
+            "转写不完整 · 已插入 {} 字 · 有缺段或残稿，未发送",
+            t.inserted
+        );
+    }
+    let head = if t.withheld > 0 {
+        format!(
+            "已插入 {} 字 · {} 段未插入，按 v 查看",
+            t.inserted, t.withheld
+        )
+    } else if t.inserted > 0 {
+        format!(
+            "已插入 {} 字{}",
+            t.inserted,
+            if sent { "并发送" } else { "" }
+        )
+    } else {
+        "没识别到内容".to_owned()
+    };
+    format!("{head}{}", if copied { " · 全文已复制" } else { "" })
+}
+
+// Guard at the last possible moment, even if the native target checks
+// themselves triggered Esc. Only commit can authorize the final clipboard.
+fn finalize(
     id: u64,
+    fence: &Fence,
+    settings: &Settings,
+    t: &Transcript,
+    failed: bool,
+    desktop: &impl Desktop,
+    copy: impl FnOnce(&str) -> bool,
+) -> Option<String> {
+    if !fence.valid(id) {
+        return None;
+    }
+    let within_deadline = || {
+        fence
+            .stop(id)
+            .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+    };
+    // Enter and clipboard share a commit. Native guarded() invokes this
+    // after its own checks, immediately before submitting Enter.
+    let decision = std::cell::OnceCell::new();
+    let commit = || *decision.get_or_init(|| fence.commit(id));
+    let sent = !failed
+        && settings.send
+        && t.withheld == 0
+        && t.last.is_some_and(|target| {
+            desktop
+                .guarded(Ok(target), None, &|| within_deadline() && commit())
+                .is_ok()
+        });
+    let failed = failed || !within_deadline();
+    let committed = commit();
+    let copied = t
+        .clipboard(
+            settings.copy && !failed,
+            !committed || !fence.still_committed(id),
+        )
+        .is_some_and(copy);
+    committed.then(|| finish_status(t, failed, sent, copied))
+}
+
+fn endpoint<'a>(primary: &'a Asr, fallback: Option<&'a Asr>, backup: bool) -> &'a Asr {
+    if backup {
+        fallback.unwrap_or(primary)
+    } else {
+        primary
+    }
+}
+fn schedule(ms: u64, next: &mut u64, session: &mut Session) -> Option<lingnan_core::session::Tick> {
+    if ms < *next || session.phase != Phase::Listening {
+        return None;
+    }
+    *next = (ms / 4000 + 1) * 4000;
+    Some(session.tick(ms))
+}
+
+pub async fn run(
+    start_request: (u64, bool),
     cfg: &Config,
     primary: &Asr,
     fallback: Option<&Asr>,
@@ -157,244 +289,327 @@ pub async fn run(
     rx: &mut Receiver<Event>,
     seconds: Option<u64>,
 ) -> Result<bool> {
+    let (id, triple) = start_request;
+    let fence = ui.fence.clone();
     let mut session = Session::new(id, fallback.is_some());
-    let settings = cfg.snapshot(false, false);
-    if cfg.auto_polish && settings.mode == Mode::Standard {
+    let settings = cfg.snapshot(triple, false);
+    if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
     ui.status.send_replace("准备麦克风…（Esc 可取消）".into());
-    let prepare = settings.clone();
-    let load = tokio::task::spawn_blocking(move || super::pipeline(&prepare));
-    tokio::pin!(load);
-    let mut pipe = loop {
-        tokio::select! {
-            biased;
-            cmd=rx.recv()=>match cmd{
-                Some(Event::Copy)=>ui.copy(),
-                Some(Event::Review|Event::Previous|Event::Next)=>(),
-                Some(Event::Cancel|Event::Toggle)=>{
-                    session.cancel();
-                    ui.status.send_replace("已取消".into());
-                    return Ok(false)
-                },
-                _=>return Ok(true)
-            },
-            result=&mut load=>break result??
-        }
-    };
-    let mut announced = pipe.fell_back();
-    let input = Mic::start(cfg.input_uid.as_deref())?;
-    if input.fallback {
-        eprintln!("已改用系统默认输入设备\r")
-    }
-    eprintln!("【输入设备 {}】\r", input.name);
-    let mut mic = Some(input);
-    session.phase = Phase::Listening;
-    let start = Instant::now();
-    let now = || start.elapsed().as_millis() as u64;
-    let mut last_audio = 0;
-    let mut last_status = None;
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut audio = (ui.capture)(
+        id,
+        fence.clone(),
+        settings.clone(),
+        cfg.input_uid.clone(),
+        ui.stdout,
+    );
+    let mut start = Instant::now();
+    let mut last_audio = start;
+    let mut last_device = None;
     let mut watchdog = 4000;
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active = JoinSet::new();
     let mut probes = JoinSet::new();
     let mut retry_busy = false;
     let mut retries = VecDeque::<Segment>::new();
-    let mut ordered = Ordered::<(Bound, Option<String>)>::new(id);
+    let mut ordered = Ordered::<Item>::new(id);
     let mut number = 0;
     let mut transcript = Transcript::default();
     let mut output = String::new();
     let mut failed = false;
+    let mut done = false;
+    let mut tail = None;
+    let mut manual = false;
+    let mut discarded = 0;
+    let mut last_status = String::new();
+    let mut long_until = 0;
+    let mut pending = std::collections::BTreeMap::<u64, Bound>::new();
+    let route = |backup: bool| endpoint(primary, fallback, backup);
     loop {
-        if mic.is_none() && active.is_empty() && retries.is_empty() {
-            break;
-        }
-        let mut ready = vec![];
-        let mut segments = vec![];
-        let mut stop = false;
-        let signal = tokio::select! {
-            biased;
-            command = rx.recv() => Signal::Command(command),
-            _ = tick.tick() => Signal::Clock,
-            Some(probe) = probes.join_next() => {
-                let (generation, healthy) = probe?;
-                Signal::Probe(generation, healthy)
-            },
-            Some(reply) = active.join_next() => Signal::Reply(reply?),
-            audio = async { mic.as_mut().unwrap().next().await }, if mic.is_some() => {
-                let (samples, backlog) = audio?;
-                Signal::Audio(samples, backlog)
+        ensure!(!rx.is_closed(), "没有可用控制入口，已停止录音");
+        if !fence.valid(id) {
+            session.cancel();
+            if fence.silent(id) {
+                ui.status.send_replace("待命".into());
+            } else {
+                ui.cancelled(transcript.inserted);
             }
-        };
-        match signal {
-            Signal::Command(command) => match command.context("控制通道关闭")? {
-                Event::Toggle => stop = mic.is_some(),
-                Event::Copy => ui.copy(),
-                Event::Review | Event::Previous | Event::Next => (),
-                e @ (Event::Cancel | Event::Quit) => {
-                    session.cancel();
-                    active.abort_all();
-                    probes.abort_all();
-                    let kept = transcript.inserted;
-                    ui.status.send_replace(if kept > 0 {
-                        format!("已取消 · 已输入的 {kept} 字保留")
-                    } else {
-                        "已取消".into()
-                    });
-                    if kept > 0 {
-                        eprintln!("【已取消 · 已输入的 {kept} 字保留】\r")
-                    } else {
-                        eprintln!("【已取消】\r")
-                    }
-                    return Ok(matches!(e, Event::Quit));
+            return Ok(fence.quitting());
+        }
+        let ms = start.elapsed().as_millis() as u64;
+        if session.phase == Phase::Listening
+            && seconds.is_some_and(|s| ms >= s.saturating_mul(1000))
+            && fence.stop(id).is_none()
+        {
+            fence.capture_stop(id, || {
+                if ui.stdout {
+                    Err(Reason::Unknown)
+                } else {
+                    Native.target()
                 }
-            },
+            })
+        }
+        let stop = fence.stop(id);
+        let mut ready = vec![];
+        if let Some((_, at)) = stop {
+            if session.phase != Phase::Draining {
+                session.phase = Phase::Draining;
+                ui.status.send_replace("识别中…".into());
+                eprintln!("\r【识别中…】\r");
+            }
+            if at.elapsed() >= Duration::from_secs(15) {
+                failed = true;
+                active.abort_all();
+                eprintln!("停止超时，转写不完整\r");
+                break;
+            }
+            if !manual && at.elapsed() >= Duration::from_secs(12) && !pending.is_empty() {
+                active = JoinSet::new();
+                retries.clear();
+                failed = true;
+                for (number, target) in std::mem::take(&mut pending) {
+                    ready.extend(ordered.submit(
+                        Key {
+                            session: id,
+                            number,
+                        },
+                        (target, Err(Failure::Network)),
+                    ))
+                }
+            }
+        }
+        if done && active.is_empty() && retries.is_empty() && ready.is_empty() {
+            if let Some(job) = tail.take() {
+                manual = true;
+                dispatch(&mut active, route(session.fallback), &settings, job, &fence)
+            } else {
+                break;
+            }
+        }
+        let signal = if ready.is_empty() {
+            tokio::select! {
+            biased;
+            command=rx.recv()=>Signal::Command(command),
+            _=tick.tick()=>Signal::Clock,
+            Some(probe)=probes.join_next()=>{let (id,healthy)=probe?;Signal::Probe(id,healthy)},
+            Some(reply)=active.join_next()=>Signal::Reply(reply?),
+            data=audio.recv(),if !done=>{
+                if !fence.valid(id){continue}
+                Signal::Audio(data.context("音频线程已退出")??)
+            }
+            }
+        } else {
+            Signal::Clock
+        };
+        if !fence.valid(id) {
+            continue;
+        }
+        let ms = start.elapsed().as_millis() as u64;
+        match signal {
+            Signal::Command(Some(Event::Copy)) => ui.copy(),
+            Signal::Command(None) => anyhow::bail!("没有可用控制入口，已停止录音"),
+            Signal::Command(_) => (),
             Signal::Clock => {
-                let ms = now();
-                ui.cards.tick(ms, false);
-                if let Some(input) = &mic {
-                    input.check()?;
+                let mut pump = session.phase == Phase::Draining && !manual;
+                let mut backup = session.fallback;
+                if session.phase != Phase::Draining {
+                    let timeout = if session.phase == Phase::Starting {
+                        8
+                    } else {
+                        3
+                    };
                     ensure!(
-                        ms.saturating_sub(last_audio) <= 1800,
-                        "录音中断，音频不完整"
+                        last_audio.elapsed() < Duration::from_secs(timeout),
+                        "音频工作线程超时，录音不完整"
                     );
-                    stop = seconds.is_some_and(|s| ms >= s.saturating_mul(1000));
-                    if last_status != Some(ms / 1000) {
+                }
+                if let Some(event) = schedule(ms, &mut watchdog, &mut session) {
+                    pump = event.pump;
+                    backup = event.retry_fallback;
+                    if let Some(notice) = event.notice {
+                        eprintln!("\r{}\r", notice.display().0)
+                    }
+                    if event.switched && ui.recover_local && fence.valid(id) {
+                        tokio::spawn(recover_local());
+                    }
+                    if event.probe {
+                        let api = primary.clone();
+                        probes.spawn(async move { (id, api.models().await.is_ok()) });
+                    }
+                }
+                if session.phase == Phase::Listening {
+                    let status = if let Some(n) = session.visible(ms) {
+                        n.display().0.to_owned()
+                    } else if ms < long_until {
+                        "接近 300 秒上限，将自动分批转写".to_owned()
+                    } else {
                         let s = ms / 1000;
-                        last_status = Some(s);
                         let mode = match settings.mode {
                             Mode::Standard => "原文",
                             Mode::Realtime => "实时",
                             Mode::Hybrid => "混合",
                         };
-                        let route = if session.fallback { " 公网" } else { "" };
                         let duration = if s >= 3600 {
                             format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
                         } else {
                             format!("{}:{:02}", s / 60, s % 60)
                         };
-                        let status = format!("{duration} {mode}{route}");
+                        format!(
+                            "{duration} {mode}{}",
+                            if session.fallback { " 公网" } else { "" }
+                        )
+                    };
+                    let status = if fence.locked(id) {
+                        format!("🔒 {status}")
+                    } else {
+                        status
+                    };
+                    if last_status != status {
                         eprint!("\r【{status}】    ");
-                        ui.status.send_replace(status);
-                    }
-                    if ms >= watchdog {
-                        watchdog = ms + 4000;
-                        let event = session.tick(ms);
-                        if let Some(notice) = event.notice {
-                            eprintln!("\r{}\r", notice.display().0)
-                        }
-                        if event.probe {
-                            let api = primary.clone();
-                            probes.spawn(async move { (id, api.models().await.is_ok()) });
-                        }
+                        ui.status.send_replace(status.clone());
+                        last_status = status
                     }
                 }
-                if !retry_busy && let Some(i) = retries.iter().position(|job| job.due(ms)) {
+                if pump
+                    && !retry_busy
+                    && let Some(i) = retries.iter().position(|j| j.due(ms))
+                {
                     let job = retries.remove(i).unwrap();
                     if job.stale(id, ms) {
-                        ready = ordered.submit(job.key, (job.payload.1, None))
+                        pending.remove(&job.key.number);
+                        ready
+                            .extend(ordered.submit(job.key, (job.payload.1, Err(Failure::Network))))
                     } else {
                         retry_busy = true;
-                        dispatch(
-                            &mut active,
-                            if session.fallback {
-                                fallback.unwrap()
-                            } else {
-                                primary
-                            },
-                            &settings,
-                            job,
-                        )
+                        dispatch(&mut active, route(backup), &settings, job, &fence)
                     }
                 }
             }
             Signal::Probe(generation, healthy) => session.probed(generation, healthy),
             Signal::Reply((job, result)) => {
-                let ms = now();
                 if job.attempts > 0 {
                     retry_busy = false
                 }
-                if !session.accepts(job.key.session) {
-                    continue;
-                }
-                session.outcome(
-                    job.key.session,
-                    ms,
-                    result.as_ref().map(|_| ()).map_err(|e| *e),
-                );
                 let key = job.key;
                 let target = job.payload.1;
-                if job.stale(id, ms) {
-                    ready = ordered.submit(key, (target, None))
+                if !session.accepts(key.session) {
+                    continue;
+                }
+                let stale = job.stale(id, ms);
+                session.response(key.session, ms, &result, stale);
+                if !stale
+                    && matches!(&result,Err(e) if e.retryable())
+                    && session.phase == Phase::Listening
+                    && job.retry(ms, settings.mode, &mut retries)
+                {
+                    continue;
+                }
+                pending.remove(&key.number);
+                let result = if stale {
+                    Err(Failure::Network)
                 } else {
-                    match result {
-                        Ok(text) => {
-                            ready = ordered.submit(key, (target, Some(settings.clean(&text))))
+                    result.map(|s| settings.clean(&s))
+                };
+                ready.extend(ordered.submit(key, (target, result)));
+            }
+            Signal::Audio(event) => {
+                last_audio = Instant::now();
+                match event {
+                    Audio::Ready(device) => {
+                        if session.phase == Phase::Starting {
+                            start = last_audio
                         }
-                        Err(e) => {
-                            if e.retryable()
-                                && mic.is_some()
-                                && job.retry(ms, settings.mode, &mut retries)
-                            {
-                                continue;
-                            }
-                            ready = ordered.submit(key, (target, None))
+                        if session.phase != Phase::Draining {
+                            session.phase = Phase::Listening
+                        }
+                        let msg = match last_device.replace(device.clone()) {
+                            None => format!("输入设备 {device}"),
+                            Some(old) if old == device => "录音已恢复".into(),
+                            Some(_) => format!("已切换到 {device}，录音继续"),
+                        };
+                        eprintln!("【{msg}】\r");
+                        ui.status.send_replace(msg);
+                        last_status.clear();
+                    }
+                    Audio::Recovering(gap) => {
+                        failed |= gap;
+                        if gap {
+                            eprintln!("设备中断可能缺段，本次不自动发送或复制\r")
+                        }
+                        if session.phase != Phase::Draining {
+                            session.phase = Phase::Recovering;
+                            ui.status.send_replace("录音中断，正在恢复".into());
+                        }
+                    }
+                    Audio::Fallback => eprintln!("本次已回退能量法\r"),
+                    Audio::Long => {
+                        long_until = ms + 6000;
+                        let msg = "接近 300 秒上限，可停顿断句，否则将自动分批转写";
+                        eprintln!("{msg}\r");
+                        ui.status.send_replace(msg.into());
+                    }
+                    Audio::Heartbeat => (),
+                    Audio::Done(n) => {
+                        done = true;
+                        discarded = n
+                    }
+                    Audio::Segment(bytes, target, final_part) => {
+                        session.speech(ms);
+                        ensure!(pending.len() < 32, "识别队列溢出，录音不完整");
+                        let source = if final_part {
+                            Source::Manual
+                        } else {
+                            Source::Automatic
+                        };
+                        let job = Job::new(
+                            Key {
+                                session: id,
+                                number,
+                            },
+                            (bytes, target, source),
+                        );
+                        number += 1;
+                        if final_part {
+                            tail = Some(job)
+                        } else {
+                            pending.insert(job.key.number, target);
+                            dispatch(&mut active, route(session.fallback), &settings, job, &fence)
                         }
                     }
                 }
             }
-            Signal::Audio(samples, backlog) => {
-                last_audio = now();
-                pipe.backlog(backlog);
-                segments = pipe.push(&samples);
-                if !announced && pipe.fell_back() {
-                    eprintln!("本次已回退能量法\r");
-                    announced = true
-                }
-            }
         }
-        if stop {
-            session.phase = Phase::Draining;
-            ui.status.send_replace("识别中…".into());
-            eprintln!("\r【识别中…】\r");
-            segments.extend(pipe.push(&mic.take().unwrap().stop()?));
-            segments.extend(pipe.finish())
-        }
-        for segment in segments {
-            session.speech(now());
-            ensure!(
-                active.len() + retries.len() < 32,
-                "识别队列溢出，录音不完整"
-            );
-            let target = if ui.stdout {
-                Err(lingnan_core::insertion::Reason::Unknown)
-            } else {
-                Native.target()
-            };
-            let job = Job::new(
-                Key {
-                    session: id,
-                    number,
-                },
-                (audio::wav(&segment)?, target),
-            );
-            number += 1;
-            dispatch(
-                &mut active,
-                if session.fallback {
-                    fallback.unwrap()
-                } else {
-                    primary
-                },
-                &settings,
-                job,
-            )
-        }
-        for (target, text) in ready {
-            let Some(text) = text else {
+        for (target, result) in ready {
+            if fence
+                .stop(id)
+                .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(15))
+            {
                 failed = true;
-                eprintln!("有段落转写失败\r");
-                continue;
+                break;
+            }
+            if !fence.valid(id) || rx.is_closed() {
+                break;
+            }
+            let text = match result {
+                Ok(text) => text,
+                Err(e) => {
+                    failed = true;
+                    eprintln!("有段落转写不完整\r");
+                    if let Failure::Incomplete(text) = e
+                        && !text.is_empty()
+                    {
+                        ui.cards.add(
+                            Card {
+                                text,
+                                reason: Reason::Incomplete,
+                            },
+                            ms,
+                        );
+                    }
+                    continue;
+                }
             };
             if text.is_empty() {
                 continue;
@@ -403,25 +618,257 @@ pub async fn run(
                 output.push_str(&text);
                 continue;
             }
-            if let Some(card) = transcript.record(&text, Native.insert(target, &text)) {
-                eprintln!(
-                    "\r【这段未插入 · {}】按 c 复制最近未插入文字\r",
-                    card.reason.message()
-                );
+            let f = fence.clone();
+            let content = text.clone();
+            let (tx, reply) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let result = Native.guarded(target, Some(&content), &|| {
+                    f.valid(id)
+                        && f.stop(id)
+                            .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+                });
+                let _ = tx.send(result);
+            });
+            let inserted = tokio::time::timeout(Duration::from_secs(2), reply)
+                .await
+                .context("落字超时，可能已有前缀")??;
+            if let Some(card) = transcript.record(&text, inserted) {
+                if card.reason == Reason::Partial {
+                    failed = true
+                }
+                eprintln!("\r【这段未插入 · {}】按 v 查看\r", card.reason.message());
                 ui.status
                     .send_replace(format!("这段未插入 · {}", card.reason.message()));
-                ui.cards.add(card, now())
+                ui.cards.add(card, ms)
             }
         }
     }
+    ensure!(!rx.is_closed(), "控制入口已关闭，已取消收尾");
     if ui.stdout {
-        println!("{output}");
+        if fence.commit(id) && !failed {
+            println!("{output}")
+        }
+    } else if let Some(status) =
+        finalize(id, &fence, &settings, &transcript, failed, &Native, |s| {
+            ui.clipboard.write(s).is_ok()
+        })
+    {
+        eprintln!("【{status}】\r");
+        ui.status.send_replace(status);
     } else {
-        ui.finish(&settings, &transcript, failed)
+        ui.cancelled(transcript.inserted)
     }
     ensure!(seconds.is_none() || !failed, "有段落转写失败");
-    if pipe.discarded > 0 {
-        eprintln!("弱音丢弃 {} 段\r", pipe.discarded)
+    if discarded > 0 {
+        eprintln!("弱音丢弃 {discarded} 段\r")
     }
-    Ok(false)
+    Ok(fence.quitting())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lingnan_core::insertion::Target;
+    use lingnan_platform::desktop::{Events, channel};
+    struct Mock(Events);
+    impl Desktop for Mock {
+        fn target(&self) -> Bound {
+            Ok(Target {
+                pid: 1,
+                window: 1,
+                focus: 1,
+            })
+        }
+        fn insert(&self, b: Bound, _: &str) -> Bound {
+            self.0.emit(Event::Cancel);
+            b
+        }
+        fn enter(&self, _: Bound) -> Bound {
+            panic!("must never send")
+        }
+    }
+    #[test]
+    fn cancel_during_final_insert_and_failure_after_success() {
+        let settings = Config {
+            auto_send: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for failed in [false, true] {
+            let (tx, _rx, fence) = channel();
+            tx.emit(Event::Toggle);
+            let mock = Mock(tx);
+            let mut t = Transcript::default();
+            let bound = if failed {
+                mock.target()
+            } else {
+                mock.insert(mock.target(), "text")
+            };
+            t.record("text", bound);
+            let result = finalize(1, &fence, &settings, &t, failed, &mock, |_| {
+                panic!("clipboard write")
+            });
+            if failed {
+                let msg = result.unwrap();
+                assert!(msg.contains("不完整") && !msg.contains("全文已复制"))
+            } else {
+                assert!(result.is_none())
+            }
+        }
+    }
+    #[test]
+    fn cancellation_in_native_preflight_vetoes_commit() {
+        struct Preflight(Events);
+        impl Desktop for Preflight {
+            fn target(&self) -> Bound {
+                unreachable!()
+            }
+            fn insert(&self, _: Bound, _: &str) -> Bound {
+                unreachable!()
+            }
+            fn enter(&self, _: Bound) -> Bound {
+                panic!("unexpected enter")
+            }
+            fn guarded(&self, _: Bound, _: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+                self.0.emit(Event::Cancel);
+                assert!(!valid());
+                Err(Reason::Unknown)
+            }
+        }
+        let (tx, _rx, fence) = channel();
+        tx.emit(Event::Toggle);
+        let settings = Config {
+            auto_send: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        let mut transcript = Transcript::default();
+        transcript.record(
+            "ok",
+            Ok(Target {
+                pid: 1,
+                window: 1,
+                focus: 1,
+            }),
+        );
+        assert!(
+            finalize(
+                1,
+                &fence,
+                &settings,
+                &transcript,
+                false,
+                &Preflight(tx),
+                |_| panic!("unexpected copy")
+            )
+            .is_none()
+        );
+    }
+    #[tokio::test]
+    async fn hanging_tail_expires_and_next_session_starts() {
+        fn mock(
+            id: u64,
+            f: Fence,
+            _: Settings,
+            _: Option<String>,
+            _: bool,
+        ) -> Receiver<Result<Audio>> {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            f.capture_stop(id, || Err(Reason::Unknown));
+            tx.try_send(Ok(Audio::Segment(vec![0; 44], Err(Reason::Unknown), true)))
+                .ok()
+                .unwrap();
+            tx.try_send(Ok(Audio::Done(0))).ok().unwrap();
+            rx
+        }
+        let (events, mut rx, fence) = channel();
+        let mut ui = Ui {
+            capture: mock,
+            recover_local: false,
+            fence: fence.clone(),
+            status: tokio::sync::watch::channel(String::new()).0,
+            clipboard: Clipboard::default(),
+            stdout: true,
+            cards: Cards::default(),
+        };
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Asr::new(&format!("http://{}", server.local_addr().unwrap()), None).unwrap();
+        events.emit(Event::Toggle);
+        let cfg = Config::default();
+        let start = Instant::now();
+        let test = async {
+            let work = run((1, false), &cfg, &api, None, &mut ui, &mut rx, Some(1));
+            let (res, connection) = tokio::join!(work, server.accept());
+            connection.unwrap();
+            assert!(res.is_err());
+            assert!(start.elapsed() >= Duration::from_secs(9));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), server.accept())
+                    .await
+                    .is_err()
+            );
+            events.emit(Event::Toggle);
+            assert!(matches!(rx.recv().await, Some(Event::Start(2, false))));
+        };
+        tokio::time::timeout(Duration::from_secs(13), test)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn retry_reaches_only_authorized_listener_at_watchdog_tick() {
+        let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = |l: &tokio::net::TcpListener| {
+            Asr::new(&format!("http://{}", l.local_addr().unwrap()), None).unwrap()
+        };
+        let a = api(&local);
+        let b = api(&backup);
+        let (tx, _rx, fence) = channel();
+        tx.emit(Event::Toggle);
+        for authorized in [true, false] {
+            let mut s = Session::new(1, authorized);
+            s.phase = Phase::Listening;
+            let mut next = 12000;
+            s.speech(9000);
+            let mut retries = VecDeque::new();
+            let job = Job::new(
+                Key {
+                    session: 1,
+                    number: 0,
+                },
+                (vec![0; 44], Err(Reason::Unknown), Source::Automatic),
+            );
+            assert!(job.retry(9000, Mode::Standard, &mut retries));
+            assert!(retries[0].due(9800) && schedule(9800, &mut next, &mut s).is_none());
+            let tick = schedule(12000, &mut next, &mut s).unwrap();
+            let mut requests = JoinSet::new();
+            dispatch(
+                &mut requests,
+                endpoint(&a, authorized.then_some(&b), tick.retry_fallback),
+                &Config::default().snapshot(false, false),
+                retries.pop_front().unwrap(),
+                &fence,
+            );
+            let remote = tokio::select! {
+                Ok(_)=local.accept()=>false,
+                Ok(_)=backup.accept()=>true,
+                _=tokio::time::sleep(Duration::from_secs(2))=>panic!("retry never dispatched")
+            };
+            assert_eq!(remote, authorized);
+            requests.shutdown().await;
+        }
+    }
+    #[test]
+    fn clock_orders_stall_retry_and_regular_failover() {
+        let mut s = Session::new(1, true);
+        s.phase = Phase::Listening;
+        let mut next = 4000;
+        assert!(schedule(4000, &mut next, &mut s).unwrap().pump);
+        schedule(8000, &mut next, &mut s);
+        s.speech(9000);
+        assert!(schedule(9800, &mut next, &mut s).is_none());
+        let t = schedule(12000, &mut next, &mut s).unwrap();
+        assert!(t.retry_fallback && t.pump);
+        assert!(schedule(12001, &mut next, &mut s).is_none());
+    }
 }

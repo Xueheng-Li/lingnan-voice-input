@@ -14,6 +14,7 @@ pub enum Reason {
     Elevated,
     Unsupported,
     Partial,
+    Incomplete,
 }
 impl Reason {
     pub fn message(self) -> &'static str {
@@ -23,12 +24,18 @@ impl Reason {
             Self::Changed => "目标已改变",
             Self::Elevated => "目标权限较高",
             Self::Unsupported => "请手动粘贴",
+            Self::Incomplete => "转写不完整，仅供手动核对",
             Self::Partial => "可能已输入部分文字，请核对后手动补齐",
         }
     }
 }
 pub type Bound = Result<Target, Reason>;
 pub fn check(bound: Bound, current: Bound) -> Bound {
+    for private in [Reason::Secure, Reason::Unknown] {
+        if bound == Err(private) || current == Err(private) {
+            return Err(private);
+        }
+    }
     let a = bound?;
     let b = current?;
     if a != b { Err(Reason::Changed) } else { Ok(a) }
@@ -55,6 +62,9 @@ impl Cards {
         if self.recent.len() > 20 {
             self.recent.pop_front();
         }
+        if self.batch.len() == 20 {
+            self.batch.remove(0);
+        }
         self.batch.push(c);
         self.restart(now)
     }
@@ -68,6 +78,16 @@ impl Cards {
     }
     pub fn combined(&self) -> String {
         self.batch.iter().map(|c| c.text.as_str()).collect()
+    }
+    pub fn copy_card(&mut self, index: usize, now: u64, write: impl FnOnce(&str) -> bool) -> bool {
+        let Some(card) = self.batch.get(index) else {
+            return false;
+        };
+        if !write(&card.text) {
+            return false;
+        }
+        self.copied(now);
+        true
     }
     pub fn copied(&mut self, now: u64) {
         self.remaining = 1600;
@@ -98,7 +118,10 @@ impl Transcript {
         if text.is_empty() {
             return None;
         }
-        if !matches!(result, Err(Reason::Secure | Reason::Unknown)) {
+        if !matches!(
+            result,
+            Err(Reason::Secure | Reason::Unknown | Reason::Incomplete)
+        ) {
             self.full.push_str(text)
         }
         match result {
@@ -136,6 +159,7 @@ fn secure_and_copy() {
     );
     let mut t = Transcript::default();
     t.record(" A", Ok(target));
+    t.record("残稿", Err(Reason::Incomplete));
     t.record("秘密", Err(Reason::Secure));
     t.record("B ", Err(Reason::Changed));
     assert_eq!(t.clipboard(true, false), Some("AB"));
@@ -156,10 +180,61 @@ fn card_timers() {
     }
     c.tick(1000, true);
     c.tick(22000, false);
-    assert_eq!(c.batch.len(), 21);
+    assert_eq!(c.batch.len(), 20);
     c.copied(22000);
     c.tick(23600, false);
     assert!(c.batch.is_empty());
     c.reopen(24000);
     assert_eq!(c.combined(), "甲".repeat(20))
+}
+
+#[test]
+fn privacy_dominates_all_insertion_errors() {
+    use Reason::*;
+    let cases = [
+        Ok(Target {
+            pid: 1,
+            window: 2,
+            focus: 3,
+        }),
+        Err(Changed),
+        Err(Elevated),
+        Err(Unsupported),
+        Err(Partial),
+        Err(Unknown),
+        Err(Secure),
+    ];
+    for a in cases {
+        for b in cases {
+            let mut transcript = Transcript::default();
+            transcript.record("A", cases[0]);
+            transcript.record("X", check(a, b));
+            transcript.record("B", cases[0]);
+            let private = [a, b].iter().any(|t| matches!(t, Err(Unknown | Secure)));
+            assert_eq!(
+                transcript.clipboard(true, false),
+                Some(if private { "AB" } else { "AXB" }),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_copy_keeps_card_and_allows_retry() {
+    let mut cards = Cards::default();
+    cards.add(
+        Card {
+            text: "保留".into(),
+            reason: Reason::Unknown,
+        },
+        0,
+    );
+    assert!(!cards.copy_card(0, 1000, |_| false));
+    cards.tick(3000, false);
+    assert!(cards.copy_card(0, 3000, |s| s == "保留"));
+    cards.tick(4600, false);
+    assert!(cards.batch.is_empty());
+    cards.reopen(5000);
+    assert_eq!(cards.combined(), "保留")
 }

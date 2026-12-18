@@ -150,7 +150,7 @@ Gate 4、5 分平台验证历史查看、会议窗口与记录列表，Gate 6 �
 
 [工作流](../.github/workflows/cross-platform-ci.yml) 在推送、PR 与手动触发时运行。使用 [四个原生 Runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) `ubuntu-latest`、`ubuntu-24.04-arm`、`windows-latest`、`windows-11-arm`。uv 在服务目录创建 Python 3.13 的 `.venv`，安装测试依赖后离线执行 `pytest tests -q -m "not slow"`。模型运行时和已归一化 WAV 的 ffmpeg 解码由夹具替代，HTTP、队列、时长读取与分块逻辑真实运行。另在 Ubuntu 上用 `fedora:latest` 验证 dnf 安装、ALSA pkg-config 与同一离线套件。下载工具、镜像和依赖需要联网，测试不需要下载权重。
 
-当前尚无 Rust 工程，选用 checkout 后的 `hashFiles('apps/desktop/Cargo.toml')` 检测，避免空工程制造构建通过的假象。首次桌面提交须包含 `Cargo.lock`，随后在四个平台执行 `cargo build`、`cargo test` 和 `cargo clippy --all-targets -- -D warnings`，均带 `--workspace --locked`。开始桌面交付后移除条件，防止清单误删导致跳过。容器测试不能验证真实桌面授权、SELinux、驱动或推理质量。
+桌面 Rust 工作区与 `Cargo.lock` 已提交，四个原生目标与 Fedora 均无条件检查宿主架构及格式，并执行 `cargo build`、`cargo test` 和 `cargo clippy --all-targets -- -D warnings`，均带 `--workspace --locked`。容器测试不能验证真实桌面授权、SELinux、驱动或推理质量。
 
 Gate 4 和 5 每个平台均需提交第 1、2 节对照清单，每行记录 Swift 来源、前置配置、输入事件、预期与实测状态轨迹、截图及偏差原因。核对 46 张快照和托盘菜单，实测八个热键预设的可用性与受限提示、设备恢复、三种模式、口语清理与热词、AI、端点切换、历史、四种会议模式、落字和卡片。验证临时粘贴恢复及中途抢写。另验收会话末全文复制默认开启、显式关闭、取消、空内容、安全输入及普通未插入段。安全输入自动泄露或写入错误目标均阻断。
 

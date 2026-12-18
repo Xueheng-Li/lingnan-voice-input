@@ -37,6 +37,10 @@ pub struct Config {
     pub copy_full_text: bool,
     #[serde(rename = "asrBaseURL")]
     pub asr_base_url: String,
+    pub asr_model: String,
+    pub fallback_model: String,
+    pub asr_context: Option<bool>,
+    pub fallback_context: Option<bool>,
     #[serde(rename = "preferredInputDeviceUID")]
     pub input_uid: Option<String>,
 }
@@ -52,6 +56,10 @@ impl Default for Config {
             auto_polish: false,
             auto_send: false,
             copy_full_text: true,
+            asr_model: "Qwen3-ASR-1.7B".into(),
+            fallback_model: "Qwen3-ASR-1.7B".into(),
+            asr_context: None,
+            fallback_context: None,
             asr_base_url: "http://127.0.0.1:19527".into(),
             input_uid: None,
         }
@@ -59,12 +67,13 @@ impl Default for Config {
 }
 
 pub fn flatten(raw: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
     let clipped: String = raw.graphemes(true).take(8192).collect();
     let mut seen = HashSet::new();
     clipped
         .split(['\r', '\n', ',', '，', '、', '；', ';'])
         .map(str::trim)
-        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
+        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase().nfc().collect::<String>()))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -137,6 +146,7 @@ fn seed_once_and_disable_bias() {
     let s = c.snapshot(false, false);
     assert_eq!(s.context(), None);
     assert_eq!(s.clean("璐璐"), "璐璐");
+    assert_eq!(flatten("é,e\u{301}"), "é");
     assert_eq!(flatten(&"字".repeat(9000)).chars().count(), 8192)
 }
 #[test]

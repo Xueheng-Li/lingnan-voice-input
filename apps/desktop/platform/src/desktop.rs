@@ -6,10 +6,23 @@ pub trait Desktop {
     fn target(&self) -> Bound;
     fn insert(&self, bound: Bound, text: &str) -> Bound;
     fn enter(&self, bound: Bound) -> Bound;
+    fn guarded(&self, bound: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+        if !valid() {
+            return Err(Reason::Unknown);
+        }
+        if let Some(t) = text {
+            self.insert(bound, t)
+        } else {
+            self.enter(bound)
+        }
+    }
 }
 #[derive(Debug, Copy, Clone)]
 pub enum Event {
     Toggle,
+    Polish,
+    Start(u64, bool),
+    Wake,
     Cancel,
     Copy,
     Review,
@@ -17,7 +30,262 @@ pub enum Event {
     Next,
     Quit,
 }
-pub type Events = tokio::sync::mpsc::Sender<Event>;
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::sync::mpsc;
+#[derive(Default)]
+struct State {
+    generation: u64,
+    active: bool,
+    cancelled: bool,
+    quit: bool,
+    silent: bool,
+    locked: bool,
+    stopping: bool,
+    stop: Option<(Bound, Instant)>,
+}
+/// One control epoch per admitted start. Cancel and stop are level-triggered:
+/// the bounded queue only wakes the reader, it does not own these transitions.
+#[derive(Default, Clone)]
+pub struct Fence(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
+impl Fence {
+    pub fn active(&self) -> Option<u64> {
+        let s = self.0.lock().unwrap();
+        s.active.then_some(s.generation)
+    }
+    pub async fn invalidated(&self, id: u64) {
+        loop {
+            let change = self.1.notified();
+            if !self.valid(id) {
+                return;
+            }
+            change.await;
+        }
+    }
+    pub fn valid(&self, id: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.active && s.generation == id && !s.cancelled && !s.quit
+    }
+    pub fn locked(&self, id: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.generation == id && s.locked
+    }
+    pub fn silent(&self, id: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        s.generation == id && s.silent
+    }
+    pub fn quitting(&self) -> bool {
+        self.0.lock().unwrap().quit
+    }
+    pub fn stop(&self, id: u64) -> Option<(Bound, Instant)> {
+        let s = self.0.lock().unwrap();
+        if s.generation == id { s.stop } else { None }
+    }
+    pub fn capture_stop(&self, id: u64, capture: impl FnOnce() -> Bound) {
+        let at = Instant::now();
+        {
+            let mut s = self.0.lock().unwrap();
+            if !s.active || s.generation != id || s.stopping || s.stop.is_some() {
+                return;
+            }
+            s.stopping = true;
+        }
+        let target = capture();
+        self.request_stop(
+            id,
+            if at.elapsed() > Duration::from_millis(150) {
+                Err(Reason::Unknown)
+            } else {
+                target
+            },
+            at,
+        );
+    }
+    /// A native focus lookup may itself overlap stop. Prefer its snapshot
+    /// or fail closed while the event thread is still obtaining it.
+    pub fn binding(&self, id: u64, current: Bound) -> Bound {
+        let s = self.0.lock().unwrap();
+        if s.generation != id || !s.active || s.cancelled {
+            return Err(Reason::Unknown);
+        }
+        if let Some((bound, _)) = s.stop {
+            bound
+        } else if s.stopping {
+            Err(Reason::Unknown)
+        } else {
+            current
+        }
+    }
+    fn request_stop(&self, id: u64, target: Bound, at: Instant) {
+        let mut s = self.0.lock().unwrap();
+        if s.active && s.generation == id && s.stop.is_none() {
+            s.stop = Some((target, at))
+        }
+    }
+    pub fn cancel(&self, id: u64) {
+        let mut s = self.0.lock().unwrap();
+        if s.generation == id {
+            s.cancelled = true;
+            self.1.notify_waiters()
+        }
+    }
+    pub fn still_committed(&self, id: u64) -> bool {
+        let s = self.0.lock().unwrap();
+        !s.active && s.generation == id && !s.cancelled && !s.quit
+    }
+    /// Single linearization point shared with cancel. No native call under lock.
+    pub fn commit(&self, id: u64) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if !s.active || s.generation != id {
+            return false;
+        }
+        s.active = false;
+        self.1.notify_waiters();
+        !s.cancelled && !s.quit
+    }
+}
+#[derive(Clone)]
+pub struct Events {
+    tx: mpsc::Sender<Event>,
+    fence: Fence,
+    _owners: Arc<Owners>,
+}
+struct Owners(Fence);
+impl Drop for Owners {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.active() {
+            self.0.cancel(id)
+        }
+    }
+}
+pub fn channel() -> (Events, mpsc::Receiver<Event>, Fence) {
+    let (tx, rx) = mpsc::channel(32);
+    let fence = Fence::default();
+    (
+        Events {
+            tx,
+            fence: fence.clone(),
+            _owners: Arc::new(Owners(fence.clone())),
+        },
+        rx,
+        fence,
+    )
+}
+impl Events {
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+    pub async fn closed(&self) {
+        self.tx.closed().await
+    }
+    pub fn active(&self) -> Option<u64> {
+        self.fence.active()
+    }
+    pub fn chord(&self, id: u64) {
+        let mut s = self.fence.0.lock().unwrap();
+        if s.generation == id {
+            s.silent = true;
+            s.cancelled = true;
+            self.fence.1.notify_waiters()
+        }
+        let _ = self.tx.try_send(Event::Wake);
+    }
+    pub fn lock(&self, id: u64) {
+        let mut s = self.fence.0.lock().unwrap();
+        if s.generation == id {
+            s.locked = true
+        }
+    }
+    pub fn release(&self, id: u64) {
+        if self.active() == Some(id) {
+            self.fence.capture_stop(id, || crate::Native.target());
+            let _ = self.tx.try_send(Event::Wake);
+        }
+    }
+    pub fn emit(&self, event: Event) {
+        self.emit_with(event, || crate::Native.target())
+    }
+    fn emit_with(&self, event: Event, target: impl FnOnce() -> Bound) {
+        let wake = match event {
+            Event::Cancel | Event::Quit => {
+                let mut s = self.fence.0.lock().unwrap();
+                s.quit |= matches!(event, Event::Quit);
+                self.fence.1.notify_waiters();
+                s.cancelled = true;
+                if s.active { Event::Wake } else { event }
+            }
+            Event::Toggle | Event::Polish => {
+                let mut s = self.fence.0.lock().unwrap();
+                if s.quit {
+                    return;
+                }
+                if !s.active {
+                    let id = s.generation + 1;
+                    if self
+                        .tx
+                        .try_send(Event::Start(id, matches!(event, Event::Polish)))
+                        .is_ok()
+                    {
+                        *s = State {
+                            generation: id,
+                            active: true,
+                            ..State::default()
+                        }
+                    }
+                    return;
+                }
+                if s.stop.is_some() || matches!(event, Event::Polish) {
+                    return;
+                }
+                let id = s.generation;
+                drop(s);
+                self.fence.capture_stop(id, target);
+                Event::Wake
+            }
+            other => other,
+        };
+        let _ = self.tx.try_send(wake);
+    }
+}
+#[test]
+fn stop_snapshot_and_cancel_survive_full_queue() {
+    let (tx, mut rx, f) = channel();
+    tx.emit(Event::Toggle);
+    let id = tx.active().unwrap();
+    for _ in 0..40 {
+        tx.emit(Event::Next)
+    }
+    let a = Target {
+        pid: 1,
+        window: 2,
+        focus: 3,
+    };
+    let b = Target { focus: 4, ..a };
+    tx.emit_with(Event::Toggle, || {
+        assert_eq!(f.binding(id, Ok(b)), Err(Reason::Unknown));
+        Ok(a)
+    });
+    assert_eq!(f.binding(id, Ok(b)), Ok(a));
+    let (bound, _) = f.stop(id).unwrap();
+    for _ in 0..3 {
+        assert_eq!(check(bound, Ok(b)), Err(Reason::Changed))
+    }
+    tx.emit(Event::Cancel);
+    assert!(!f.commit(id));
+    while rx.try_recv().is_ok() {}
+    tx.emit(Event::Polish);
+    let next = tx.active().unwrap();
+    f.cancel(id);
+    f.request_stop(id, Ok(b), Instant::now());
+    assert!(f.stop(next).is_none());
+    assert!(f.valid(next));
+    tx.emit_with(Event::Toggle, || Err(Reason::Secure));
+    assert_eq!(check(f.stop(next).unwrap().0, Ok(a)), Err(Reason::Secure));
+    assert!(f.commit(next));
+    assert!(!f.commit(next))
+}
 
 #[derive(Default)]
 pub struct Clipboard(Option<arboard::Clipboard>);
@@ -53,8 +321,14 @@ pub fn paste<C: PasteChannel>(channel: &mut C, bound: Bound, text: &str) -> Boun
     let _guard = SERIAL.lock().map_err(|_| Reason::Unknown)?;
     let target = check(bound, channel.target())?;
     let receipt = channel.replace_preserving_formats(text)?;
-    check(bound, channel.target())?;
-    channel.paste(target)?;
+    if let Err(reason) = check(bound, channel.target()).and_then(|t| channel.paste(t)) {
+        // Partial means delivery may already be in flight. All other errors
+        // here must be definitive pre-send rejections.
+        if reason != Reason::Partial && channel.current() == Some((receipt.change, receipt.owner)) {
+            channel.restore_if_current(receipt);
+        }
+        return Err(reason);
+    }
     std::thread::sleep(Duration::from_millis(300));
     if !channel.read_by(receipt.change, target) {
         return Err(Reason::Partial);
@@ -68,6 +342,7 @@ pub fn paste<C: PasteChannel>(channel: &mut C, bound: Bound, text: &str) -> Boun
 fn user_copy_wins() {
     struct Fake {
         changed: bool,
+        fail: Option<Reason>,
         read: bool,
         text: String,
     }
@@ -88,6 +363,9 @@ fn user_copy_wins() {
             })
         }
         fn paste(&mut self, _: Target) -> Result<(), Reason> {
+            if let Some(reason) = self.fail {
+                return Err(reason);
+            }
             if self.changed {
                 self.text = "user".into()
             }
@@ -103,6 +381,17 @@ fn user_copy_wins() {
             self.text = receipt.formats
         }
     }
+    for (reason, want) in [(Reason::Changed, "old"), (Reason::Partial, "dictation")] {
+        let mut f = Fake {
+            fail: Some(reason),
+            changed: false,
+            read: false,
+            text: "old".into(),
+        };
+        let t = f.target();
+        assert_eq!(paste(&mut f, t, "dictation"), Err(reason));
+        assert_eq!(f.text, want)
+    }
     for (changed, read, want) in [
         (true, true, "user"),
         (false, true, "old"),
@@ -110,6 +399,7 @@ fn user_copy_wins() {
     ] {
         let mut f = Fake {
             changed,
+            fail: None,
             read,
             text: "old".into(),
         };
@@ -117,4 +407,63 @@ fn user_copy_wins() {
         assert_eq!(paste(&mut f, t, "dictation").is_ok(), read);
         assert_eq!(f.text, want)
     }
+}
+
+/// GUITHREADINFO allows GUI_CARETBLINKING, but no unknown or modal flags.
+pub fn safe_gui_flags(flags: u32) -> bool {
+    flags & !1 == 0
+}
+pub fn expected_edit(
+    mut before: Vec<u16>,
+    start: usize,
+    end: usize,
+    limit: usize,
+    text: &str,
+) -> Option<Vec<u16>> {
+    if start > end || end > before.len() || text.contains('\0') {
+        return None;
+    }
+    let replacement = text.encode_utf16().collect::<Vec<_>>();
+    if before.len() - (end - start) + replacement.len() > limit {
+        return None;
+    }
+    before.splice(start..end, replacement);
+    Some(before)
+}
+#[test]
+fn native_edit_guards() {
+    assert!(safe_gui_flags(0) && safe_gui_flags(1));
+    assert!(!safe_gui_flags(2) && !safe_gui_flags(0x81));
+    assert_eq!(
+        expected_edit(vec![65, 66], 1, 2, 3, "😀").unwrap(),
+        "A😀".encode_utf16().collect::<Vec<_>>()
+    );
+    assert!(expected_edit(vec![65, 66], 1, 2, 2, "😀").is_none());
+}
+
+#[test]
+fn last_control_cancels_active_session() {
+    let (tx, rx, f) = channel();
+    let tray = tx.clone();
+    tx.emit(Event::Toggle);
+    drop(tx);
+    assert!(f.valid(1));
+    drop(tray);
+    assert!(rx.is_closed());
+    assert!(!f.valid(1))
+}
+
+#[tokio::test]
+async fn interrupt_inflight_without_polling_queue() {
+    let (tx, _rx, fence) = channel();
+    tx.emit(Event::Toggle);
+    let f = fence.clone();
+    let task = tokio::spawn(async move { f.invalidated(1).await });
+    tokio::task::yield_now().await;
+    tx.emit(Event::Cancel);
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+    fence.invalidated(1).await;
 }

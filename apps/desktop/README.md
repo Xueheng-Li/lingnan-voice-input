@@ -18,9 +18,11 @@ cargo run --locked -- --config /path/to/config.json
 
 - `--self-check` 与 `--dry-run` 均离线执行，默认使用内存合成信号，可带 PCM16 单 / 双声道 WAV。不会启动麦克风、请求 ASR 或操作剪贴板。
 - `--wav` 单独使用时读取本地文件，转成 16 kHz 单声道，逐段请求已运行的 ASR，标准输出只写清理后的全文。默认端点为 `http://127.0.0.1:19527`。要完全离线听写，需先运行已备好权重的 [本地服务](../../services/local-asr/README.md)。`--listen --seconds 8 --stdout` 用于虚拟麦验收，只向标准输出交付全文。两种模式的标准输出均含敏感内容。
-- 无参数进入托盘模式。终端空格切换、Esc 取消、q 退出。系统组合键默认 Ctrl+Shift+R，`--key K` 可改末键，Wayland 以 Portal 实际授权为准。Linux 通过托盘菜单操作，Windows 托盘左键切换、右键取消、中键复制未插入文字。无法确认左右按放时只提供切换。
-- 终端按 c 明确复制最近未插入的文字（最多 20 段，包含安全输入段）。待命时按 v 查看回退卡片，左右键选择，c 只复制当前条，Esc 收起。仅显式查看时在交互终端的备用屏幕显示正文。
-- `--endpoint` 覆盖主端点。只有麦克风会话显式指定 `--allow-fallback URL` 才允许向备用端点发送录音和热词。远端只接受 HTTPS，禁用重定向。令牌分别从进程环境 `ASR_API_KEY`、`ASR_FALLBACK_API_KEY` 读取，不写入配置。
+- 无参数进入托盘模式。终端空格切换、Esc 取消、q 退出。系统组合键默认 Ctrl+Shift+R，`--key K` 可改末键，Wayland 以 Portal 实际授权为准。Linux 通过托盘菜单操作，Windows 托盘左键切换、右键取消、中键复制未插入文字。Windows 与原生 X11 在会话期间尝试注册全局 Esc，冲突时使用托盘或终端取消。Wayland 仅使用 Portal 授权的切换。全部控制入口关闭会停止录音并退出。
+- 具备按放事件的增强终端还支持 F8 双击启动、三击请求本次标准模式润色，监听中单击停止。F9 按下启动，短按锁定，再按放停止，按满 350 ms 后释放结束。终端 p 和 Linux 托盘也能请求本次润色。未配置 LLM 时降级为原文并提示。
+- 终端按 c 明确复制最近未插入的文字（最多 20 段，包含安全输入段）。待命时按 v 查看回退卡片，左右键选择，c 只复制当前条，Esc 收起。仅显式查看时在交互终端的备用屏幕显示正文。复制失败时保留卡片，可重试或手动选择。
+- `--endpoint` 覆盖主端点。只有麦克风会话显式指定 `--allow-fallback URL` 才允许向备用端点发送录音和热词。远端只接受 HTTPS，禁用重定向。令牌分别从进程环境 `ASR_API_KEY`、`ASR_FALLBACK_API_KEY` 读取，不写入配置。主备模型名独立配置。回环服务默认同时发送 context 和 prompt，非回环服务默认仅发送 prompt。只有端点确认支持扩展时才将其对应的 asrContext 或 fallbackContext 设为 true。关闭热词后两个字段均省略。
+- 仅对默认本地主地址，可在授权备用端点时额外指定 `--recover-local`。切换到备用时并行请求系统启动已安装的用户服务 `lingnan-local-asr.service`（Linux）或 `LingnanLocalASR`（Windows），不安装服务或请求提权。服务不存在或权限不足时提示，仍会探测主线路。
 
 可选 JSON 配置在启动时读取，省略热词文本使用 macOS 种子，显式空串保持清空。关闭注入仍保护词库名称。支持 `standard`、`realtime`、`hybrid`，切段引擎可选 `silero` 或 `energy`。标准 Silero 静音时长可选 0.6、0.8、1.2 秒。设备 UID 取自 `--list-devices` 左列。
 
@@ -36,7 +38,11 @@ cargo run --locked -- --config /path/to/config.json
   "autoSendAfterStopEnabled": false,
   "copyFullSessionToClipboardOnStop": true,
   "preferredInputDeviceUID": null,
-  "asrBaseURL": "http://127.0.0.1:19527"
+  "asrBaseURL": "http://127.0.0.1:19527",
+  "asrModel": "Qwen3-ASR-1.7B",
+  "fallbackModel": "Qwen3-ASR-1.7B",
+  "asrContext": null,
+  "fallbackContext": null
 }
 ```
 
@@ -50,11 +56,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 # 仅在已设置以上两个变量时运行实际模型对照
 cargo test --locked -p lingnan-core --test vad onnx_reference -- --ignored
+# Linux 缺库、错库和恢复，另可指定 ORT_OLD_DYLIB_PATH 测试不兼容旧库
+cargo test --locked -p lingnan-voice-desktop --test cli invalid_runtime_cannot_deadlock -- --ignored
 ```
 
 ## 待独立复核的边界
 
-- 已迁移的入口为终端状态胶囊、回退卡片和托盘基础控制。原版浮窗、光标圆点、动画、完整菜单、全局 Esc、长按和多击事件源及 46 张快照仍待实现或验收。三击临时转标准及 AI 降级已有核心测试，尚未接入 LLM、历史或会议。
+- 已迁移的入口为终端状态胶囊、回退卡片和托盘基础控制。原版浮窗、光标圆点、动画、完整菜单、系统级左右修饰键手势及 46 张快照仍待实现或验收。尚未接入 LLM、历史或会议。
 - Linux 通过 Portal 或原生 X11 绑定热键。Portal 无键盘注入权限，X11 焦点也不能证明密码框、输入法状态和目标已读取剪贴板。当前 Linux 统一手动复制。XTest 适配器和串行临时粘贴恢复协议已分离，未接入可验证全部格式、所有权与读取方的原生通道。未知安全状态与安全输入都排除在会话末自动复制之外。
-- Windows 使用 WASAPI、RegisterHotKey、进程令牌完整性比较和 Unicode SendInput，仅考虑可验证的 Win32 Edit。其他控件、焦点不明、IME 无法确认或部分写入转卡片。Windows 双架构仍需实机验证。
-- 音频以 512 样本为决策单位，能量回退也使用该帧长，与 Swift 的原生 tap 和轮询调度存在时间粒度差异。无法验证编辑范围时混合模式只提交定稿。流中断、超时或队列溢出时终止并提示不完整。自动重建设备、恢复会话、自动拉起本地服务、系统密钥存储、完整音频语料对照及发行包均待后续工作。
+- Windows 使用 WASAPI、RegisterHotKey、进程令牌完整性比较和 Unicode SendInput，仅考虑可验证的 Win32 Edit。按 UTF-16 选区与控件长度上限预检，输入后在内存中核对控件全文，不持久化控件内容。其他控件、焦点不明、IME 无法确认或部分写入转卡片。Windows 双架构仍需实机验证。
+- 音频以 512 样本为决策单位，能量回退也使用该帧长，与 Swift 的原生 tap 和轮询调度存在时间粒度差异。无法验证编辑范围时混合模式只提交定稿。默认设备改变、设备失效或 1.8 秒无回调时尝试重建采集流，确认新回调后恢复。明确权限错误、时间戳断裂或溢出时终止，可能缺段时禁自动发送和全文复制。阻塞的驱动调用不能强制终止，已结束的会话拒收迟到结果。
+- 连续录音接近 300 秒时提醒，跨过默认同步上限时按 299 秒分批，保留余音与检测器状态。未自动上传到异步任务接口。端点自定义更低限制或处理长段超时时仍可能缺段。文件模式分块读取，出错保留原文件供重试。麦克风会话不落盘，无法重放丢失的录音。
+- 在途请求最多排空 12 秒，手动尾段只请求一次，单次 10 秒，停止后总期限 15 秒。服务返回非 eos 的 stopped 时作为残稿保留供手动核对，文件模式报错且不输出全文。系统密钥存储、完整音频语料对照及发行包待后续工作。

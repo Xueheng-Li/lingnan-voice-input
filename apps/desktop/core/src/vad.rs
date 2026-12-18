@@ -11,6 +11,49 @@ pub trait Probability: Send {
     fn step(&mut self, frame: &[f32; 512]) -> Result<f32>;
     fn reset(&mut self);
 }
+/// ort rc.12's load-dynamic error constructor re-enters its OnceLock.
+/// Resolve the C ABI independently and only publish a validated, pinned API.
+fn install_runtime(path: &Path) -> Result<()> {
+    use libloading::{Library, Symbol};
+    use std::{ffi::CStr, sync::OnceLock};
+    static RUNTIME: OnceLock<(std::path::PathBuf, Library)> = OnceLock::new();
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let path = path.canonicalize()?;
+    let _guard = INIT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("运行库初始化失败"))?;
+    if let Some((loaded, _)) = RUNTIME.get() {
+        ensure!(loaded == &path, "运行库已加载，请重启后切换");
+        return Ok(());
+    }
+    // SAFETY: only a user-selected, trusted native library is accepted. GetApi
+    // negotiates the exact table layout. Keep its code mapped for process lifetime.
+    unsafe {
+        let lib = Library::new(&path)?;
+        let get: Symbol<unsafe extern "system" fn() -> *const ort::sys::OrtApiBase> =
+            lib.get(b"OrtGetApiBase")?;
+        let base = get()
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("缺少 OrtApiBase"))?;
+        let v = (base.GetVersionString)();
+        ensure!(!v.is_null(), "缺少 ORT 版本");
+        let version = CStr::from_ptr(v).to_str()?;
+        let mut parts = version.split('.');
+        ensure!(
+            parts.next() == Some("1")
+                && parts
+                    .next()
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| n >= ort::MINOR_VERSION),
+            "不兼容的 ORT 版本"
+        );
+        let api = (base.GetApi)(ort::MINOR_VERSION);
+        ensure!(!api.is_null(), "运行库缺少所需的 ORT API");
+        ensure!(ort::set_api(api.read()), "ORT API 已由其他组件设置");
+        RUNTIME.get_or_init(|| (path, lib));
+    }
+    Ok(())
+}
 pub struct Silero {
     session: Session,
     history: [f32; 64],
@@ -23,7 +66,7 @@ impl Silero {
             format!("{:x}", Sha256::digest(&bytes)) == SILERO_SHA256,
             "Silero 6.2.3 校验失败"
         );
-        ort::init_from(runtime)?.commit();
+        install_runtime(runtime)?;
         let session = Session::builder()?
             .with_intra_threads(1)
             .map_err(|e| anyhow::anyhow!("{}", e))?
@@ -189,6 +232,9 @@ impl Pipeline {
             discarded: 0,
         }
     }
+    pub fn nearing_limit(&self) -> bool {
+        self.buffer.len() + self.pending.len() >= 290 * 16000
+    }
     pub fn fell_back(&self) -> bool {
         self.settings.engine == Engine::Silero && self.model.is_none()
     }
@@ -238,11 +284,32 @@ impl Pipeline {
                 self.speech
                     .commit(self.settings.mode, self.settings.silence_ms)
             } else {
+                // Bound leading silence without discarding a recent weak tail.
+                let abandoned =
+                    self.energy.activity.voiced < 8000 && self.energy.activity.quiet >= 12 * 16000;
+                if abandoned {
+                    self.energy.reset()
+                }
+                if !self.energy.heard && self.buffer.len() > 16000 {
+                    self.buffer.drain(..self.buffer.len() - 8192);
+                }
                 self.energy.commit(self.settings.mode)
             };
+            // Transport boundary only: retain the final second and keep the
+            // detector state, so a long utterance is not treated as a pause.
+            if self.buffer.len() > 300 * 16000 {
+                let tail = self.buffer.split_off(299 * 16000);
+                segments.push(std::mem::replace(&mut self.buffer, tail));
+                self.last_partial = 0;
+            }
             if commit && let Some(segment) = self.flush(false) {
                 segments.push(segment)
             }
+        }
+        if self.buffer.len() + self.pending.len() > 300 * 16000 {
+            let tail = self.buffer.split_off(299 * 16000);
+            segments.push(std::mem::replace(&mut self.buffer, tail));
+            self.last_partial = 0;
         }
         segments
     }
@@ -317,4 +384,12 @@ impl Pipeline {
             None
         }
     }
+}
+
+#[test]
+fn runtime_load_errors_need_no_ort_api() {
+    // Also exercised in CI on machines without Silero or an installed ORT.
+    let exe = std::env::current_exe().unwrap();
+    assert!(install_runtime(&exe.with_extension("missing-runtime")).is_err());
+    assert!(install_runtime(&exe).is_err());
 }

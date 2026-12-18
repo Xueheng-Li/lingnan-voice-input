@@ -52,27 +52,39 @@ impl Resampler {
         Some(value)
     }
 }
-pub fn read_wav(path: &Path) -> Result<Vec<f32>> {
-    let mut reader = hound::WavReader::open(path)?;
+pub fn read_wav(path: &Path) -> Result<impl Iterator<Item = Result<Vec<f32>>> + use<>> {
+    let reader = hound::WavReader::open(path)?;
     let spec = reader.spec();
     ensure!(
         spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample == 16,
         "需要 PCM16 WAV"
     );
     let mut resampler = Resampler::new(spec.sample_rate, spec.channels as usize)?;
-    let mut samples = Vec::new();
-    let mut block = Vec::new();
-    for s in reader.samples::<i16>() {
-        block.push(s? as f32 / 32767.);
-        if block.len() == 8192 {
-            samples.extend(resampler.push(&block)?);
-            block.clear()
+    ensure!(reader.len() != 0, "空 WAV");
+    let mut samples = reader.into_samples::<i16>();
+    let mut done = false;
+    Ok(std::iter::from_fn(move || {
+        if done {
+            return None;
         }
-    }
-    samples.extend(resampler.push(&block)?);
-    samples.extend(resampler.drain());
-    ensure!(!samples.is_empty(), "空 WAV");
-    Ok(samples)
+        let mut block = Vec::with_capacity(8192);
+        for sample in samples.by_ref().take(8192) {
+            match sample {
+                Ok(s) => block.push(s as f32 / 32767.),
+                Err(e) => {
+                    done = true;
+                    return Some(Err(e.into()));
+                }
+            }
+        }
+        done = block.len() < 8192;
+        Some(resampler.push(&block).map(|mut samples| {
+            if done {
+                samples.extend(resampler.drain())
+            }
+            samples
+        }))
+    }))
 }
 pub fn wav(samples: &[f32]) -> Result<Vec<u8>> {
     let mut bytes = Cursor::new(Vec::new());
@@ -105,5 +117,21 @@ fn stereo_clock_and_header() {
         assert_eq!(&b[..4], b"RIFF");
         assert_eq!(&b[24..28], &RATE.to_le_bytes());
         assert_eq!(b.len(), 32044)
+    }
+}
+
+#[test]
+fn device_clocks_and_antiphase() {
+    for rate in [44100, 48000] {
+        let mut resampler = Resampler::new(rate, 2).unwrap();
+        let mut samples = Vec::new();
+        for frame in 0..rate + 1 {
+            let t = frame as f32 / rate as f32;
+            let signal = (std::f32::consts::PI * 16000. * t * t).sin();
+            samples.extend(resampler.push(&[signal, -signal]).unwrap());
+        }
+        samples.extend(resampler.drain());
+        assert_eq!(samples, vec![0.; 16001]);
+        assert!(resampler.drain().is_none());
     }
 }

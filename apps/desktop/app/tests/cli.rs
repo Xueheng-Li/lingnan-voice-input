@@ -20,6 +20,11 @@ fn offline_checks() {
 }
 #[test]
 fn file_to_local_endpoint() {
+    for reason in ["eos", "deadline", "cancelled", "max_tokens"] {
+        check_file(reason)
+    }
+}
+fn check_file(reason: &'static str) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("input.wav");
     std::fs::write(&path, lingnan_core::audio::wav(&[0.1; 16000]).unwrap()).unwrap();
@@ -37,7 +42,7 @@ fn file_to_local_endpoint() {
                 break;
             }
         }
-        let body = r#"{"text":"嗯，设设计。"}"#;
+        let body = format!(r#"{{"text":"嗯，设设计。","stopped":"{reason}"}}"#);
         write!(
             socket,
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
@@ -54,7 +59,80 @@ fn file_to_local_endpoint() {
         .arg(format!("http://{addr}"))
         .output()
         .unwrap();
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "设计。");
+    if reason == "eos" {
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "设计。");
+    } else {
+        assert!(!out.status.success());
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("残稿"))
+    }
     server.join().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn bounded(cmd: &mut Command) -> std::process::Output {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > Duration::from_secs(3) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child hung")
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    child.wait_with_output().unwrap()
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn exits_without_controls() {
+    for wayland in [false, true] {
+        let mut cmd = client();
+        cmd.env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("XDG_SESSION_TYPE")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/missing");
+        if wayland {
+            cmd.env("WAYLAND_DISPLAY", "wayland-no-session");
+        }
+        let out = bounded(&mut cmd);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("没有可用控制入口"))
+    }
+}
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires SILERO_MODEL and ORT_DYLIB_PATH, optionally ORT_OLD_DYLIB_PATH"]
+fn invalid_runtime_cannot_deadlock() {
+    let good = std::env::var_os("ORT_DYLIB_PATH").unwrap();
+    let mut bad = vec![
+        "/missing".into(),
+        std::fs::canonicalize("/proc/self/exe")
+            .unwrap()
+            .into_os_string(),
+    ];
+    if let Ok(lib) = std::env::var("ORT_OLD_DYLIB_PATH") {
+        bad.push(lib.into())
+    }
+    if std::path::Path::new("/lib/x86_64-linux-gnu/libc.so.6").exists() {
+        bad.push("/lib/x86_64-linux-gnu/libc.so.6".into())
+    }
+    for lib in bad.into_iter().chain([good.clone()]) {
+        let out = bounded(client().arg("--self-check").env("ORT_DYLIB_PATH", &lib));
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).contains("本次已回退能量法"),
+            lib != good
+        )
+    }
 }
