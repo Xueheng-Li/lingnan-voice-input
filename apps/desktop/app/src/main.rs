@@ -251,6 +251,10 @@ async fn main() -> Result<()> {
                 || args.list_devices),
             "图形入口不能与录音或文件选项同时启用"
         );
+        #[cfg(target_os = "linux")]
+        if !args.gui_demo {
+            lingnan_platform::linux::remote::init(false);
+        }
         return gui::standalone(
             path,
             if args.gui_demo {
@@ -316,6 +320,10 @@ async fn main() -> Result<()> {
         .then(|| terminal(tx.clone(), config.terminal_gestures))
         .transpose()?;
     let (status, updates) = tokio::sync::watch::channel("待命".to_owned());
+    #[cfg(target_os = "linux")]
+    if !args.stdout {
+        lingnan_platform::linux::init_insertion();
+    }
     let mut ui = live::Ui {
         gui: if args.stdout {
             None

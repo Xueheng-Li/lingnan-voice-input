@@ -55,6 +55,7 @@ Before installing dependencies or changing my system, ask me one concise set of 
 3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
 Once I reply, follow only the steps for my platform. On Windows / Linux, reuse the current checkout if it contains apps/desktop. Otherwise, clone the repository. Follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
+On Linux, detect the distribution (apt on Debian/Ubuntu, dnf on Fedora) and desktop protocol (XDG_SESSION_TYPE / WAYLAND_DISPLAY), then during final verification list only the system portal permissions I need to grant manually on Wayland (GlobalShortcuts and RemoteDesktop) or use native X11 auto-paste on X11.
 
 On macOS, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
 1. Clone the repository (for example to ~/lingnan-voice-input) and verify macOS, Xcode CLI tools, and xcodegen.

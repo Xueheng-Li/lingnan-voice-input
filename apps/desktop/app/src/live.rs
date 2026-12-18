@@ -38,9 +38,9 @@ impl Ui {
             gui.send(m);
         }
     }
-    fn add_card(&mut self, card: Card) {
+    fn add_card(&mut self, card: Card, copied: bool) {
         if !self.stdout {
-            self.show(Message::Card(card.clone()));
+            self.show(Message::Card(card.clone(), copied));
             self.cards.remember(card);
         }
     }
@@ -296,7 +296,42 @@ fn terminal_status_preserves_uncertain_warning_before_partial_success_and_failur
     assert_eq!(tone(&t, true), Tone::Error);
 }
 
+// Only the committed Linux session can publish its recovery card. Keep
+// display text separate from Transcript's privacy-filtered clipboard text.
+#[derive(Default)]
+struct SessionCard {
+    text: String,
+    reason: Option<Reason>,
+    inserted: bool,
+    uncertain: bool,
+}
+impl SessionCard {
+    fn record(&mut self, text: &str, card: Option<&Card>) {
+        self.text.push_str(text);
+        if let Some(card) = card {
+            self.uncertain |= card.possible_prefix;
+            if self.reason.is_none()
+                || matches!(
+                    card.reason,
+                    Reason::Secure | Reason::Unknown | Reason::Elevated | Reason::Incomplete
+                )
+            {
+                self.reason = Some(card.reason);
+            }
+        } else {
+            self.inserted = true
+        }
+    }
+    fn finish(self) -> Option<Card> {
+        Some(Card {
+            text: self.text,
+            reason: self.reason?,
+            possible_prefix: self.uncertain || self.inserted,
+        })
+    }
+}
 struct Completion {
+    copied: bool,
     status: String,
     face: Face,
 }
@@ -372,7 +407,11 @@ fn finalize_at(
     committed.then(|| {
         let status = finish_status(t, failed, sent, copied);
         let face = terminal_face(t, failed, copied, &status);
-        Completion { status, face }
+        Completion {
+            status,
+            face,
+            copied,
+        }
     })
 }
 
@@ -441,7 +480,11 @@ pub async fn run(
         "没有卡片交付入口，无法开始听写"
     );
     let mut session = Session::new(id, fallback.is_some());
-    let settings = cfg.snapshot(triple, false);
+    let mut settings = cfg.snapshot(triple, false);
+    if cfg!(target_os = "linux") {
+        settings.send = false;
+    }
+    let mut recovery = SessionCard::default();
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
@@ -773,11 +816,18 @@ pub async fn run(
                     if let Failure::Incomplete(text) = e
                         && !text.is_empty()
                     {
-                        ui.add_card(Card {
+                        let card = Card {
                             text,
                             reason: Reason::Incomplete,
                             possible_prefix: false,
-                        });
+                        };
+                        if cfg!(target_os = "linux") {
+                            if !ui.stdout {
+                                recovery.record(&card.text, Some(&card))
+                            }
+                        } else {
+                            ui.add_card(card, false)
+                        }
                     }
                     continue;
                 }
@@ -790,13 +840,20 @@ pub async fn run(
                 continue;
             }
             let attempt = insert(Native, target, &text, fence.clone(), id).await;
-            if let Some(card) = transcript.record_attempt(&text, attempt) {
+            let card = transcript.record_attempt(&text, attempt);
+            if cfg!(target_os = "linux") {
+                recovery.record(&text, card.as_ref());
+            }
+            if let Some(card) = card {
                 failed |= card.possible_prefix;
+                if cfg!(target_os = "linux") {
+                    continue;
+                }
                 let status = format!("{} · 可手动核对全文", card.message());
                 eprintln!("\r【{status}】\r");
                 ui.status.send_replace(status);
                 ui.show(Message::Slot("这段未插入，见右下角".into(), false));
-                ui.add_card(card)
+                ui.add_card(card, false)
             } else {
                 use unicode_segmentation::UnicodeSegmentation;
                 ui.show(Message::Slot(
@@ -811,12 +868,17 @@ pub async fn run(
         if fence.commit(id) && !failed {
             println!("{output}")
         }
-    } else if let Some(Completion { status, face }) =
-        finalize(id, &fence, &settings, &transcript, failed, &Native, |s| {
-            ui.clipboard.write(s).is_ok()
-        })
-    {
+    } else if let Some(Completion {
+        status,
+        face,
+        copied,
+    }) = finalize(id, &fence, &settings, &transcript, failed, &Native, |s| {
+        ui.clipboard.write(s).is_ok()
+    }) {
         eprintln!("【{status}】\r");
+        if let Some(card) = recovery.finish() {
+            ui.add_card(card, copied);
+        }
         ui.show(Message::State(face));
         ui.status.send_replace(status);
     } else {
@@ -834,6 +896,81 @@ mod tests {
     use super::*;
     use lingnan_core::insertion::Target;
     use lingnan_platform::desktop::{Events, channel};
+    #[test]
+    fn session_card_is_merged_once_and_copy_requires_clean_commit() {
+        for reason in [
+            Reason::Unsupported,
+            Reason::Unknown,
+            Reason::Elevated,
+            Reason::Secure,
+            Reason::Incomplete,
+            Reason::Partial,
+        ] {
+            for enabled in [true, false] {
+                let mut t = Transcript::default();
+                let mut recovery = SessionCard::default();
+                let (tx, _rx, fence) = channel();
+                tx.emit(Event::Toggle);
+                for (text, why) in [
+                    ("第一段，", Reason::Unsupported),
+                    ("第二段", reason),
+                    ("。", Reason::Unsupported),
+                ] {
+                    let card = t.record(text, Err(why));
+                    recovery.record(text, card.as_ref());
+                }
+                fence.capture_stop(1, || Ok(SAFE));
+                let settings = Config {
+                    copy_full_text: enabled,
+                    ..Default::default()
+                }
+                .snapshot(false, false);
+                let mut writes = vec![];
+                let result = finalize(
+                    1,
+                    &fence,
+                    &settings,
+                    &t,
+                    reason == Reason::Incomplete,
+                    &TimedDesktop::default(),
+                    |s| {
+                        writes.push(s.to_owned());
+                        true
+                    },
+                )
+                .unwrap();
+                let allowed = enabled && reason == Reason::Unsupported;
+                assert_eq!(result.copied, allowed);
+                let card = recovery.finish().unwrap();
+                assert_eq!(card.text, "第一段，第二段。");
+                assert_eq!(card.possible_prefix, reason == Reason::Partial);
+                if allowed {
+                    assert_eq!(writes, [card.text]);
+                } else {
+                    assert!(writes.is_empty());
+                }
+            }
+        }
+    }
+    #[test]
+    fn silent_delivery_and_mixed_session_recovery() {
+        let mut recovery = SessionCard::default();
+        recovery.record("成功", None);
+        assert!(recovery.finish().is_none());
+        let mut recovery = SessionCard::default();
+        recovery.record("成功", None);
+        recovery.record(
+            "后段",
+            Some(&Card {
+                text: "后段".into(),
+                reason: Reason::Changed,
+                possible_prefix: false,
+            }),
+        );
+        let card = recovery.finish().unwrap();
+        assert!(card.possible_prefix);
+        assert_eq!(card.text, "成功后段");
+    }
     struct Mock(Events);
     impl Desktop for Mock {
         fn target(&self) -> Bound {

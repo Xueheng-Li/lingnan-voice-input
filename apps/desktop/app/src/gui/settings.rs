@@ -11,6 +11,14 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+pub fn height() -> u32 {
+    #[cfg(target_os = "linux")]
+    if lingnan_platform::linux::wayland() {
+        return 630;
+    }
+    560
+}
+
 pub fn default_path() -> Result<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA").map(PathBuf::from);
@@ -194,6 +202,23 @@ impl Editor {
         ui.weak("后端模式按服务端模型名选择。远程 ASR 请使用 HTTPS。");
         ui.separator();
         ui.heading("听写");
+        #[cfg(target_os = "linux")]
+        if lingnan_platform::linux::wayland() {
+            use lingnan_platform::linux::remote::{self, Status};
+            let state = remote::status();
+            ui.horizontal(|ui| {
+                ui.label(format!("Wayland 自动上屏：{}", state.label()));
+                if ui
+                    .add_enabled(state != Status::Requesting, Button::new(state.action()))
+                    .clicked()
+                {
+                    remote::authorize()
+                }
+            });
+            ui.weak("授权后向当前光标发送 Ctrl+V。部分应用不报告密码框，请勿听写密码。");
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
         egui::Grid::new("dictation")
             .spacing([16., 9.])
             .show(ui, |ui| {
@@ -246,6 +271,7 @@ impl Editor {
         ui.horizontal(|ui| {
             ui.checkbox(&mut c.remove_disfluencies, "去除语气词和口吃");
             ui.checkbox(&mut c.copy_full_text, "结束后复制全文到剪贴板");
+            #[cfg(windows)]
             ui.checkbox(&mut c.auto_send, "自动发送（回车）");
         });
         ui.weak("热键修改需重启。标准模式下能量法静音 1.8 秒切段，Silero 不可用时回退能量法。");

@@ -1823,10 +1823,14 @@ dependencies = [
  "futures-util",
  "ksni",
  "lingnan-core",
+ "rustix 1.1.6",
  "serde_json",
+ "tempfile",
  "tokio",
  "windows-sys 0.61.2",
+ "wl-clipboard-rs",
  "x11rb",
+ "zbus",
 ]
 
 [[package]]

@@ -7,6 +7,7 @@ use lingnan_platform::desktop::Clipboard;
 pub struct View {
     pub cards: Cards,
     pub hover: bool,
+    pub auto_copied: bool,
     feedback: Option<(Option<usize>, bool, u64)>,
     clipboard: Clipboard,
     generation: u64,
@@ -25,6 +26,11 @@ fn header(item: &Card, n: usize) -> (String, String) {
             "目标权限较高，没有粘贴",
             "当前窗口以管理员身份运行；可复制后粘贴",
         ),
+        #[cfg(target_os = "linux")]
+        Reason::Unsupported => (
+            "听写全文，未自动粘贴",
+            "复制后按 Ctrl+V，终端通常使用 Ctrl+Shift+V",
+        ),
         Reason::Incomplete => ("转写不完整，没有粘贴", "以下为残稿，请先核对内容"),
         _ => ("这段没有插入", item.message()),
     };
@@ -41,6 +47,7 @@ fn header(item: &Card, n: usize) -> (String, String) {
 }
 impl View {
     pub fn show(&mut self, item: Option<Card>, now: u64) {
+        self.auto_copied = false;
         self.feedback = None;
         self.generation += 1;
         if let Some(item) = item {
@@ -121,7 +128,21 @@ impl View {
         let Some(item) = self.cards.batch.last() else {
             return 160;
         };
-        let (title, detail) = header(item, n);
+        let (title, detail) = if self.auto_copied {
+            (
+                "听写全文".into(),
+                if item.possible_prefix {
+                    "已复制，请核对已插入的部分后再粘贴"
+                } else {
+                    "已复制，可直接 Ctrl+V"
+                }
+                .into(),
+            )
+        } else if item.possible_prefix && cfg!(target_os = "linux") {
+            ("听写全文".into(), "请核对已插入的部分，避免重复粘贴".into())
+        } else {
+            header(item, n)
+        };
         let mut action = None;
         let mut close = false;
         ui.painter().rect_filled(ui.max_rect(), 0, HUD);

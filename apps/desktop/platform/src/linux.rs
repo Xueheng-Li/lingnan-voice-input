@@ -10,22 +10,83 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+mod clipboard;
+mod focus;
+pub mod remote;
+use lingnan_core::insertion::{Attempt, Target, check};
+
 pub struct Native;
 impl Desktop for Native {
-    // Neither X focus nor the Portal proves password / IME state or read receipt.
     fn target(&self) -> Bound {
-        Err(Reason::Unknown)
+        let generation = focus::snapshot()?;
+        // Wayland has no global window handle. Bind to the grant generation
+        // and observed focus epoch. Epoch zero supports copy only.
+        let window = if wayland() {
+            remote::epoch()
+        } else {
+            let (c, _) = x11rb::connect(None).map_err(|_| Reason::Unknown)?;
+            let xid = c
+                .get_input_focus()
+                .map_err(|_| Reason::Unknown)?
+                .reply()
+                .map_err(|_| Reason::Unknown)?
+                .focus;
+            if xid > 1 { xid as usize } else { 0 }
+        };
+        Ok(Target {
+            pid: 0,
+            window,
+            focus: generation,
+        })
     }
-    fn insert(&self, _: Bound, _: &str) -> Bound {
-        self.target()
+    fn insert(&self, b: Bound, text: &str) -> Bound {
+        self.deliver(b, text, &|| true).result
+    }
+    fn deliver(&self, b: Bound, text: &str, valid: &dyn Fn() -> bool) -> Attempt {
+        let mut dispatched = false;
+        let result = (|| {
+            let target = check(b, self.target())?;
+            if target.window == 0 {
+                return Err(Reason::Unsupported);
+            }
+            let current = || valid() && self.target() == b;
+            let result = clipboard::transaction(text, &current, |guard| {
+                if wayland() {
+                    remote::paste(target.window, guard)
+                } else if guard() {
+                    paste_guarded(target.window as u32, guard).map_err(|_| Reason::Partial)
+                } else {
+                    Err(Reason::Changed)
+                }
+            });
+            dispatched = result.is_ok() || result == Err(Reason::Partial);
+            check(b, self.target())?;
+            result.map(|()| target)
+        })();
+        Attempt { dispatched, result }
+    }
+    fn guarded(&self, b: Bound, text: Option<&str>, valid: &dyn Fn() -> bool) -> Bound {
+        match text {
+            Some(t) => self.deliver(b, t, valid).result,
+            None => self.enter(b),
+        }
     }
     fn enter(&self, _: Bound) -> Bound {
-        self.target()
+        Err(Reason::Unsupported)
     }
 }
-fn wayland() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|s| s == "wayland")
+fn session_is_wayland(session: Option<&str>, display: bool) -> bool {
+    match session {
+        Some("x11") => false,
+        Some("wayland") => true,
+        _ => display,
+    }
+}
+pub fn wayland() -> bool {
+    session_is_wayland(
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()),
+    )
 }
 async fn portal(tx: Events, key: char) -> Result<()> {
     let proxy = GlobalShortcuts::new().await?;
@@ -150,6 +211,9 @@ fn x11(tx: Events, key: char, display: Option<&str>) -> Result<()> {
 }
 /// Low-level adapter for a verified X11 paste transaction. Never used under XWayland.
 pub fn simulate_paste(focus: u32) -> Result<()> {
+    paste_guarded(focus, &|| true)
+}
+fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool) -> Result<()> {
     ensure!(!wayland(), "Wayland 禁止注入");
     let (c, _) = x11rb::connect(None)?;
     let ctrl = code(&c, 0xffe3)?;
@@ -158,15 +222,20 @@ pub fn simulate_paste(focus: u32) -> Result<()> {
         focus > 1 && c.get_input_focus()?.reply()?.focus == focus,
         "焦点已改变"
     );
-    for (kind, key) in [
-        (KEY_PRESS_EVENT, ctrl),
-        (KEY_PRESS_EVENT, v),
-        (KEY_RELEASE_EVENT, v),
-        (KEY_RELEASE_EVENT, ctrl),
-    ] {
-        xtest::fake_input(&c, kind, key, 0, 0, 0, 0, 0)?.check()?
-    }
-    Ok(())
+    let emit = |kind, key| -> Result<()> {
+        xtest::fake_input(&c, kind, key, 0, 0, 0, 0, 0)?.check()?;
+        Ok(())
+    };
+    ensure!(valid(), "已取消");
+    emit(KEY_PRESS_EVENT, ctrl)?;
+    let result = (|| {
+        ensure!(valid(), "已取消");
+        let down = emit(KEY_PRESS_EVENT, v);
+        let up = emit(KEY_RELEASE_EVENT, v);
+        down.and(up)
+    })();
+    let released = emit(KEY_RELEASE_EVENT, ctrl);
+    result.and(released)
 }
 struct Tray(Events, String);
 impl ksni::Tray for Tray {
@@ -192,6 +261,18 @@ impl ksni::Tray for Tray {
             ..Default::default()
         };
         let mut menu = vec![status.into()];
+        if wayland() {
+            let state = remote::status();
+            menu.push(
+                ksni::menu::StandardItem {
+                    label: format!("Wayland 自动上屏：{} · {}", state.label(), state.action()),
+                    enabled: self.0.active().is_none() && state != remote::Status::Requesting,
+                    activate: Box::new(|_: &mut Self| remote::authorize()),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         menu.extend(crate::desktop::MENU.iter().copied().map(|(label, event)| {
             ksni::menu::StandardItem {
                 enabled: crate::desktop::available(event, self.0.active().is_some()),
@@ -209,12 +290,14 @@ impl ksni::Tray for Tray {
 pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
     let tray = tx.clone();
     tokio::spawn(async move {
+        let mut auth = remote::subscribe();
         let initial = status.borrow_and_update().clone();
         match Tray(tray.clone(), initial).spawn().await {
             Ok(handle) => {
                 let _tray = tray.attach(Surface::Tray);
                 loop {
                     tokio::select! {
+                        changed=auth.changed()=>if changed.is_err(){break},
                         changed=status.changed()=>if changed.is_err(){break},
                         _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else{continue}
                     }
@@ -272,6 +355,19 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line)?;
     let display = format!(":{}", line.trim().parse::<u16>()?);
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "linux::paste_on_isolated_display",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("DISPLAY", &display)
+        .env("XDG_SESSION_TYPE", "x11")
+        .env_remove("WAYLAND_DISPLAY")
+        .env("VOICE2TEXT_XVFB", &display)
+        .status()?;
+    ensure!(status.success(), "X11 粘贴回归失败");
     let (c, screen) = x11rb::connect(Some(&display))?;
     let root = c.setup().roots[screen].root;
     let masks = lock_masks(&c)?;
@@ -333,4 +429,85 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     }
     drop(rx);
     listener.join().unwrap()
+}
+
+pub fn init_insertion() {
+    focus::start();
+    remote::init(true);
+}
+
+#[test]
+fn native_session_wins_over_stale_environment() {
+    assert!(session_is_wayland(Some("wayland"), false));
+    assert!(!session_is_wayland(Some("x11"), true));
+    assert!(session_is_wayland(None, true));
+    assert!(!session_is_wayland(None, false));
+}
+
+#[test]
+#[ignore = "child process of escape_under_caps_and_num_lock"]
+fn paste_on_isolated_display() -> Result<()> {
+    use std::time::{Duration, Instant};
+    let Ok(display) = std::env::var("VOICE2TEXT_XVFB") else {
+        return Ok(());
+    };
+    assert_eq!(display, std::env::var("DISPLAY")?);
+    let (c, screen) = x11rb::connect(None)?;
+    let w = c.generate_id()?;
+    c.create_window(
+        0,
+        w,
+        c.setup().roots[screen].root,
+        0,
+        0,
+        100,
+        100,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+    )?
+    .check()?;
+    c.map_window(w)?.check()?;
+    c.set_input_focus(InputFocus::PARENT, w, 0u32)?.check()?;
+    let bound = Native.target();
+    assert_eq!(bound.unwrap().window, w as usize);
+    let mut clipboard = arboard::Clipboard::new()?;
+    clipboard.set_html("<b>原文</b>", Some("原文"))?;
+    assert!(Native.deliver(bound, "取消", &|| false).result.is_err());
+    let ctrl = code(&c, 0xffe3)?;
+    let v = code(&c, 0x76)?;
+    for concurrent in [false, true] {
+        let worker = std::thread::spawn(move || Native.insert(bound, "新文字"));
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut keys = vec![];
+        while keys.len() < 4 && Instant::now() < until {
+            match c.poll_for_event()? {
+                Some(XEvent::KeyPress(event)) => {
+                    keys.push((event.detail, true));
+                    if event.detail == v {
+                        assert_eq!(clipboard.get_text()?, "新文字");
+                        if concurrent {
+                            clipboard.set_text("用户复制")?;
+                        }
+                    }
+                }
+                Some(XEvent::KeyRelease(event)) => keys.push((event.detail, false)),
+                _ => std::thread::sleep(Duration::from_millis(3)),
+            }
+        }
+        assert_eq!(worker.join().unwrap(), bound);
+        assert_eq!(keys, [(ctrl, true), (v, true), (v, false), (ctrl, false)]);
+        assert_eq!(
+            clipboard.get_text()?,
+            if concurrent { "用户复制" } else { "原文" }
+        );
+        if !concurrent {
+            assert_eq!(clipboard.get().html()?, "<b>原文</b>");
+        }
+    }
+    c.set_input_focus(InputFocus::NONE, 0u32, 0u32)?.check()?;
+    assert_eq!(Native.insert(bound, "焦点改变"), Err(Reason::Changed));
+    assert_eq!(clipboard.get_text()?, "用户复制");
+    Ok(())
 }

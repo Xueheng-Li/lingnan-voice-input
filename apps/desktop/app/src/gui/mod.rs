@@ -28,7 +28,7 @@ pub enum Message {
     State(Face),
     Level(f32),
     Slot(String, bool),
-    Card(Card),
+    Card(Card, bool),
     Review,
     Settings(bool),
     Demo,
@@ -109,7 +109,7 @@ struct App {
 impl App {
     fn run(path: PathBuf, el: EventLoop<Message>, standalone: bool) -> Result<()> {
         // A regular xdg-toplevel has no non-activation or absolute positioning
-        // contract. Keep recording on the tray until an explicit review there.
+        // contract. Only show a recovery window after recording has ended.
         #[cfg(unix)]
         let manual_only = !has_x11() && !standalone;
         #[cfg(windows)]
@@ -146,11 +146,19 @@ impl App {
             }
             Message::Slot(label, ok) => self.capsule.notice(label, ok, now),
             Message::Level(level) => self.capsule.rms = level,
-            Message::Card(item) if self.manual_only => self.view.cards.remember(item),
-            Message::Card(item) => self.view.show(Some(item), now),
+            Message::Card(item, copied) => {
+                if cfg!(target_os = "linux") {
+                    self.view.cards.batch.clear();
+                }
+                self.view.show(Some(item), now);
+                self.view.auto_copied = copied;
+                if self.manual_only {
+                    self.open_card(el)?;
+                }
+            }
             Message::Review => {
                 // Reopening recent history must never replace a longer visible batch.
-                if self.manual_only || self.view.cards.batch.is_empty() {
+                if self.view.cards.batch.is_empty() {
                     self.view.show(None, now);
                 }
                 self.open_card(el)?;
@@ -162,8 +170,12 @@ impl App {
                     panel.window.request_redraw();
                 } else {
                     let edit = settings::Editor::open(self.path.clone(), words)?;
-                    let panel =
-                        Panel::new(el, "Voice2Text · 服务地址与 ASR 热词库", (556, 560), None)?;
+                    let panel = Panel::new(
+                        el,
+                        "Voice2Text · 服务地址与 ASR 热词库",
+                        (556, settings::height()),
+                        None,
+                    )?;
                     self.editor = Some((panel, edit));
                 }
             }
