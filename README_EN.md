@@ -71,7 +71,7 @@ On macOS, execute all steps automatically and handle missing prerequisites (Home
    - Run xcodegen generate and verify an iOS Simulator build; for physical devices, help replace com.example.lingnanvoice with my own bundle ID prefix and remind me to select my Apple Developer Team in Xcode.
 6. Run final automated verification and report results:
    - Confirm ASR /v1/models responds with HTTP 200 and a valid model ID;
-   - Run pytest tests/ -v under services/local-asr;
+   - In services/local-asr, install the test dependencies from requirements-test.txt, then run python -m pytest tests/ -v;
    - Confirm macOS (and selected iOS) builds exit with code 0;
    - Launch the macOS app if installed and list the exact macOS permissions I need to toggle manually (Privacy & Security > Accessibility and Microphone).
 ```
@@ -216,6 +216,10 @@ cargo run --locked
 ```
 
 For remote ASR, skip the local service and replace the last line with `cargo run --locked -- --config client.json`. Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and supply the token through `ASR_API_KEY`. Audio and any enabled hotword prompts go to that service.
+
+The CPU backend defaults to tiny. If you set `CPU_ASR_MODEL` (for example, to `small`) before starting the service, check the startup log for the loaded model. `/v1/models` still returns `faster-whisper-tiny`.
+
+For local ASR unit tests, run `uv pip install -r requirements-test.txt` followed by `uv run --no-project python -m pytest tests/ -v` in `services/local-asr`.
 
 Toggle dictation with Ctrl+Shift+R or the terminal space bar. Windows uses WASAPI and attempts automatic insertion only in verifiable native Edit controls. Press `c` in the terminal to copy manually for elevated windows subject to UIPI, password fields or an open or unverified IME. Wayland global shortcuts require Portal authorization and X11 uses native shortcuts. Both require manual copy and paste.
 

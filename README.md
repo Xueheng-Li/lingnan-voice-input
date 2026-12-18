@@ -74,7 +74,7 @@ macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖�
    - 默认在可用 iOS 模拟器上完成构建验证；若我要求真机安装，先帮我把 com.example.lingnanvoice 占位符替换为我指定的反向域名并提醒我在 Xcode 中选择我的 Apple Developer Team。
 6. 最终自动验收（逐项实测并把结果汇报给我）：
    - 验证 ASR 服务 /v1/models 接口返回 HTTP 200 与有效模型名；
-   - 运行 services/local-asr 单元测试（pytest tests/ -v）确认全部通过；
+   - 在 services/local-asr 安装 requirements-test.txt 中的测试依赖，再运行 python -m pytest tests/ -v；
    - 确认 macOS 应用（及所选 iOS 目标）编译退出码为 0 且二进制产物存在；
    - 若已安装到 /Applications/Voice2Text.app，帮我启动应用并列出我唯一需要亲手点的系统权限（系统设置 > 隐私与安全 > 辅助功能 / 麦克风）。
 ```
@@ -300,6 +300,10 @@ cargo run --locked
 
 直连远端可跳过本地服务，将最后一行改为 `cargo run --locked -- --config client.json`，按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌用环境变量 `ASR_API_KEY` 提供。音频和启用的热词将发往该服务。
 
+CPU 后端默认使用 tiny。若在启动前设置了 `CPU_ASR_MODEL`（如 `small`），请以启动日志确认实际加载的模型，`/v1/models` 仍返回 `faster-whisper-tiny`。
+
+如需运行本地 ASR 单元测试，在 `services/local-asr` 下执行 `uv pip install -r requirements-test.txt`，再运行 `uv run --no-project python -m pytest tests/ -v`。
+
 按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI，仅对可核验的原生 Edit 控件尝试自动输入，遇到 UIPI 提权窗口、密码框或输入法开启或状态不明时，在终端按 `c` 手动复制。Wayland 全局快捷键需 Portal 授权，X11 使用原生快捷键，两者均需手动复制粘贴。
 
 ---
@@ -308,7 +312,7 @@ cargo run --locked
 
 ```bash
 # 本地 MLX ASR 服务单元测试（无需 GPU 或真实模型权重）
-cd services/local-asr && pytest tests/ -v
+(cd services/local-asr && python -m pip install -r requirements-test.txt && python -m pytest tests/ -v)
 
 # 说话人识别服务单元测试
 cd services/diarization && pytest tests/ -v
