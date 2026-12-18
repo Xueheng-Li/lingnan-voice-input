@@ -99,6 +99,7 @@ struct State {
     silent: bool,
     locked: bool,
     cutoff: Option<Instant>,
+    recovery_end: Option<Instant>,
     fault: Option<&'static str>,
     stop: Option<(Bound, Instant)>,
 }
@@ -218,6 +219,54 @@ impl Fence {
         } else {
             current
         }
+    }
+    /// The retiring stream owns the clock until a continuous replacement
+    /// callback is confirmed. In particular, opening a device never resets it.
+    pub fn begin_recovery(&self, id: u64, end: Instant) {
+        let mut s = self.0.lock().unwrap();
+        if s.active && s.generation == id && !s.cancelled {
+            s.recovery_end = Some(end);
+        }
+    }
+    /// Called by the independent control loop even while device open blocks.
+    pub fn watch_recovery(&self, id: u64) {
+        self.watch_recovery_at(id, Instant::now())
+    }
+    fn watch_recovery_at(&self, id: u64, now: Instant) {
+        let mut s = self.0.lock().unwrap();
+        if s.active
+            && s.generation == id
+            && !s.cancelled
+            && let Some(end) = s.recovery_end
+            && s.cutoff.map_or_else(
+                || now.saturating_duration_since(end) >= Duration::from_millis(1800),
+                |at| !crate::capture::continuous(end, at),
+            )
+        {
+            s.fault = Some("录音不完整，切换输入设备超时，请重新开始");
+            s.cancelled = true;
+            self.1.notify_waiters();
+        }
+    }
+    /// Without a new callback the only permissible endpoint is the immutable
+    /// stop time, never device open time or the timestamp of an empty drain.
+    pub fn finish_recovery(&self, id: u64, first: Option<Instant>) -> Result<()> {
+        let mut s = self.0.lock().unwrap();
+        anyhow::ensure!(s.active && s.generation == id && !s.cancelled, "会话已结束");
+        let end = s.recovery_end.take();
+        // Stop won the race with confirmation: an unverified queued callback
+        // must not retroactively authorize a tail across a gap.
+        if !end.is_some_and(|at| {
+            let near = |next| crate::capture::continuous(at, next);
+            first.or(s.cutoff).is_some_and(near) && s.cutoff.is_none_or(near)
+        }) {
+            let message = "录音不完整，切换设备时音频断裂，请重新开始";
+            s.fault = Some(message);
+            s.cancelled = true;
+            self.1.notify_waiters();
+            anyhow::bail!(message);
+        }
+        Ok(())
     }
     pub fn interrupt(&self, id: u64, message: &'static str) {
         let mut s = self.0.lock().unwrap();
@@ -605,4 +654,50 @@ fn hotkey_without_delivery_and_loss_of_tray() {
     tx.emit(Event::Toggle);
     drop(tx.attach(Surface::Tray));
     assert!(f.valid(2))
+}
+
+#[test]
+fn recovery_cutoff_boundaries_and_stale_confirmation() {
+    for (ms, allowed) in [
+        (99, true),
+        (100, false),
+        (101, false),
+        (1799, false),
+        (1800, false),
+        (1801, false),
+    ] {
+        let (tx, _rx, f) = channel();
+        tx.emit(Event::Toggle);
+        // Stop can arrive while retiring the old device, before we know its end.
+        f.capture_stop(1, || Err(Reason::Unknown));
+        let (_, cutoff) = f.stop(1).unwrap();
+        let end = cutoff - Duration::from_millis(ms);
+        f.begin_recovery(1, end);
+        f.watch_recovery(1);
+        assert_eq!(f.valid(1), allowed);
+        assert_eq!(f.finish_recovery(1, None).is_ok(), allowed);
+        assert_eq!(f.fault(1).is_none(), allowed);
+        assert_eq!(f.commit(1), allowed);
+        tx.emit(Event::Toggle);
+        f.begin_recovery(2, end);
+        assert!(f.finish_recovery(1, Some(end)).is_err());
+        assert!(
+            f.finish_recovery(2, Some(end + Duration::from_millis(99)))
+                .is_ok()
+        );
+        assert!(f.valid(2));
+    }
+}
+
+#[test]
+fn recovery_watchdog_uses_old_clock_while_open_blocks() {
+    for ms in [1799, 1800, 1801] {
+        let (events, _rx, f) = channel();
+        events.emit(Event::Toggle);
+        let end = Instant::now();
+        f.begin_recovery(1, end);
+        f.watch_recovery_at(1, end + Duration::from_millis(ms));
+        assert_eq!(f.valid(1), ms < 1800);
+        assert_eq!(f.fault(1).is_some(), ms >= 1800);
+    }
 }

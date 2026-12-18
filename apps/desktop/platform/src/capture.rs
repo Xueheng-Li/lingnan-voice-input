@@ -47,7 +47,7 @@ struct Block {
     at: Instant,
     capture: cpal::StreamInstant,
 }
-fn continuous(a: Instant, b: Instant) -> bool {
+pub(crate) fn continuous(a: Instant, b: Instant) -> bool {
     a.max(b).duration_since(a.min(b)) < Duration::from_millis(100)
 }
 /// Never let a rejected input frame contribute to the resampler's tail.

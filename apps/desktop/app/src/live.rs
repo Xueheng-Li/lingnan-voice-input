@@ -371,6 +371,7 @@ pub async fn run(
     let route = |backup: bool| endpoint(primary, fallback, backup);
     loop {
         ensure!(!rx.is_closed(), "没有可用控制入口，已停止录音");
+        fence.watch_recovery(id);
         if !fence.valid(id) {
             session.cancel();
             if let Some(message) = fence.fault(id) {
