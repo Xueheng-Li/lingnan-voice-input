@@ -68,6 +68,8 @@ GlobalShortcuts 和 RemoteDesktop 共享注册。注册、创建会话、后续�
 
 ## Silero 6.2.3
 
+托盘一级菜单显示实际切段方式和静音时长。选择 Silero 但缺少模型或运行库时，标准模式显示「切段方式：能量法（Silero 回退）」和「静音时长：1.8 秒」。子菜单中的勾选保留你的 Silero 偏好，下次听写时会重试。
+
 可将可信的 `silero_vad.onnx` 和对应架构的 `onnxruntime.dll`（Windows）或 `libonnxruntime.so`（Linux）放在可执行文件所在目录。只在你信任且有写入权限控制的安装目录使用此功能。程序不会搜索工作目录。自动发现只接受同目录的普通文件，拒绝符号链接与 Windows 重解析点。Windows 对动态库依赖限定 DLL 所在目录和 System32。也可以手动设置绝对路径，分别覆盖上述文件。设置 `ORT_DYLIB_PATH` 为可信 ONNX Runtime 1.23 动态库的绝对路径，`SILERO_MODEL` 为 [silero-vad 6.2.3](https://pypi.org/project/silero-vad/6.2.3/) wheel 内 `silero_vad/data/silero_vad.onnx` 的绝对路径。SHA-256 为 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`。不自动下载，缺失或失败时本次回退能量法。分发模型时附带 [MIT 声明](../../shared/vad/LICENSE-silero-vad.txt)。
 
 ```sh

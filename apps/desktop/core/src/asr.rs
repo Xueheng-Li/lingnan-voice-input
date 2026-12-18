@@ -74,9 +74,9 @@ pub fn endpoint_summary(url: &str) -> String {
     let host = base.host_str().unwrap_or_default();
     let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
     let ip = host.parse::<std::net::Ipv4Addr>().ok();
-    let kind = if local && base.port() == Some(19527) {
+    let kind = if local || ip.is_some_and(|ip| ip.is_loopback()) {
         "本地"
-    } else if local || ip.is_some_and(|ip| ip.is_private() || ip.is_loopback()) {
+    } else if ip.is_some_and(|ip| ip.is_private()) {
         "局域网"
     } else {
         "自定义"
@@ -408,6 +408,26 @@ mod tests {
         );
         server.join().unwrap()
     }
+}
+
+#[test]
+fn tray_loopback_is_local_regardless_of_port() {
+    for host in ["127.0.0.1", "localhost", "[::1]", "127.0.0.2"] {
+        for port in ["", ":19527", ":19528", ":65535"] {
+            assert_eq!(
+                endpoint_summary(&format!("https://{host}{port}/v1")),
+                format!("本地 · {host}{port}/v1")
+            );
+        }
+    }
+    assert_eq!(
+        endpoint_summary("http://127.0.0.1:19528"),
+        "本地 · 127.0.0.1:19528"
+    );
+    assert_eq!(
+        endpoint_summary("https://192.168.0.2:19527"),
+        "局域网 · 192.168.0.2:19527"
+    );
 }
 
 #[test]

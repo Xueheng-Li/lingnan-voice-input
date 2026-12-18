@@ -3,7 +3,8 @@
 use crate::desktop::Event;
 use lingnan_core::{
     asr::endpoint_summary,
-    config::{Config, Engine},
+    config::{Config, Engine, Mode},
+    vad::{ENERGY_STANDARD_MS, HYBRID_MS, REALTIME_MS},
 };
 
 pub const NAME: &str = "Voice2Text";
@@ -48,6 +49,7 @@ pub struct State {
     pub gui: bool,
     pub recent: usize,
     pub input: Option<String>,
+    pub mode: Mode,
     pub fell_back: bool,
     pub backup: Option<String>,
     pub icon: Icon,
@@ -67,6 +69,7 @@ impl State {
             .clone()
             .unwrap_or_else(|| endpoint_summary(&c.asr_base_url));
         self.engine = c.segmentation_engine;
+        self.mode = c.transcription_mode;
         self.silence = c.snapshot(false, false).silence_ms as u16;
         self.clean = c.remove_disfluencies;
         self.send = c.auto_send;
@@ -128,13 +131,9 @@ impl State {
             Icon::Processing => "本次听写正在结束",
             _ => "录音中不可切换",
         };
-        let group = |mut title: String, mut children: Vec<Row>, fallback: bool| {
+        let group = |mut title: String, mut children: Vec<Row>| {
             if active {
-                title.push_str(if fallback {
-                    "（本次已回退能量法，当前会话不可切换）"
-                } else {
-                    "（当前会话不可切换）"
-                });
+                title.push_str("（当前会话不可切换）");
                 children.extend([Separator, Info(lock.into())]);
             }
             Sub(title, children)
@@ -162,7 +161,6 @@ impl State {
                     Separator,
                     action("ASR 服务地址设置…", Settings(false), self.gui && !active),
                 ],
-                false,
             ),
             Separator,
             Info(format!(
@@ -180,7 +178,30 @@ impl State {
             ),
         ]);
         let silero = self.engine == Engine::Silero;
+        let fallback = silero && self.fell_back;
+        // The parent rows report actual behavior. Checks are saved preferences
+        // for the next session, including the requested Silero retry.
+        let method = if fallback {
+            "能量法（Silero 回退）"
+        } else if silero {
+            "Silero VAD"
+        } else {
+            "能量法"
+        };
+        let pause = match self.mode {
+            Mode::Standard if silero && !fallback => self.silence,
+            Mode::Standard => ENERGY_STANDARD_MS,
+            Mode::Realtime => REALTIME_MS,
+            Mode::Hybrid => HYBRID_MS,
+        };
         let mut engines = vec![];
+        if fallback {
+            engines.extend([
+                Info("Silero VAD 不可用，已改用能量法切段；下次录音会重新尝试。".into()),
+                Separator,
+                Info("首选切段方式".into()),
+            ]);
+        }
         for (engine, name, hint) in [
             (
                 Engine::Energy,
@@ -200,22 +221,11 @@ impl State {
                 selected,
                 !active,
             ));
-            if selected {
+            if selected && !fallback {
                 engines.push(Info(format!("   {hint}")))
             }
         }
-        let fallback = silero && self.fell_back;
-        if fallback {
-            engines.extend([
-                Separator,
-                Info("本次录音 Silero VAD 不可用，已改用能量法切段；下次录音会重新尝试。".into()),
-            ]);
-        }
-        rows.push(group(
-            format!("切段方式：{}", if silero { "Silero VAD" } else { "能量法" }),
-            engines,
-            fallback,
-        ));
+        rows.push(group(format!("切段方式：{method}"), engines));
         let mut tiers: Vec<_> = TIERS
             .into_iter()
             .map(|ms| {
@@ -230,7 +240,9 @@ impl State {
         tiers.extend([
             Separator,
             Info(
-                if silero {
+                if fallback {
+                    "勾选时长仅在标准模式使用 Silero VAD 时生效。"
+                } else if silero {
                     "标准模式下说完后静音多久切成一段；实时、混合模式沿用各自的时长。"
                 } else {
                     "仅在切段方式为 Silero VAD 时可用。"
@@ -238,11 +250,7 @@ impl State {
                 .into(),
             ),
         ]);
-        rows.push(group(
-            format!("静音时长：{}", seconds(self.silence)),
-            tiers,
-            false,
-        ));
+        rows.push(group(format!("静音时长：{}", seconds(pause)), tiers));
         if cfg!(windows) {
             rows.push(check(
                 "停止监听后自动发送",
@@ -395,6 +403,50 @@ mod tests {
         }
     }
     #[test]
+    fn fallback_reports_actual_engine_and_pause_without_overwriting_preferences() {
+        let mut config = Config::default();
+        let mut state = State::new(&config, None);
+        let summary = |s: &State| {
+            s.menu("待命", None, false, false)
+                .into_iter()
+                .filter_map(|row| match row {
+                    Row::Sub(label, _)
+                        if label.starts_with("切段方式：") || label.starts_with("静音时长：") =>
+                    {
+                        Some(label)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let pipeline = lingnan_core::vad::Pipeline::new(config.snapshot(false, false), None);
+        state.fell_back = pipeline.fell_back();
+        assert_eq!(
+            summary(&state),
+            ["切段方式：能量法（Silero 回退）", "静音时长：1.8 秒"]
+        );
+        Change::Silence(1200).apply(&mut config);
+        state.refresh(&config);
+        assert_eq!(summary(&state)[1], "静音时长：1.8 秒");
+        for (mode, expected) in [
+            (Mode::Realtime, "静音时长：0.6 秒"),
+            (Mode::Hybrid, "静音时长：1.5 秒"),
+        ] {
+            state.mode = mode;
+            assert_eq!(summary(&state)[1], expected);
+        }
+        state.mode = Mode::Standard;
+        state.fell_back = false;
+        assert_eq!(
+            summary(&state),
+            ["切段方式：Silero VAD", "静音时长：1.2 秒"]
+        );
+        Change::Engine(Engine::Energy).apply(&mut config);
+        state.refresh(&config);
+        assert_eq!(summary(&state), ["切段方式：能量法", "静音时长：1.8 秒"]);
+    }
+
+    #[test]
     fn snapshot_drives_checks_and_locks() {
         let mut c = Config::default();
         let mut s = State::new(&c, Some("https://asr.example.com"));
@@ -421,7 +473,7 @@ mod tests {
         ] {
             s.icon = face;
             let menu = s.menu("听写中…", Some("Ctrl+Shift+K"), true, false);
-            assert!(menu.iter().any(|r|matches!(r,Row::Sub(label,_) if label=="切段方式：Silero VAD（本次已回退能量法，当前会话不可切换）")));
+            assert!(menu.iter().any(|r|matches!(r,Row::Sub(label,_) if label=="切段方式：能量法（Silero 回退）（当前会话不可切换）")));
             for (_, _, enabled, event) in actions(&menu) {
                 match event {
                     Event::Settings(_) | Event::Configure(_) => assert!(!enabled),

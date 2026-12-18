@@ -145,11 +145,18 @@ impl Activity {
         self.voiced > 0
             && match mode {
                 Mode::Standard => self.quiet >= silence * 16,
-                Mode::Realtime => self.quiet >= 9600 || self.voiced >= 48000,
-                Mode::Hybrid => self.quiet >= 24000 || self.voiced >= 144000,
+                Mode::Realtime => {
+                    self.quiet >= usize::from(REALTIME_MS) * 16 || self.voiced >= 48000
+                }
+                Mode::Hybrid => self.quiet >= usize::from(HYBRID_MS) * 16 || self.voiced >= 144000,
             }
     }
 }
+
+/// Share the actual pause thresholds with the tray's runtime summary.
+pub const ENERGY_STANDARD_MS: u16 = 1800;
+pub const REALTIME_MS: u16 = 600;
+pub const HYBRID_MS: u16 = 1500;
 
 struct Energy {
     noise: f32,
@@ -200,9 +207,17 @@ impl Energy {
             return false;
         }
         match mode {
-            Mode::Standard => self.activity.voiced >= 8000 && self.activity.quiet >= 28800,
-            Mode::Realtime => self.activity.quiet >= 9600 || self.activity.voiced >= 48000,
-            Mode::Hybrid => self.activity.quiet >= 24000 || self.activity.voiced >= 144000,
+            Mode::Standard => {
+                self.activity.voiced >= 8000
+                    && self.activity.quiet >= usize::from(ENERGY_STANDARD_MS) * 16
+            }
+            Mode::Realtime => {
+                self.activity.quiet >= usize::from(REALTIME_MS) * 16
+                    || self.activity.voiced >= 48000
+            }
+            Mode::Hybrid => {
+                self.activity.quiet >= usize::from(HYBRID_MS) * 16 || self.activity.voiced >= 144000
+            }
         }
     }
     fn reset(&mut self) {

@@ -557,6 +557,7 @@ async fn run_inner(
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
     ui.show(Message::State(Face::Warming));
+    ui.tray.send_modify(|s| s.mode = settings.mode);
     ui.status.send_replace("准备麦克风…".into());
     let mut audio = (ui.capture)(
         id,
@@ -827,7 +828,9 @@ async fn run_inner(
                             ui.status.send_replace("录音中断，正在恢复".into());
                         }
                     }
-                    Audio::Fallback => ui.tray.send_modify(|s| s.fell_back = true),
+                    Audio::VadFallback(fell_back) => {
+                        ui.tray.send_modify(|s| s.fell_back = fell_back)
+                    }
                     Audio::Long => {
                         long_until = ms + 6000;
                         let msg = "接近 300 秒上限，可停顿断句，否则将自动分批转写";

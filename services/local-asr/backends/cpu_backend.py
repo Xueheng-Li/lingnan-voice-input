@@ -5,9 +5,19 @@ from .base import StopCheck, Transcript
 
 engine = "faster-whisper"
 owner = "local-cpu"
-model_id = "faster-whisper-tiny"
 default_repo = "tiny"
 model_env = "CPU_ASR_MODEL"
+
+
+def model_id_for(repo: str) -> str:
+    """Expose the loaded model name without publishing its local parent path."""
+    name = repo.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    if name in ("", ".", ".."):
+        return engine
+    return name if name.startswith(f"{engine}-") else f"{engine}-{name}"
+
+
+model_id = model_id_for(default_repo)
 
 
 def load(repo: str):

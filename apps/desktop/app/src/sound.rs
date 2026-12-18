@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use lingnan_core::{
     audio,
-    config::Settings,
+    config::{Engine, Settings},
     insertion::{Bound, Reason},
     vad::Pipeline,
 };
@@ -18,7 +18,7 @@ pub enum Audio {
     Ready(String),
     Heartbeat(f32, bool),
     Recovering,
-    Fallback,
+    VadFallback(bool),
     Long,
     Segment(Vec<u8>, Bound, bool),
     Done(usize),
@@ -148,7 +148,7 @@ pub(super) fn feed(
     pipe.backlog(chunk.backlog);
     let parts = pipe.push(&chunk.samples);
     if !before && pipe.fell_back() {
-        send(tx, Audio::Fallback)?
+        send(tx, Audio::VadFallback(true))?
     }
     if !near_limit && pipe.nearing_limit() {
         send(tx, Audio::Long)?
@@ -224,8 +224,8 @@ fn record<M: Input>(
     tx: &Output,
 ) -> Result<()> {
     let mut pipe = super::pipeline(&settings)?;
-    if pipe.fell_back() {
-        send(tx, Audio::Fallback)?;
+    if settings.engine == Engine::Silero {
+        send(tx, Audio::VadFallback(pipe.fell_back()))?;
     }
     if !fence.valid(id) || tx.is_closed() {
         return Ok(());

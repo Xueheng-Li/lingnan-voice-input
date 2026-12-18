@@ -111,19 +111,27 @@ fn vad_files(
     ))
 }
 
+fn installed_vad_files() -> Option<(PathBuf, PathBuf)> {
+    vad_files(
+        std::env::current_exe().ok(),
+        std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from),
+        std::env::var_os("SILERO_MODEL").map(PathBuf::from),
+    )
+}
+
 fn pipeline(settings: &Settings) -> Result<Pipeline> {
-    let runtime = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
-    let model = std::env::var_os("SILERO_MODEL").map(PathBuf::from);
-    let explicit = runtime.is_some() && model.is_some();
     let detector = if settings.engine == Engine::Silero {
-        vad_files(std::env::current_exe().ok(), runtime, model)
+        installed_vad_files()
             .and_then(|(lib, path)| Silero::load(&lib, &path).ok())
             .map(|s| Box::new(s) as Box<dyn Probability>)
     } else {
         None
     };
     let pipe = Pipeline::new(settings.clone(), detector);
-    if explicit && pipe.fell_back() {
+    if pipe.fell_back()
+        && std::env::var_os("ORT_DYLIB_PATH").is_some()
+        && std::env::var_os("SILERO_MODEL").is_some()
+    {
         eprintln!("本次已回退能量法");
     }
     Ok(pipe)
@@ -405,10 +413,11 @@ async fn run(args: Args) -> Result<()> {
     if !args.stdout {
         lingnan_platform::linux::init_insertion();
     }
-    let (tray, snapshots) = tokio::sync::watch::channel(lingnan_platform::tray::State::new(
-        &config,
-        args.endpoint.as_deref(),
-    ));
+    let mut initial = lingnan_platform::tray::State::new(&config, args.endpoint.as_deref());
+    // A single-file install is already known to need energy segmentation.
+    // Defer loading native code until recording and retry on every start.
+    initial.fell_back = installed_vad_files().is_none();
+    let (tray, snapshots) = tokio::sync::watch::channel(initial);
     let mut ui = live::Ui {
         tray: tray.clone(),
         gui: if args.stdout {
@@ -509,10 +518,7 @@ async fn run(args: Args) -> Result<()> {
                         continue;
                     }
                 };
-                tray.send_modify(|s| {
-                    s.refresh(&config);
-                    s.fell_back = false;
-                });
+                tray.send_modify(|s| s.refresh(&config));
                 let run = live::run(
                     (id, triple),
                     &config,

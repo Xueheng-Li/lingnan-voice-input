@@ -640,6 +640,7 @@ async def lifespan(app: FastAPI):
     repo = os.getenv(_backend.model_env, _backend.default_repo)
     print(f"[LocalASR] Loading {_backend.engine} model: {repo}")
     model = await _on_mlx(_load_model, repo)
+    app.state.model_id = cpu_backend.model_id_for(repo) if _backend is cpu_backend else _backend.model_id
     _model_key = hashlib.sha256(repo.encode()).hexdigest()
     missing = _check_guard_features(model) if _backend is mlx_backend else []
     _guard_ok = not missing
@@ -831,7 +832,7 @@ async def list_models():
         "object": "list",
         "data": [
             {
-                "id": _backend.model_id,
+                "id": app.state.model_id,
                 "object": "model",
                 "owned_by": _backend.owner,
             }

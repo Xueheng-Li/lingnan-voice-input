@@ -88,6 +88,7 @@ def test_mlx_bounded_hotwords(monkeypatch, wav):
 @pytest.fixture
 def cpu(monkeypatch):
     monkeypatch.setenv("ASR_BACKEND", "cpu")
+    monkeypatch.delenv("CPU_ASR_MODEL", raising=False)
     model = Mock()
     segment = SimpleNamespace(start=0, end=1, tokens=[1, 2], text="岭南",
                               no_speech_prob=0.01, avg_logprob=-0.2)
@@ -135,6 +136,23 @@ def test_cpu_short_noise_tail(cpu, quiet_wav, seconds, no_speech, logprob, kept)
         assert result["text"] == ("you" if kept else "")
         assert bool(result["segments"]) == kept
         assert result["generation_tokens"] == 1 and result["stopped"] == "eos"
+
+
+@pytest.mark.parametrize("repo,expected", [
+    ("small", "faster-whisper-small"),
+    ("Systran/faster-whisper-medium", "faster-whisper-medium"),
+    ("/private/weights/base.en/", "faster-whisper-base.en"),
+    (r"C:\weights\faster-whisper-large-v3", "faster-whisper-large-v3"),
+])
+def test_cpu_models_reports_loaded_identity(cpu, monkeypatch, repo, expected):
+    monkeypatch.setenv("CPU_ASR_MODEL", repo)
+    with TestClient(server.app) as client:
+        cpu[0].assert_called_once_with(repo, device="cpu", compute_type="int8")
+        monkeypatch.setenv("CPU_ASR_MODEL", "tiny")
+        assert client.get("/v1/models").json() == {
+            "object": "list", "data": [
+                {"id": expected, "object": "model", "owned_by": "local-cpu"}
+            ]}
 
 
 def test_cpu_http_errors_and_recovery(cpu, quiet_wav):

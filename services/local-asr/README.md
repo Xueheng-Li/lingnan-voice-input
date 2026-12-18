@@ -100,6 +100,8 @@ LOCAL_ASR_HOST=0.0.0.0 ./start.sh
 curl http://127.0.0.1:19527/v1/models
 ```
 
+CPU 后端在加载 `CPU_ASR_MODEL=small` 后返回的模型 ID 为 `faster-whisper-small`。使用本地目录时只取末级目录名，不公开上级路径。修改环境变量后需重启服务以加载新模型。
+
 ## 运行单元测试
 
 ```bash
