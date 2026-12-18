@@ -1,5 +1,7 @@
-//! Restrict automatic insertion to inspectable native Edit controls.
+//! Bind native Edit controls by HWND and modern text fields by UI Automation.
+mod automation;
 use crate::desktop::{Desktop, Event, Events, Surface};
+use automation::{Evidence, Probe};
 use lingnan_core::insertion::{Bound, Reason, Target, check};
 use std::{
     mem::size_of,
@@ -9,12 +11,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::*,
-    System::Threading::*,
-    UI::{
-        Input::{Ime::*, KeyboardAndMouse::*},
-        Shell::*,
-        WindowsAndMessaging::*,
-    },
+    System::{StationsAndDesktops::*, Threading::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 
 pub struct Native;
@@ -63,10 +61,22 @@ fn level(pid: u32) -> Result<u32, Reason> {
         Ok(*GetSidSubAuthority(sid, index.into()))
     }
 }
-fn foreground() -> Bound {
-    // SAFETY: all HWNDs come from the OS. All output buffers are local and
-    // initialized with their actual byte or UTF-16 lengths.
+fn snapshot() -> Bound {
+    // SAFETY: the desktop handle is borrowed, and the OS writes a BOOL and
+    // GUITHREADINFO into initialized buffers of the requested sizes.
     unsafe {
+        let mut active = 0i32;
+        if GetUserObjectInformationW(
+            GetThreadDesktop(GetCurrentThreadId()),
+            UOI_IO,
+            (&raw mut active).cast(),
+            size_of_val(&active) as u32,
+            null_mut(),
+        ) == 0
+            || active == 0
+        {
+            return Err(Reason::Unknown);
+        }
         let window = GetForegroundWindow();
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(window, &mut pid);
@@ -74,103 +84,107 @@ fn foreground() -> Bound {
             cbSize: size_of::<GUITHREADINFO>() as u32,
             ..Default::default()
         };
+        let mut owner = 0;
         if window.is_null()
             || thread == 0
             || GetGUIThreadInfo(thread, &mut gui) == 0
             || gui.hwndActive != window
             || !crate::desktop::safe_gui_flags(gui.flags)
-        {
-            return Err(Reason::Unknown);
-        }
-        let focus = gui.hwndFocus;
-        let mut owner = 0;
-        if focus.is_null() || GetWindowThreadProcessId(focus, &mut owner) != thread || owner != pid
-        {
-            return Err(Reason::Unknown);
-        }
-        let mut class = [0u16; 128];
-        let n = GetClassNameW(focus, class.as_mut_ptr(), 128);
-        if !String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("edit") {
-            return Err(Reason::Unknown);
-        }
-        let style = GetWindowLongW(focus, GWL_STYLE);
-        if style == 0 {
-            return Err(Reason::Unknown);
-        }
-        if style & ES_PASSWORD != 0 {
-            return Err(Reason::Secure);
-        }
-        // UIPI can block even EM_GETPASSWORDCHAR. An elevated target
-        // therefore remains private until the user explicitly copies.
-        if level(pid)? > level(GetCurrentProcessId())? {
-            return Err(Reason::Elevated);
-        }
-        const EM_GETPASSWORDCHAR: u32 = 0x00d2;
-        if query(focus, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
-            return Err(Reason::Secure);
-        }
-        if style & ES_READONLY != 0 {
-            return Err(Reason::Unsupported);
-        }
-        let busy = if pid == GetCurrentProcessId() {
-            let im = ImmGetContext(focus);
-            if im.is_null() {
-                return Err(Reason::Unknown);
-            }
-            let composition = ImmGetCompositionStringW(im, GCS_COMPSTR, null_mut(), 0);
-            let busy = ImmGetOpenStatus(im) != 0 || !matches!(composition, 0 | -1);
-            ImmReleaseContext(focus, im);
-            busy
-        } else {
-            // A foreign HIMC cannot be inspected directly. Ask the target
-            // thread's default IME window and require a closed IME.
-            const IMC_GETOPENSTATUS: usize = 0x0005;
-            let ime = ImmGetDefaultIMEWnd(focus);
-            let same_thread = !ime.is_null()
-                && GetWindowThreadProcessId(ime, &mut owner) == thread
-                && owner == pid;
-            foreign_ime_busy(same_thread, || {
-                query(ime, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0)
-            })?
-        };
-        if busy
-            || GetForegroundWindow() != window
-            || GetGUIThreadInfo(thread, &mut gui) == 0
-            || gui.hwndFocus != focus
-            || gui.hwndActive != window
-            || !crate::desktop::safe_gui_flags(gui.flags)
+            || gui.hwndFocus.is_null()
+            // WinUI Notepad hosts RichEditD2DPT on a different UI thread.
+            // Require the foreground process and actual window tree instead.
+            || GetWindowThreadProcessId(gui.hwndFocus, &mut owner) == 0
+            || owner != pid
+            || GetAncestor(gui.hwndFocus, GA_ROOT) != window
         {
             return Err(Reason::Unknown);
         }
         Ok(Target {
             pid,
             window: window as usize,
-            focus: focus as usize,
+            focus: gui.hwndFocus as usize,
         })
     }
 }
-fn foreign_ime_busy(
-    same_thread: bool,
-    status: impl FnOnce() -> Result<usize, Reason>,
-) -> Result<bool, Reason> {
-    if !same_thread {
+
+#[derive(Clone, Copy)]
+struct Inspected {
+    raw: Target,
+    target: Target,
+    classic: bool,
+    evidence: Evidence,
+}
+
+fn inspect(probe: Probe) -> Result<Inspected, Reason> {
+    let raw = snapshot()?;
+    let focus = raw.focus as HWND;
+    // SAFETY: the class buffer length is in UTF-16 units. Treat a missing
+    // class or failed style query as unknown rather than bypassing Edit checks.
+    unsafe {
+        if level(raw.pid)? > level(GetCurrentProcessId())? {
+            return Err(Reason::Elevated);
+        }
+        let mut class = [0u16; 128];
+        let n = GetClassNameW(focus, class.as_mut_ptr(), class.len() as i32);
+        if n <= 0 {
+            return Err(Reason::Unknown);
+        }
+        let classic = String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("edit");
+        let (target, evidence) = if classic {
+            const EM_GETPASSWORDCHAR: u32 = 0x00d2;
+            check_edit(GetWindowLongW(focus, GWL_STYLE), || {
+                query(focus, EM_GETPASSWORDCHAR, 0, 0)
+            })?;
+            (raw, Evidence::None)
+        } else {
+            // Keep the opaque UIA token separate from real HWNDs. Only
+            // classic controls may receive the Edit-specific messages below.
+            let (focus, evidence) = automation::focus(raw.pid, raw.focus, probe)?;
+            (Target { focus, ..raw }, evidence)
+        };
+        if snapshot()? != raw {
+            return Err(Reason::Unknown);
+        }
+        Ok(Inspected {
+            raw,
+            target,
+            classic,
+            evidence,
+        })
+    }
+}
+
+fn foreground() -> Bound {
+    inspect(Probe::Focus).map(|i| i.target)
+}
+
+fn check_edit(style: i32, mask: impl FnOnce() -> Result<usize, Reason>) -> Result<(), Reason> {
+    if style == 0 {
         return Err(Reason::Unknown);
     }
-    Ok(status()? != 0)
+    if style & ES_PASSWORD != 0 || mask()? != 0 {
+        return Err(Reason::Secure);
+    }
+    if style & ES_READONLY != 0 {
+        return Err(Reason::Unsupported);
+    }
+    Ok(())
 }
 
 #[test]
-fn only_a_verified_closed_ime_permits_foreign_edit() {
+fn classic_password_precedes_read_only() {
+    assert_eq!(check_edit(0, || panic!()), Err(Reason::Unknown));
     assert_eq!(
-        foreign_ime_busy(false, || panic!("wrong owner")),
+        check_edit(ES_PASSWORD | ES_READONLY, || panic!()),
+        Err(Reason::Secure)
+    );
+    assert_eq!(check_edit(ES_READONLY, || Ok(42)), Err(Reason::Secure));
+    assert_eq!(check_edit(ES_READONLY, || Ok(0)), Err(Reason::Unsupported));
+    assert_eq!(
+        check_edit(ES_MULTILINE, || Err(Reason::Unknown)),
         Err(Reason::Unknown)
     );
-    assert_eq!(
-        foreign_ime_busy(true, || Err(Reason::Unknown)),
-        Err(Reason::Unknown)
-    );
-    assert_eq!(foreign_ime_busy(true, || Ok(1)), Ok(true));
-    assert_eq!(foreign_ime_busy(true, || Ok(0)), Ok(false));
+    assert_eq!(check_edit(ES_MULTILINE, || Ok(0)), Ok(()));
 }
 
 fn query(hwnd: HWND, message: u32, w: usize, l: isize) -> Result<usize, Reason> {
@@ -193,9 +207,8 @@ fn query(hwnd: HWND, message: u32, w: usize, l: isize) -> Result<usize, Reason> 
     }
     Ok(result)
 }
-fn read_edit(target: Target, expected_len: Option<usize>) -> Result<Vec<u16>, Reason> {
+fn read_edit(target: Target, focus: HWND, expected_len: Option<usize>) -> Result<Vec<u16>, Reason> {
     check(Ok(target), foreground())?;
-    let focus = target.focus as HWND;
     // After SendInput, the message pump may add characters between
     // WM_GETTEXTLENGTH and WM_GETTEXT. Take one snapshot per attempt,
     // with space for an extra unit to detect a longer matching prefix.
@@ -238,33 +251,9 @@ fn edit_snapshot_rejects_unstable_preflight_and_distinguishes_prefixes() {
     .unwrap();
     assert_ne!(longer, [65, 66]);
 }
-fn send(
-    bound: Bound,
-    text: Option<&str>,
-    valid: &dyn Fn() -> bool,
-    dispatched: &mut bool,
-) -> Bound {
-    let target = check(bound, foreground())?;
-    let expected = if let Some(text) = text {
-        let before = read_edit(target, None)?;
-        let focus = target.focus as HWND;
-        let range = query(focus, 0x00b0, 0, 0)?; // EM_GETSEL
-        let limit = query(focus, 0x00d5, 0, 0)?; // EM_GETLIMITTEXT
-        let expected = crate::desktop::expected_edit(
-            before.clone(),
-            range & 65535,
-            (range >> 16) & 65535,
-            limit,
-            text,
-        )
-        .ok_or(Reason::Unsupported)?;
-        if expected.len() >= 65535 || expected == before {
-            return Err(Reason::Unsupported);
-        }
-        Some(expected)
-    } else {
-        None
-    };
+// Keep the input sequence in a single SendInput call so another input
+// source cannot interleave key pairs or split a surrogate pair.
+fn input_events(text: Option<&str>) -> Vec<INPUT> {
     let mut events = vec![];
     for code in text.unwrap_or("\r").encode_utf16() {
         for up in [0, KEYEVENTF_KEYUP] {
@@ -286,7 +275,66 @@ fn send(
             });
         }
     }
-    let target = check(bound, foreground())?;
+    events
+}
+
+#[test]
+fn unicode_events_keep_utf16_order_and_never_turn_text_into_shortcuts() {
+    let text = "岭南ABC012中文，😀".repeat(100);
+    let units: Vec<_> = text.encode_utf16().collect();
+    let events = input_events(Some(&text));
+    assert_eq!(events.len(), 2 * units.len());
+    for (pair, unit) in events.as_chunks::<2>().0.iter().zip(units) {
+        for (event, up) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+            assert_eq!(event.r#type, INPUT_KEYBOARD);
+            // SAFETY: input_events initialized the keyboard member.
+            let key = unsafe { event.Anonymous.ki };
+            assert_eq!(
+                (key.wVk, key.wScan, key.dwFlags),
+                (0, unit, KEYEVENTF_UNICODE | up)
+            );
+        }
+    }
+}
+
+fn send(
+    bound: Bound,
+    text: Option<&str>,
+    valid: &dyn Fn() -> bool,
+    dispatched: &mut bool,
+) -> Bound {
+    let inspected = inspect(if text.is_some() {
+        Probe::Anchor
+    } else {
+        Probe::Focus
+    });
+    let target = check(bound, inspected.map(|i| i.target))?;
+    let inspected = inspected?;
+    if text.is_some_and(|s| s.is_empty() || s.contains('\0')) {
+        return Err(Reason::Unsupported);
+    }
+    let expected = if let (Some(text), true) = (text, inspected.classic) {
+        let focus = inspected.raw.focus as HWND;
+        let before = read_edit(target, focus, None)?;
+        let range = query(focus, 0x00b0, 0, 0)?; // EM_GETSEL
+        let limit = query(focus, 0x00d5, 0, 0)?; // EM_GETLIMITTEXT
+        let expected = crate::desktop::expected_edit(
+            before.clone(),
+            range & 65535,
+            (range >> 16) & 65535,
+            limit,
+            text,
+        )
+        .ok_or(Reason::Unsupported)?;
+        if expected.len() >= 65535 || expected == before {
+            return Err(Reason::Unsupported);
+        }
+        Some((focus, expected))
+    } else {
+        None
+    };
+    let events = input_events(text);
+    check(bound, foreground())?;
     // SAFETY: SendInput borrows this complete INPUT array for this call only.
     unsafe {
         if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
@@ -305,7 +353,7 @@ fn send(
         );
         crate::desktop::check_send_input(n, events.len(), dispatched)?;
     }
-    if let Some(expected) = expected {
+    if let Some((focus, expected)) = expected {
         // A busy Edit can take multiple message-pump turns. Retry only
         // the readback, within the caller's delivery deadline.
         for _ in 0..30 {
@@ -313,7 +361,7 @@ fn send(
                 return Err(Reason::Partial);
             }
             std::thread::sleep(Duration::from_millis(12));
-            match read_edit(target, Some(expected.len())) {
+            match read_edit(target, focus, Some(expected.len())) {
                 Ok(actual) if actual == expected => return check(Ok(target), foreground()),
                 Err(reason) => return Err(reason),
                 _ => (),
@@ -321,8 +369,100 @@ fn send(
         }
         return Err(Reason::Partial);
     }
-    Ok(target)
+    let Some(text) = text else {
+        return Ok(target);
+    };
+    let Evidence::Anchor(start) = inspected.evidence else {
+        return Err(Reason::Partial);
+    };
+    let text: std::sync::Arc<str> = text.into();
+    confirm_modern(inspected, valid, || {
+        std::thread::sleep(Duration::from_millis(45));
+        inspect(Probe::Match {
+            generation: target.focus,
+            start,
+            text: text.clone(),
+        })
+    })?;
+    check(bound, foreground())
 }
+
+fn confirm_modern(
+    before: Inspected,
+    valid: &dyn Fn() -> bool,
+    mut observe: impl FnMut() -> Result<Inspected, Reason>,
+) -> Bound {
+    for _ in 0..24 {
+        if !valid() {
+            break;
+        }
+        let current = observe()?;
+        // A browser may keep both HWNDs while changing the focused DOM node.
+        // Retry observations only. A failed attempt remains dispatched.
+        check(Ok(before.raw), Ok(current.raw))?;
+        check(Ok(before.target), Ok(current.target))?;
+        if current.evidence == Evidence::Matched && valid() {
+            return Ok(before.target);
+        }
+    }
+    Err(Reason::Partial)
+}
+#[test]
+fn swallowed_truncated_and_retargeted_input_keeps_the_whole_card() {
+    use lingnan_core::insertion::{Attempt, Transcript};
+    let raw = Target {
+        pid: 1,
+        window: 2,
+        focus: 3,
+    };
+    let before = Inspected {
+        raw,
+        target: Target { focus: 10, ..raw },
+        classic: false,
+        evidence: Evidence::Anchor(7),
+    };
+    let swallowed = Inspected {
+        evidence: Evidence::None,
+        ..before
+    };
+    let moved = Inspected {
+        target: Target { focus: 11, ..raw },
+        evidence: Evidence::Matched,
+        ..before
+    };
+    for (after, reason) in [(swallowed, Reason::Partial), (moved, Reason::Changed)] {
+        let result = confirm_modern(before, &|| true, || Ok(after));
+        assert_eq!(result, Err(reason));
+        let mut transcript = Transcript::default();
+        let card = transcript
+            .record_attempt(
+                "完整文本",
+                Attempt {
+                    result,
+                    dispatched: true,
+                },
+            )
+            .unwrap();
+        assert!(card.possible_prefix && transcript.uncertain());
+        assert_eq!(card.text, "完整文本");
+        assert_eq!(transcript.inserted, 0);
+        assert!(transcript.last.is_none());
+        assert_eq!(transcript.clipboard(true, false), None);
+    }
+    let mut frames = [
+        swallowed,
+        Inspected {
+            evidence: Evidence::Matched,
+            ..before
+        },
+    ]
+    .into_iter();
+    assert_eq!(
+        confirm_modern(before, &|| true, || Ok(frames.next().unwrap())),
+        Ok(before.target)
+    );
+}
+
 impl Desktop for Native {
     fn deliver(
         &self,
@@ -404,6 +544,7 @@ fn menu(hwnd: HWND, status: &str, active: bool) -> Option<Event> {
     }
 }
 pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
+    automation::warm_up();
     // SAFETY: this thread creates, pumps and destroys its own hidden window.
     std::thread::spawn(move || unsafe {
         let class: Vec<_> = "STATIC\0".encode_utf16().collect();

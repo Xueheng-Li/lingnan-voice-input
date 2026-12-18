@@ -1831,6 +1831,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
+ "windows",
  "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
