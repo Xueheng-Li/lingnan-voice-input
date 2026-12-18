@@ -74,6 +74,9 @@ async fn logind(bus: &Connection, changes: &Changes) -> Result<bool> {
         }
         Err(e) => return Err(e.into()),
     };
+    // Lock can precede both LockedHint and the shell's ActiveChanged.
+    let session = Proxy::new(bus, LOGIN, &path, SESSION).await?;
+    invalidate_on(changes, session.receive_signal("Lock").await?);
     let properties = Proxy::new(bus, LOGIN, path, "org.freedesktop.DBus.Properties").await?;
     invalidate_on(
         changes,
@@ -90,20 +93,14 @@ pub(super) async fn observe(
     bus: &Connection,
     system: Option<&Connection>,
 ) -> Result<(bool, Changes)> {
+    let system = system.context("无法连接锁屏状态服务")?;
     let changes = Changes::new();
     let freedesktop = saver(bus, FDO, "/org/freedesktop/ScreenSaver", &changes).await?;
     let gnome = saver(bus, GNOME, "/org/gnome/ScreenSaver", &changes).await?;
-    let hint = match system {
-        Some(system) => logind(system, &changes).await.ok(),
-        None => None,
-    };
-    // Any positive lock wins. Missing or unsupported APIs never count as
-    // evidence of an unlocked session.
-    let locked = [freedesktop, gnome, hint]
-        .into_iter()
-        .flatten()
-        .reduce(|a, b| a || b)
-        .context("无法确认锁屏状态")?;
+    // A shell can still report false while locking. Never publish a
+    // snapshot without the logind session's live signal subscriptions.
+    let hint = logind(system, &changes).await?;
+    let locked = hint || freedesktop == Some(true) || gnome == Some(true);
     Ok((locked, changes))
 }
 

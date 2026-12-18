@@ -272,9 +272,14 @@ async fn watch() -> Result<()> {
 }
 mod locks;
 async fn monitor() -> Result<()> {
-    let bus = Connection::session().await?;
-    let system = Connection::system().await.ok();
-    let (locked, mut changes) = locks::observe(&bus, system.as_ref()).await?;
+    // Bound setup only. On error or timeout the outer loop keeps the focus
+    // unknown and retries with new connections and subscriptions.
+    let (locked, mut changes) = timeout(Duration::from_secs(2), async {
+        let bus = Connection::session().await?;
+        let system = Connection::system().await?;
+        locks::observe(&bus, Some(&system)).await
+    })
+    .await??;
     CURRENT.lock().unwrap().lock(Some(locked));
     tokio::select! {
         biased;
