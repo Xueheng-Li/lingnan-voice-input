@@ -150,7 +150,7 @@ def test_cpu_http_errors_and_recovery(cpu, quiet_wav):
         data = upload(client, path, prompt=" 广东 ").json()
         assert data["text"] == "岭南" and data["generation_tokens"] == 2
         assert model.transcribe.call_args.kwargs["initial_prompt"] == "广东"
-        assert model.transcribe.call_args.kwargs["max_new_tokens"] == 37
+        assert model.transcribe.call_args.kwargs["max_new_tokens"] == 44
         assert client.get("/health").json()["busy"] == 0
 
 
@@ -167,6 +167,41 @@ def test_invalid_audio_never_inferred(cpu, frames, channels, sr, subtype):
                                files={"file": ("ok.wav", buf.getvalue() or b"bad")})
         assert response.status_code == 400
         cpu[1].transcribe.assert_not_called()
+
+
+def test_cpu_mandarin_65_tokens_survives_budget(cpu, tmp_path):
+    path = tmp_path / "mandarin.wav"
+    sf.write(path, np.ones(102240, dtype=np.int16), 16000)
+    segment = SimpleNamespace(start=0, end=6.39, tokens=list(range(65)),
+                              text="这段普通话不应该消失。")
+    model = cpu[1]
+    model.transcribe.side_effect = lambda *a, **kw: (iter([segment]), None)
+    with TestClient(server.app) as client:
+        out = upload(client, str(path)).json()
+        assert out["max_tokens"] == 109 and out["stopped"] == "eos"
+        assert out["text"] == segment.text and out["generation_tokens"] == 65
+    for limit in (64, 65):
+        result = cpu_backend.infer(model, str(path), max_tokens=limit,
+                                   deadline_s=10, cancel=None, system_prompt=None)
+        assert result.stopped == "max_tokens" and result.generation_tokens == 65
+        assert result.text == segment.text and result.segments[0]["end"] == 6.39
+        assert model.transcribe.call_args.kwargs["max_new_tokens"] == limit
+
+
+def test_cpu_runaway_cannot_consume_the_next_windows_budget(cpu, quiet_wav):
+    segment = SimpleNamespace(start=0, end=1, tokens=[1] * 108, text="片段")
+    def stream():
+        yield segment
+        yield segment
+        pytest.fail("read past the per-window token limit")
+
+    _, model = cpu
+    model.transcribe.side_effect = lambda *a, **kw: (stream(), None)
+    result = cpu_backend.infer(model, quiet_wav(30), max_tokens=324, deadline_s=10,
+                               cancel=None, system_prompt=None)
+    assert result.stopped == "max_tokens" and result.generation_tokens == 324
+    assert [s["start"] for s in result.segments] == [0, 0, 15]
+    assert [c.kwargs["max_new_tokens"] for c in model.transcribe.call_args_list] == [216, 108]
 
 
 def test_cpu_windows_share_budget(cpu, quiet_wav):

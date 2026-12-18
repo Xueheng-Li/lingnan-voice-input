@@ -54,6 +54,18 @@ pub fn bias<'a>(context: Option<&'a str>, prompt: Option<&'a str>) -> Option<&'a
         .map(str::trim)
         .filter(|v| !v.is_empty())
 }
+// Desktop uploads 16 kHz mono PCM16 WAV. Read the data length rather than
+// charging header bytes to the audio budget.
+fn recognition_seconds(audio: &[u8]) -> u64 {
+    let Ok(wav) = hound::WavReader::new(std::io::Cursor::new(audio)) else {
+        return 20;
+    };
+    let rate = u64::from(wav.spec().sample_rate.max(1));
+    (u64::from(wav.duration()) * 5)
+        .div_ceil(2 * rate)
+        .clamp(20, 60)
+}
+
 impl Asr {
     pub fn new(url: &str, token: Option<String>) -> Result<Self> {
         let mut base = Url::parse(url)?;
@@ -160,22 +172,15 @@ impl Asr {
         mode: Mode,
         source: Source,
     ) -> Result<String, Failure> {
-        let bounded = source != Source::Automatic || mode == Mode::Hybrid;
-        let seconds = match mode {
-            Mode::Realtime => 8,
-            Mode::Standard if !bounded => 30,
-            _ => 10,
-        };
+        let seconds = recognition_seconds(audio);
+        let budget = Duration::from_secs(seconds);
         let started = tokio::time::Instant::now();
         let work = async {
             match self.once(audio, context, seconds).await {
                 Err(e)
                     if e.retryable()
-                        && (source != Source::Manual
-                            || started.elapsed()
-                                + Duration::from_millis(500)
-                                + Duration::from_secs(seconds)
-                                <= Duration::from_secs(12)) =>
+                        && (source == Source::Automatic && mode != Mode::Hybrid
+                            || started.elapsed() < Duration::from_millis(1500)) =>
                 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                     self.once(audio, context, seconds).await
@@ -183,13 +188,9 @@ impl Asr {
                 result => result,
             }
         };
-        if bounded {
-            tokio::time::timeout(Duration::from_secs(12), work)
-                .await
-                .unwrap_or(Err(Failure::Network))
-        } else {
-            work.await
-        }
+        tokio::time::timeout(budget, work)
+            .await
+            .unwrap_or(Err(Failure::Network))
     }
 }
 
@@ -200,6 +201,13 @@ mod tests {
         io::{Read, Write},
         net::TcpListener,
     };
+    #[test]
+    fn recognition_budget_tracks_pcm_duration() {
+        for (samples, seconds) in [(16000, 20), (283680, 45), (4800000, 60)] {
+            let wav = crate::audio::wav(&vec![0.; samples]).unwrap();
+            assert_eq!(recognition_seconds(&wav), seconds);
+        }
+    }
     #[test]
     fn stop_reason_and_endpoint_profiles() {
         for reason in ["cancelled", "deadline", "max_tokens", "unknown"] {

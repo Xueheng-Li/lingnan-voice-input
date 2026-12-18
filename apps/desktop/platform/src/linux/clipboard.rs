@@ -62,6 +62,30 @@ fn delivered(
     }
 }
 
+// Verify the resource's real owner via XRes. An application-supplied
+// _NET_WM_PID is insufficient, and GTK can read through a hidden XID.
+fn client_pid(c: &RustConnection, client: Window) -> Option<u32> {
+    use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt};
+    let mask = ClientIdMask::LOCAL_CLIENT_PID;
+    let reply = c
+        .res_query_client_ids(&[ClientIdSpec { client, mask }])
+        .ok()?
+        .reply()
+        .ok()?;
+    let [id] = reply.ids.as_slice() else {
+        return None;
+    };
+    (id.spec.mask == mask)
+        .then(|| id.value.first().copied())
+        .flatten()
+}
+
+pub(super) fn focused_client(pid: u32) -> Option<Window> {
+    let (c, _) = x11rb::connect(None).ok()?;
+    let focus = c.get_input_focus().ok()?.reply().ok()?.focus;
+    (focus > 1 && client_pid(&c, focus) == Some(pid)).then_some(focus)
+}
+
 pub(super) fn transaction(
     transfer: &Transfer,
     text: &str,
@@ -74,13 +98,22 @@ pub(super) fn transaction(
     if !valid() {
         return Err(Reason::Changed);
     }
-    // A compositor lacking data-control can use its XWayland bridge,
-    // after checking that the session has exactly one seat.
-    if wayland()
-        && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)?
-    {
-        return wayland_transaction(seat, transfer, text, valid, confirmed, send);
-    }
+    // KWin proxies XWayland data-control reads, losing the receiver PID.
+    // Keep the single-seat check, but serve matching X clients directly.
+    // Keyboard dispatch remains on the portal regardless of selection type.
+    let x_focus = if wayland() {
+        let seat = seat::Seat::open().map_err(|_| Reason::Unsupported)?;
+        let focus = focused_client(transfer.pid);
+        if focus.is_none()
+            && let Some(seat) = seat
+        {
+            return wayland_transaction(seat, transfer, text, valid, confirmed, send);
+        }
+        focus
+    } else {
+        None
+    };
+    let valid = || valid() && x_focus.is_none_or(|w| focused_client(transfer.pid) == Some(w));
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
         return Err(Reason::Changed);
@@ -354,25 +387,6 @@ impl Selection {
         }
         Ok(())
     }
-    fn reader_pid(&self, client: Window) -> Option<u32> {
-        // GTK requests through a hidden selection window, not the focus XID.
-        // Ask the server for that resource's client, never trust a PID property
-        // supplied by the requestor.
-        use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt};
-        let mask = ClientIdMask::LOCAL_CLIENT_PID;
-        let reply = self
-            .c
-            .res_query_client_ids(&[ClientIdSpec { client, mask }])
-            .ok()?
-            .reply()
-            .ok()?;
-        let [id] = reply.ids.as_slice() else {
-            return None;
-        };
-        (id.spec.mask == mask)
-            .then(|| id.value.first().copied())
-            .flatten()
-    }
     fn reply(
         &self,
         r: SelectionRequestEvent,
@@ -408,7 +422,7 @@ impl Selection {
         {
             let read = r.target != a.HINT;
             let transfer = transfer
-                .filter(|t| t.started() && read && self.reader_pid(r.requestor) == Some(t.pid));
+                .filter(|t| t.started() && read && client_pid(&self.c, r.requestor) == Some(t.pid));
             self.c
                 .change_property8(
                     PropMode::REPLACE,
@@ -539,6 +553,64 @@ fn isolated_wayland_selection() -> Result<()> {
     assert_eq!(result, Err(Reason::Partial));
     assert!(!unrelated.sent());
     assert_eq!(clip.get_text()?, "未确认");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated virtual KWin display with XWayland"]
+fn isolated_xwayland_selection() -> Result<()> {
+    if std::env::var("WAYLAND_DISPLAY").as_deref() != Ok("voice2text-xwayland-test") {
+        return Ok(());
+    }
+    assert!(wayland() && seat::Seat::open()?.is_some());
+    let reader = Selection::snapshot()?;
+    let c = &reader.c;
+    let window = c.generate_id()?;
+    c.create_window(
+        0,
+        window,
+        c.setup().roots[0].root,
+        0,
+        0,
+        200,
+        100,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        0,
+        &CreateWindowAux::new(),
+    )?
+    .check()?;
+    c.map_window(window)?.check()?;
+    let until = Instant::now() + Duration::from_secs(2);
+    let pid = std::process::id();
+    while focused_client(pid) != Some(window) {
+        ensure!(Instant::now() < until, "XWayland focus unavailable");
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..3 {
+        let transfer = Transfer::new(pid);
+        let result = transaction(
+            &transfer,
+            "正文",
+            &|| true,
+            || transfer.sent(),
+            |valid| {
+                assert!(valid());
+                // Stand in for portal V keydown and an X application's hidden
+                // reader window. KWin must not be mistaken for that reader.
+                transfer.begin();
+                let data = reader
+                    .get(
+                        reader.atoms.UTF8_STRING,
+                        Instant::now() + Duration::from_secs(1),
+                    )
+                    .unwrap();
+                assert_eq!(data.value, "正文".as_bytes());
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+    }
     Ok(())
 }
 

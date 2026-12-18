@@ -76,6 +76,7 @@ fn pipeline(settings: &Settings) -> Result<Pipeline> {
                     "请使用模型与运行库的绝对路径"
                 );
                 Silero::load(&lib, &path)
+                    .inspect_err(|e| eprintln!("Silero ONNX 加载失败 {e}"))
                     .ok()
                     .map(|s| Box::new(s) as Box<dyn Probability>)
             }
@@ -86,7 +87,9 @@ fn pipeline(settings: &Settings) -> Result<Pipeline> {
     };
     let pipe = Pipeline::new(settings.clone(), model);
     if pipe.fell_back() {
-        eprintln!("本次已回退能量法")
+        eprintln!(
+            "本次已回退能量法。请将 ORT_DYLIB_PATH 和 SILERO_MODEL 分别设为 ONNX Runtime 动态库和 Silero 6.2.3 模型的绝对路径"
+        )
     }
     Ok(pipe)
 }
@@ -344,10 +347,17 @@ async fn main() -> Result<()> {
         eprintln!(
             "长按和多击受限，使用 Ctrl+Shift+{key} 或托盘切换。终端空格切换，p 请求本次 AI 润色，Esc 取消，c 请求复制未插入文字，v 查看卡片，q 退出\r"
         );
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut requested = false;
         while !fence.capabilities().ready() {
+            #[cfg(target_os = "linux")]
+            if !requested && ui.gui.is_some() && started.elapsed() >= Duration::from_millis(750) {
+                requested = true;
+                ui.show(Message::Controls(tx.clone(), ui.status.subscribe()));
+            }
             ensure!(
-                std::time::Instant::now() < deadline,
+                started.elapsed() < Duration::from_secs(if ui.gui.is_some() { 5 } else { 2 }),
                 "没有可用控制入口或卡片交付通道，请在终端启动或启用托盘"
             );
             tokio::time::sleep(Duration::from_millis(20)).await

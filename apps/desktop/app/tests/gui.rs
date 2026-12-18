@@ -42,6 +42,63 @@ fn isolated_display() -> Result<(Process, String)> {
 
 #[test]
 #[ignore = "requires Xvfb and X11 runtime libraries"]
+fn menu_launch_without_tray_or_terminal_has_a_closeable_control_window() -> Result<()> {
+    let (_server, display) = isolated_display()?;
+    let dir = tempfile::tempdir()?;
+    let mut child = Process(
+        Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
+            .env("DISPLAY", &display)
+            .env("XDG_SESSION_TYPE", "x11")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/missing")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .stdin(Stdio::null())
+            .env("XDG_CONFIG_HOME", dir.path())
+            .spawn()?,
+    );
+    let (c, screen) = x11rb::connect(Some(&display))?;
+    let root = c.setup().roots[screen].root;
+    let until = Instant::now() + Duration::from_secs(6);
+    let win = loop {
+        if let Some(w) = c
+            .query_tree(root)?
+            .reply()?
+            .children
+            .into_iter()
+            .find(|&w| {
+                c.get_window_attributes(w)
+                    .ok()
+                    .and_then(|r| r.reply().ok())
+                    .is_some_and(|a| a.map_state == MapState::VIEWABLE)
+            })
+        {
+            break w;
+        }
+        assert!(child.0.try_wait()?.is_none() && Instant::now() < until);
+        sleep(Duration::from_millis(50));
+    };
+    let protocols = c.intern_atom(false, b"WM_PROTOCOLS")?.reply()?.atom;
+    let close = c.intern_atom(false, b"WM_DELETE_WINDOW")?.reply()?.atom;
+    c.send_event(
+        false,
+        win,
+        EventMask::NO_EVENT,
+        ClientMessageEvent::new(32, win, protocols, [close, 0, 0, 0, 0]),
+    )?
+    .check()?;
+    loop {
+        if let Some(status) = child.0.try_wait()? {
+            assert!(status.success());
+            return Ok(());
+        }
+        assert!(Instant::now() < until);
+        sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+#[ignore = "requires Xvfb and X11 runtime libraries"]
 fn settings_idle_waits_for_events() -> Result<()> {
     let (_server, display) = isolated_display()?;
     let dir = tempfile::tempdir()?;

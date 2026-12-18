@@ -147,23 +147,29 @@ struct Energy {
 }
 impl Energy {
     fn floor(&self) -> f32 {
-        (1.8 * self.noise).clamp(0.006, 0.045)
+        (1.35 * self.noise).clamp(0.0018, 0.045)
     }
     fn onset(&self) -> f32 {
-        (self.floor() * 1.6).max(0.012)
+        (self.floor() * 1.35).max(0.003)
     }
-    fn step(&mut self, rms: f32, mode: Mode) {
-        if !self.active {
+    fn step(&mut self, rms: f32, mode: Mode, broadband: bool) {
+        // Track quiet frames quickly and rising noise slowly. An uncorrelated
+        // frame alone cannot start speech, even just after digital silence.
+        if !self.active || broadband {
             self.noise += if rms < self.noise { 0.5 } else { 0.02 } * (rms - self.noise)
         }
         let prev = self.activity.smooth;
-        let avg = prev.map_or(rms, |a| a + 0.4 * (rms - a));
+        let avg = if rms == 0. {
+            0.
+        } else {
+            prev.map_or(rms, |a| a + 0.4 * (rms - a))
+        };
         self.activity.smooth = Some(avg);
         let was = self.active;
         self.active = if was {
             avg >= self.floor()
         } else {
-            avg > self.onset()
+            !broadband && avg > self.onset()
         };
         if self.active {
             self.heard = true;
@@ -200,7 +206,7 @@ const IDLE_LIMIT: usize = 16000;
 const FRAME: usize = 512;
 
 // The retained pre-roll alone is not evidence of noise. Require at least
-// two seconds of matching low, uncorrelated frames, including the history
+// two seconds of matching uncorrelated frames, including the history
 // trimmed from the buffer. A voiced frame, device change or cut resets it.
 #[derive(Default)]
 struct NoiseHistory {
@@ -209,21 +215,23 @@ struct NoiseHistory {
 }
 impl NoiseHistory {
     fn matches(frame: &[f32], level: f32, baseline: f32) -> bool {
-        if !(0.002..0.012).contains(&level) || (level - baseline).abs() > baseline * 0.20 {
-            return false;
-        }
+        level > 0.
+            && (level - baseline).abs() <= baseline * 0.20
+            && Self::uncorrelated(frame, level)
+    }
+    fn uncorrelated(frame: &[f32], level: f32) -> bool {
         let lag = frame.windows(2).map(|pair| pair[0] * pair[1]).sum::<f32>();
         lag.abs() < 0.30 * frame.len() as f32 * level * level
     }
-    fn observe(&mut self, frame: &[f32], level: f32, speech: bool) {
-        if speech || !Self::matches(frame, level, level) {
+    fn observe(&mut self, level: f32, broadband: bool, speech: bool) {
+        if speech || !broadband {
             *self = Self::default();
         } else {
             if (level - self.level).abs() > self.level * 0.20 {
                 self.level = level;
                 self.samples = 0;
             }
-            self.samples = self.samples.saturating_add(frame.len());
+            self.samples = self.samples.saturating_add(FRAME);
         }
     }
     fn noise_tail(&self, data: &[f32]) -> bool {
@@ -262,7 +270,7 @@ impl Pipeline {
             model,
             speech: Activity::default(),
             energy: Energy {
-                noise: 0.006,
+                noise: 0.001,
                 heard: false,
                 active: false,
                 activity: Activity::default(),
@@ -316,7 +324,8 @@ impl Pipeline {
             }
             let frame: &[f32; FRAME] = self.pending.as_slice().try_into().unwrap();
             let level = rms(frame);
-            self.energy.step(level, self.settings.mode);
+            let broadband = NoiseHistory::uncorrelated(frame, level);
+            self.energy.step(level, self.settings.mode, broadband);
             if let Some(model) = self.model.as_mut() {
                 let start = Instant::now();
                 let p = model.step(frame);
@@ -331,7 +340,7 @@ impl Pipeline {
                 }
             }
             self.noise
-                .observe(frame, level, self.energy.active || self.speech.run > 0);
+                .observe(level, broadband, self.energy.active || self.speech.run > 0);
             self.buffer.extend_from_slice(frame);
             self.pending.clear();
             let commit = if self.model.is_some() {
@@ -388,7 +397,10 @@ impl Pipeline {
             // window before the 0.4 s protection threshold can be reached.
             let loud = self.buffer[..drop]
                 .chunks(512)
-                .filter(|c| rms(c) >= self.energy.onset())
+                .filter(|c| {
+                    let level = rms(c);
+                    level >= self.energy.onset() && !NoiseHistory::uncorrelated(c, level)
+                })
                 .map(<[f32]>::len)
                 .sum::<usize>();
             if loud >= 6400 || (loud > 0 && drop < 6400) {
@@ -425,11 +437,14 @@ impl Pipeline {
         } else {
             4800
         };
-        let threshold = if manual || self.model.is_some() {
-            0.002
-        } else {
-            0.005
-        };
+        // Relax the automatic gate for sustained low-gain speech, without
+        // admitting isolated spikes in a long, otherwise silent buffer.
+        let threshold =
+            if manual || self.model.is_some() || self.energy.activity.voiced >= data.len() / 10 {
+                0.002
+            } else {
+                0.005
+            };
         let confirmed = if self.model.is_some() {
             self.speech.voiced > 0
         } else {
@@ -476,14 +491,18 @@ fn strict_rms_boundaries() {
         }
         fn reset(&mut self) {}
     }
-    for (silero, limit) in [(true, 0.002_f32), (false, 0.005_f32)] {
+    for (silero, voiced, limit) in [
+        (true, 16000, 0.002_f32),
+        (false, 16000, 0.005_f32),
+        (false, 512000, 0.002_f32),
+    ] {
         let model = silero.then(|| Box::new(Confirmed) as Box<dyn Probability>);
         let mut p = Pipeline::new(
             crate::config::Config::default().snapshot(false, false),
             model,
         );
         assert!(!p.accepts(&[0.1; 8000], false));
-        p.push(&[0.1; 16000]);
+        p.push(&vec![0.1; voiced]);
         for level in [limit.next_down(), limit, limit.next_up()] {
             assert_eq!(p.accepts(&vec![level; 4784000], false), level > limit);
         }

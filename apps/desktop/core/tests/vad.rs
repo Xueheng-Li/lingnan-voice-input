@@ -222,6 +222,47 @@ fn unsegmented_speech_suppresses_silence_without_starting_failover() {
     }
 }
 
+#[test]
+fn energy_preserves_full_low_gain_mandarin_and_rejects_white_noise() {
+    let samples: Vec<_> = hound::WavReader::open(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../ios/Voice2TextiOSTests/Fixtures/vad_zh_speech_16k.wav"
+    ))
+    .unwrap()
+    .into_samples::<i16>()
+    .map(|v| f64::from(v.unwrap()))
+    .collect();
+    let rms = (samples.iter().map(|x| x * x).sum::<f64>() / samples.len() as f64).sqrt();
+    for level in [0.005, 0.006, 0.008] {
+        let weak: Vec<_> = samples.iter().map(|x| (x * level / rms) as f32).collect();
+        for auto in [false, true] {
+            let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+            let mut parts = p.push(&weak);
+            if auto {
+                parts.extend(p.push(&[0.; 40000]));
+                assert_eq!(parts.len(), 1);
+            }
+            parts.extend(p.finish());
+            assert!(
+                parts.concat().starts_with(&weak),
+                "level={level}, auto={auto}"
+            );
+        }
+    }
+    for level in [0., 0.005, 0.006, 0.008, 0.02] {
+        let mut seed = 17u32;
+        let noise: Vec<_> = (0..samples.len())
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed as i32 as f32 / i32::MAX as f32) * 3f32.sqrt() * level
+            })
+            .collect();
+        let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+        assert!(p.push(&noise).is_empty());
+        assert!(p.finish().is_none(), "level={level}");
+    }
+}
+
 fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),

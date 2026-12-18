@@ -26,7 +26,6 @@ struct Focus {
     generation: usize,
     locked: Option<bool>,
     target: Option<(Connection, Node)>,
-    pending: bool,
 }
 impl Focus {
     fn invalidate(&mut self) {
@@ -43,7 +42,7 @@ impl Focus {
         if self.locked == Some(true) {
             return Err(Reason::Secure);
         }
-        if self.locked.is_none() || self.pending {
+        if self.locked.is_none() {
             return Err(Reason::Unknown);
         }
         self.target.as_ref().ok_or(Reason::Unknown)
@@ -177,10 +176,6 @@ pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<R
         });
         Ok(Receipt(rx))
     })
-}
-pub(super) fn unconfirmed() {
-    // Do not let a later automatic segment replace an in-flight selection.
-    CURRENT.lock().unwrap().pending = true;
 }
 
 // Only examine roles and state. Never fetch accessible names or field values.

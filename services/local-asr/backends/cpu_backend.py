@@ -40,13 +40,15 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
                 temperature=0.0, beam_size=1, without_timestamps=True,
                 condition_on_previous_text=False,
             )
+            window_tokens = 0
             for segment in stream:
                 n = len(segment.tokens)
-                if total + n > max_tokens:
-                    capped = True
-                    break
+                # A final Whisper segment may include extra control tokens.
+                # Count the actual decode and retain its text as a draft even
+                # when it crosses the budget. Never start another window then.
                 total += n
-                capped |= n >= limit
+                window_tokens += n
+                capped |= window_tokens >= limit
                 # Short VAD tails can decode to a stray word despite near-certain
                 # no-speech. Keep confident short words and charge tokens even
                 # when suppressing a low-confidence tail.
@@ -56,7 +58,7 @@ def infer(model, path, *, max_tokens, deadline_s, cancel, system_prompt):
                 if not noise_tail:
                     segments.append({"start": offset + segment.start, "end": offset + segment.end,
                                      "text": segment.text})
-                if stop() or total >= max_tokens:
+                if stop() or window_tokens >= limit:
                     break
             stop()
     reason = stop.reason or ("max_tokens" if capped or total >= max_tokens else "eos")

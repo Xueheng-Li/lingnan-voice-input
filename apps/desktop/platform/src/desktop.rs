@@ -71,6 +71,7 @@ pub enum Surface {
     Hotkey,
     Escape,
     CopyTerminal,
+    ControlWindow,
 }
 #[derive(Default, Clone, Copy)]
 pub struct Capabilities {
@@ -107,7 +108,7 @@ impl Drop for Lease {
 }
 #[derive(Default)]
 struct State {
-    users: [usize; 5],
+    users: [usize; 6],
     generation: u64,
     active: bool,
     cancelled: bool,
@@ -123,11 +124,13 @@ impl State {
     fn capabilities(&self) -> Capabilities {
         let attached = |kind: Surface| self.users[kind as usize] > 0;
         let terminal = attached(Surface::Terminal);
-        let manual = terminal || attached(Surface::Tray) || attached(Surface::CopyTerminal);
+        let window = attached(Surface::ControlWindow);
+        let manual =
+            terminal || window || attached(Surface::Tray) || attached(Surface::CopyTerminal);
         Capabilities {
             stop: manual || attached(Surface::Hotkey),
             cancel: manual || attached(Surface::Escape),
-            review: terminal,
+            review: terminal || window,
             copy: manual,
         }
     }
@@ -435,6 +438,20 @@ impl Events {
         let _ = self.tx.try_send(wake);
     }
 }
+#[test]
+fn window_without_tray_or_terminal_supplies_controls_and_card_review() {
+    let (tx, mut rx, fence) = channel();
+    assert!(!fence.capabilities().ready());
+    let window = tx.attach(Surface::ControlWindow);
+    assert!(fence.capabilities().ready() && fence.capabilities().review);
+    tx.emit(Event::Review);
+    assert!(matches!(rx.try_recv(), Ok(Event::Review)));
+    tx.emit(Event::Toggle);
+    assert!(fence.valid(1));
+    drop(window);
+    assert!(!fence.capabilities().ready() && !fence.valid(1));
+}
+
 #[test]
 fn stop_snapshot_and_cancel_survive_full_queue() {
     let (tx, mut rx, f) = channel();

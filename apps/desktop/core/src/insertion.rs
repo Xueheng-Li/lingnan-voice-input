@@ -15,6 +15,7 @@ pub enum Reason {
     Unsupported,
     Partial,
     Incomplete,
+    Late,
 }
 impl Reason {
     pub fn message(self) -> &'static str {
@@ -24,6 +25,7 @@ impl Reason {
             Self::Changed => "目标已改变",
             Self::Elevated => "目标权限较高",
             Self::Unsupported => "请手动粘贴",
+            Self::Late => "已超过自动粘贴时限，请手动复制",
             Self::Incomplete => "转写不完整，仅供手动核对",
             Self::Partial => "可能已输入部分文字，请核对后手动补齐",
         }
@@ -132,6 +134,7 @@ impl Cards {
 pub struct Transcript {
     pub inserted: usize,
     pub withheld: usize,
+    pub late: bool,
     full: String,
     uncertain: bool,
     pub private_target: bool,
@@ -161,6 +164,7 @@ impl Transcript {
         let result = attempt.result;
         let possible_prefix = attempt.unconfirmed();
         self.uncertain |= possible_prefix;
+        self.late |= result == Err(Reason::Late);
         self.observe(result);
         use unicode_segmentation::UnicodeSegmentation;
         if text.is_empty() {
@@ -193,7 +197,7 @@ impl Transcript {
     }
     pub fn clipboard(&self, enabled: bool, cancelled: bool) -> Option<&str> {
         let s = self.full.trim();
-        (enabled && !cancelled && !self.uncertain && !s.is_empty()).then_some(s)
+        (enabled && !cancelled && !self.late && !self.uncertain && !s.is_empty()).then_some(s)
     }
 }
 #[test]
