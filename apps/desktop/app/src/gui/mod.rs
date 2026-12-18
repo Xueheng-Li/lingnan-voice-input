@@ -1,3 +1,4 @@
+use lingnan_platform::tray::Publisher;
 mod capsule;
 mod card;
 mod fonts;
@@ -100,6 +101,7 @@ pub enum Message {
     Card(Card, bool),
     Review,
     Settings(bool),
+    Reload,
     Demo,
     Exit,
 }
@@ -137,14 +139,14 @@ fn has_x11() -> bool {
     std::env::var_os("DISPLAY").is_some_and(|s| !s.is_empty())
 }
 
-pub fn start(path: PathBuf) -> Option<Handle> {
+pub fn start(path: PathBuf, tray: Publisher) -> Option<Handle> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = event_loop().and_then(|el| {
             if tx.send(Handle(el.create_proxy())).is_err() {
                 return Ok(());
             }
-            App::run(path, el, false)
+            App::run(path, el, Some(tray))
         });
         if let Err(e) = result {
             eprintln!("图形界面不可用，请使用托盘或终端 {e}");
@@ -158,7 +160,7 @@ pub fn standalone(path: PathBuf, action: Message) -> Result<()> {
     el.create_proxy()
         .send_event(action)
         .map_err(|_| anyhow::anyhow!("无法启动图形界面"))?;
-    App::run(path, el, true)
+    App::run(path, el, None)
 }
 
 struct App {
@@ -174,11 +176,13 @@ struct App {
     hud: Option<Panel>,
     view: card::View,
     card: Option<Panel>,
-    editor: Option<(Panel, settings::Editor)>,
+    editors: Vec<(Panel, settings::Editor)>,
+    tray: Option<Publisher>,
     error: Option<anyhow::Error>,
 }
 impl App {
-    fn run(path: PathBuf, el: EventLoop<Message>, standalone: bool) -> Result<()> {
+    fn run(path: PathBuf, el: EventLoop<Message>, tray: Option<Publisher>) -> Result<()> {
+        let standalone = tray.is_none();
         // A regular xdg-toplevel has no non-activation or absolute positioning
         // contract. Only show a recovery window after recording has ended.
         #[cfg(unix)]
@@ -198,7 +202,8 @@ impl App {
             hud: None,
             view: Default::default(),
             card: None,
-            editor: None,
+            editors: vec![],
+            tray,
             error: None,
         };
         el.run_app(&mut app)?;
@@ -254,20 +259,27 @@ impl App {
                 }
                 self.open_card(el)?;
             }
+            Message::Reload => {
+                for (panel, edit) in &mut self.editors {
+                    edit.reload_if_clean()?;
+                    panel.window.request_redraw();
+                }
+            }
             Message::Settings(words) => {
-                if let Some((panel, edit)) = &mut self.editor {
-                    edit.words = words;
+                if let Some((panel, edit)) = self
+                    .editors
+                    .iter_mut()
+                    .find(|(_, edit)| edit.words == words)
+                {
+                    edit.reload_if_clean()?;
+                    panel.window.set_minimized(false);
                     panel.window.focus_window();
                     panel.window.request_redraw();
                 } else {
-                    let edit = settings::Editor::open(self.path.clone(), words)?;
-                    let panel = Panel::new(
-                        el,
-                        "Voice2Text · 服务地址与 ASR 热词库",
-                        (556, settings::height()),
-                        None,
-                    )?;
-                    self.editor = Some((panel, edit));
+                    let mut edit = settings::Editor::open(self.path.clone(), words)?;
+                    edit.tray = self.tray.clone();
+                    let panel = Panel::new(el, edit.title(), (556, settings::height()), None)?;
+                    self.editors.push((panel, edit));
                 }
             }
             Message::Demo => self.demo = Some((now, u64::MAX)),
@@ -413,9 +425,12 @@ impl App {
                 WindowEvent::CloseRequested => self.view.cards.batch.clear(),
                 _ => (),
             }
-        } else if let Some((panel, edit)) = &mut self.editor
-            && panel.window.id() == id
+        } else if let Some(index) = self
+            .editors
+            .iter()
+            .position(|(panel, _)| panel.window.id() == id)
         {
+            let (panel, edit) = &mut self.editors[index];
             // egui-winit marks RedrawRequested itself as repaint=true.
             // Only forward non-paint events to avoid a self-sustaining loop.
             if !matches!(event, WindowEvent::RedrawRequested)
@@ -426,14 +441,23 @@ impl App {
             let mut close = false;
             match event {
                 WindowEvent::RedrawRequested => panel.draw(|ui| close = edit.draw(ui))?,
+                WindowEvent::Focused(true) => {
+                    if let Err(e) = edit.reload_if_clean() {
+                        eprintln!("无法重新读取设置 {e}");
+                    }
+                    panel.window.request_redraw();
+                }
                 WindowEvent::CloseRequested => {
-                    edit.discard = edit.dirty();
+                    edit.discard = edit.words && edit.dirty();
                     close = !edit.discard;
+                    if edit.discard {
+                        panel.window.request_redraw();
+                    }
                 }
                 _ => (),
             }
             if close {
-                self.editor = None;
+                self.editors.remove(index);
                 if self.standalone {
                     el.exit();
                 }
@@ -445,7 +469,7 @@ impl App {
 impl ApplicationHandler<Message> for App {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
     fn user_event(&mut self, el: &ActiveEventLoop, m: Message) {
-        let settings = matches!(m, Message::Settings(_));
+        let settings = matches!(m, Message::Settings(_) | Message::Reload);
         let result = self.message(el, m);
         // Invalid edits on disk should not disable live overlays.
         if settings && !self.standalone {
@@ -479,9 +503,10 @@ impl ApplicationHandler<Message> for App {
             }
             wake = Some(self.frame_at);
         }
-        if let Some((panel, _)) = &mut self.editor
-            && let Some(deadline) = panel.repaint_at
-        {
+        for (panel, _) in &mut self.editors {
+            let Some(deadline) = panel.repaint_at else {
+                continue;
+            };
             if deadline <= now {
                 panel.repaint_at = None;
                 panel.window.request_redraw();

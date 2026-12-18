@@ -16,7 +16,9 @@ use std::{
 use tokio::{sync::mpsc::Receiver, task::JoinSet};
 
 use crate::gui::{self, Face, Message, Tone};
+use lingnan_platform::tray::{Publisher, icon::Icon};
 pub struct Ui {
+    pub tray: Publisher,
     pub gui: Option<gui::Handle>,
     pub recover_local: bool,
     pub capture: super::sound::Capture,
@@ -42,6 +44,8 @@ impl Ui {
         if !self.stdout {
             self.show(Message::Card(card.clone(), copied));
             self.cards.remember(card);
+            self.tray
+                .send_modify(|s| s.recent = self.cards.recent_count());
         }
     }
     /// Show private content only on explicit review, never in scrollback,
@@ -201,7 +205,8 @@ async fn recover_local() {
                 .join("System32")
                 .join("sc.exe"),
         );
-        c.args(["start", "LingnanLocalASR"]);
+        c.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .args(["start", "LingnanLocalASR"]);
         c
     };
     let status = cmd
@@ -615,7 +620,9 @@ async fn run_inner(
             if session.phase != Phase::Draining {
                 session.phase = Phase::Draining;
                 ui.show(Message::State(Face::Finishing(session.fallback)));
-                ui.status.send_replace("识别中…".into());
+                ui.tray.send_modify(|s| s.icon = Icon::Processing);
+                ui.status
+                    .send_replace("已停止听写，正在识别最后一段…".into());
                 eprintln!("\r【识别中…】\r");
             }
             // Only capture has a stop watchdog. Each HTTP job owns its
@@ -668,6 +675,13 @@ async fn run_inner(
                     if let Some(notice) = event.notice {
                         eprintln!("\r{}\r", notice.display().0)
                     }
+                    if event.switched {
+                        ui.tray.send_modify(|s| {
+                            s.backup = fallback
+                                .filter(|_| session.fallback)
+                                .map(Asr::fallback_summary)
+                        });
+                    }
                     if event.switched && ui.recover_local && fence.valid(id) {
                         tokio::spawn(recover_local());
                     }
@@ -710,7 +724,17 @@ async fn run_inner(
                     }));
                     if last_status != status {
                         eprint!("\r【{status}】    ");
-                        ui.status.send_replace(status.clone());
+                        ui.status.send_replace(
+                            if session.visible(ms).is_some() || ms < long_until {
+                                status.clone()
+                            } else if !pending.is_empty() {
+                                "听写中…（正在识别）".into()
+                            } else if settings.send {
+                                "听写中…（结束后发送）".into()
+                            } else {
+                                "听写中…".into()
+                            },
+                        );
                         last_status = status
                     }
                 }
@@ -729,7 +753,12 @@ async fn run_inner(
                     }
                 }
             }
-            Signal::Probe(generation, healthy) => session.probed(generation, healthy),
+            Signal::Probe(generation, healthy) => {
+                session.probed(generation, healthy);
+                if !session.fallback {
+                    ui.tray.send_modify(|s| s.backup = None);
+                }
+            }
             Signal::Reply((job, result)) => {
                 if job.attempts > 0 {
                     retry_busy = false
@@ -769,7 +798,11 @@ async fn run_inner(
                             start = last_audio
                         }
                         if session.phase != Phase::Draining {
-                            session.phase = Phase::Listening
+                            session.phase = Phase::Listening;
+                            ui.tray.send_modify(|s| {
+                                s.input = Some(device.clone());
+                                s.icon = Icon::Recording;
+                            });
                         }
                         let msg = match last_device.replace(device.clone()) {
                             None => format!("输入设备 {device}"),
@@ -783,6 +816,7 @@ async fn run_inner(
                     Audio::Recovering => {
                         if session.phase != Phase::Draining {
                             session.phase = Phase::Recovering;
+                            ui.tray.send_modify(|s| s.icon = Icon::Recovering);
                             ui.show(Message::State(Face::Recording {
                                 label: "录音中断，正在恢复".into(),
                                 warning: true,
@@ -791,7 +825,7 @@ async fn run_inner(
                             ui.status.send_replace("录音中断，正在恢复".into());
                         }
                     }
-                    Audio::Fallback => eprintln!("本次已回退能量法\r"),
+                    Audio::Fallback => ui.tray.send_modify(|s| s.fell_back = true),
                     Audio::Long => {
                         long_until = ms + 6000;
                         let msg = "接近 300 秒上限，可停顿断句，否则将自动分批转写";
@@ -1652,6 +1686,7 @@ mod tests {
                 recover_local: false,
                 fence: fence.clone(),
                 stdout: false,
+                tray: tokio::sync::watch::channel(Default::default()).0,
                 status: tokio::sync::watch::channel(String::new()).0,
                 clipboard: Clipboard::default(),
                 cards: Cards::default(),
@@ -1723,6 +1758,7 @@ mod tests {
             capture: mock,
             recover_local: false,
             fence,
+            tray: tokio::sync::watch::channel(Default::default()).0,
             status: tokio::sync::watch::channel(String::new()).0,
             clipboard: Clipboard::default(),
             stdout: false,
@@ -1792,6 +1828,7 @@ mod tests {
             capture: mock,
             recover_local: false,
             fence: fence.clone(),
+            tray: tokio::sync::watch::channel(Default::default()).0,
             status: tokio::sync::watch::channel(String::new()).0,
             clipboard: Clipboard::default(),
             stdout: true,

@@ -1848,6 +1848,7 @@ dependencies = [
  "crossterm",
  "egui",
  "egui-winit",
+ "find-msvc-tools",
  "hdrshot-egui-backend",
  "lingnan-core",
  "lingnan-platform",

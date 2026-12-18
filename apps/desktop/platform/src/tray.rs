@@ -1,0 +1,389 @@
+//! One menu model for Shell_NotifyIcon and StatusNotifierItem.
+//! Only include public metadata. Never send transcripts or hotwords to a tray host.
+use crate::desktop::Event;
+use lingnan_core::{
+    asr::endpoint_summary,
+    config::{Config, Engine},
+};
+
+pub const NAME: &str = "Voice2Text";
+pub const SETTINGS: &str = "服务地址";
+pub const HOTWORDS: &str = "ASR 热词库";
+pub const TIERS: [u16; 3] = [600, 800, 1200];
+pub mod icon;
+use icon::Icon;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Engine(Engine),
+    Silence(u16),
+    Clean(bool),
+    Send(bool),
+    Copy(bool),
+}
+impl Change {
+    pub fn apply(self, c: &mut Config) {
+        match self {
+            Self::Engine(v) => c.segmentation_engine = v,
+            Self::Silence(ms) => c.vad_silence_seconds = f64::from(ms) / 1000.,
+            Self::Clean(v) => c.remove_disfluencies = v,
+            Self::Send(v) => c.auto_send = v,
+            Self::Copy(v) => c.copy_full_text = v,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    endpoint: String,
+    override_endpoint: Option<String>,
+    engine: Engine,
+    silence: u16,
+    clean: bool,
+    send: bool,
+    copy: bool,
+    words: bool,
+    pub recent: usize,
+    pub input: Option<String>,
+    pub fell_back: bool,
+    pub backup: Option<String>,
+    pub icon: Icon,
+}
+impl State {
+    pub fn new(c: &Config, endpoint: Option<&str>) -> Self {
+        let mut state = Self {
+            override_endpoint: endpoint.map(endpoint_summary),
+            ..Self::default()
+        };
+        state.refresh(c);
+        state
+    }
+    pub fn refresh(&mut self, c: &Config) {
+        self.endpoint = self
+            .override_endpoint
+            .clone()
+            .unwrap_or_else(|| endpoint_summary(&c.asr_base_url));
+        self.engine = c.segmentation_engine;
+        self.silence = c.snapshot(false, false).silence_ms as u16;
+        self.clean = c.remove_disfluencies;
+        self.send = c.auto_send;
+        self.copy = c.copy_full_text;
+        self.words = c.hotword_enabled;
+    }
+}
+pub type Updates = tokio::sync::watch::Receiver<State>;
+pub type Publisher = tokio::sync::watch::Sender<State>;
+
+#[derive(Debug)]
+pub(crate) enum Row {
+    Separator,
+    Info(String),
+    Sub(String, Vec<Row>),
+    Action {
+        label: String,
+        checked: Option<bool>,
+        enabled: bool,
+        event: Event,
+    },
+}
+fn action(label: &str, event: Event, enabled: bool) -> Row {
+    Row::Action {
+        label: label.into(),
+        event,
+        checked: None,
+        enabled,
+    }
+}
+fn check(label: &str, event: Event, checked: bool, enabled: bool) -> Row {
+    Row::Action {
+        label: label.into(),
+        event,
+        checked: Some(checked),
+        enabled,
+    }
+}
+fn seconds(ms: u16) -> String {
+    format!("{:.1} 秒", f64::from(ms) / 1000.)
+}
+
+impl State {
+    pub(crate) fn menu(&self, status: &str, key: char, active: bool) -> Vec<Row> {
+        use Event::{Configure, Settings};
+        use Row::{Info, Separator, Sub};
+        let mut rows = vec![Info(format!("状态：{status}"))];
+        if active && let Some(input) = &self.input {
+            rows.push(Info(format!("输入：{input}")))
+        }
+        let lock = match self.icon {
+            Icon::Idle => "麦克风启动中",
+            Icon::Processing => "本次听写正在结束",
+            _ => "录音中不可切换",
+        };
+        let group = |mut title: String, mut children: Vec<Row>, fallback: bool| {
+            if active {
+                title.push_str(if fallback {
+                    "（本次已回退能量法，当前会话不可切换）"
+                } else {
+                    "（当前会话不可切换）"
+                });
+                children.extend([Separator, Info(lock.into())]);
+            }
+            Sub(title, children)
+        };
+        let key_hint = format!("Ctrl+Shift+{key}");
+        rows.extend([
+            Separator,
+            action(
+                if active {
+                    "停止听写"
+                } else {
+                    "开始听写"
+                },
+                Event::Toggle,
+                !active || self.icon != Icon::Processing,
+            ),
+            action("取消", Event::Cancel, active),
+            group(
+                "听写热键".into(),
+                vec![
+                    Info(format!("当前：{key_hint}")),
+                    Separator,
+                    action("ASR 服务地址设置…", Settings(false), !active),
+                ],
+                false,
+            ),
+            Separator,
+            Info(format!(
+                "当前 ASR：{}",
+                self.backup.as_ref().unwrap_or(&self.endpoint)
+            )),
+            Separator,
+            action("ASR 服务地址设置…", Settings(false), !active),
+            Separator,
+            check(
+                "去除语气词和口吃",
+                Configure(Change::Clean(!self.clean)),
+                self.clean,
+                !active,
+            ),
+        ]);
+        let silero = self.engine == Engine::Silero;
+        let mut engines = vec![];
+        for (engine, name, hint) in [
+            (
+                Engine::Energy,
+                "能量法",
+                "按音量判断停顿，标准模式静音 1.8 秒后切段。",
+            ),
+            (
+                Engine::Silero,
+                "Silero VAD",
+                "用本地 Silero 模型判断是否在说话，标准模式按「静音时长」切段。",
+            ),
+        ] {
+            let selected = self.engine == engine;
+            engines.push(check(
+                name,
+                Configure(Change::Engine(engine)),
+                selected,
+                !active,
+            ));
+            if selected {
+                engines.push(Info(format!("   {hint}")))
+            }
+        }
+        let fallback = silero && self.fell_back && active;
+        if fallback {
+            engines.extend([
+                Separator,
+                Info("本次录音 Silero VAD 不可用，已改用能量法切段；下次录音会重新尝试。".into()),
+            ]);
+        }
+        rows.push(group(
+            format!("切段方式：{}", if silero { "Silero VAD" } else { "能量法" }),
+            engines,
+            fallback,
+        ));
+        let mut tiers: Vec<_> = TIERS
+            .into_iter()
+            .map(|ms| {
+                check(
+                    &seconds(ms),
+                    Configure(Change::Silence(ms)),
+                    self.silence == ms,
+                    !active && silero,
+                )
+            })
+            .collect();
+        tiers.extend([
+            Separator,
+            Info(
+                if silero {
+                    "标准模式下说完后静音多久切成一段；实时、混合模式沿用各自的时长。"
+                } else {
+                    "仅在切段方式为 Silero VAD 时可用。"
+                }
+                .into(),
+            ),
+        ]);
+        rows.push(group(
+            format!("静音时长：{}", seconds(self.silence)),
+            tiers,
+            false,
+        ));
+        if cfg!(windows) {
+            rows.push(check(
+                "停止监听后自动发送",
+                Configure(Change::Send(!self.send)),
+                self.send,
+                !active,
+            ));
+        }
+        rows.extend([
+            check(
+                "结束后复制全文到剪贴板",
+                Configure(Change::Copy(!self.copy)),
+                self.copy,
+                !active,
+            ),
+            check("编辑 ASR 热词库…", Settings(true), self.words, !active),
+        ]);
+        if self.recent > 0 {
+            rows.extend([
+                Separator,
+                action(
+                    &format!("最近未插入的文字（{}）", self.recent),
+                    Event::Review,
+                    true,
+                ),
+            ]);
+        }
+        rows.extend([
+            Separator,
+            Info(format!("热键：{key_hint}")),
+            Info(
+                if active && self.icon == Icon::Processing {
+                    "正在收尾本次听写，完成后才能再次开始"
+                } else if cfg!(windows) && self.send {
+                    "停顿时自动转写；结束听写后才发送"
+                } else {
+                    "停顿时自动转写"
+                }
+                .into(),
+            ),
+            Separator,
+            action("退出 Voice2Text", Event::Quit, true),
+        ]);
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions(rows: &[Row]) -> Vec<(&str, Option<bool>, bool, Event)> {
+        let mut output = vec![];
+        for row in rows {
+            match row {
+                Row::Action {
+                    label,
+                    checked,
+                    enabled,
+                    event,
+                } => output.push((label.as_str(), *checked, *enabled, *event)),
+                Row::Sub(_, children) => output.extend(actions(children)),
+                _ => (),
+            }
+        }
+        output
+    }
+    #[test]
+    fn original_names_grouping_checks_and_history() {
+        assert_eq!(
+            (NAME, SETTINGS, HOTWORDS),
+            ("Voice2Text", "服务地址", "ASR 热词库")
+        );
+        let mut s = State::new(&Config::default(), None);
+        let menu = s.menu("待命", 'R', false);
+        assert!(matches!(&menu[0],Row::Info(label) if label=="状态：待命"));
+        assert!(
+            menu.iter()
+                .any(|r| matches!(r,Row::Info(t) if t=="当前 ASR：本地 · 127.0.0.1:19527"))
+        );
+        let a = actions(&menu);
+        assert!(
+            a.iter()
+                .any(|r| matches!(r, ("ASR 服务地址设置…", None, true, Event::Settings(false))))
+        );
+        assert!(a.iter().any(|r| matches!(
+            r,
+            ("编辑 ASR 热词库…", Some(true), true, Event::Settings(true))
+        )));
+        assert!(!a.iter().any(|r| matches!(r.3, Event::Review)));
+        assert_eq!(
+            a.iter()
+                .filter(|r| r.1 == Some(true))
+                .map(|r| r.0)
+                .collect::<Vec<_>>(),
+            [
+                "去除语气词和口吃",
+                "Silero VAD",
+                "0.8 秒",
+                "结束后复制全文到剪贴板",
+                "编辑 ASR 热词库…"
+            ]
+        );
+        assert_eq!(a.last().unwrap().0, "退出 Voice2Text");
+        assert_eq!(a.iter().any(|r| r.0 == "停止监听后自动发送"), cfg!(windows));
+        s.recent = 2;
+        assert!(
+            actions(&s.menu("待命", 'R', false))
+                .iter()
+                .any(|r| matches!(r, ("最近未插入的文字（2）", None, true, Event::Review)))
+        );
+    }
+    #[test]
+    fn snapshot_drives_checks_and_locks() {
+        let mut c = Config::default();
+        let mut s = State::new(&c, Some("https://asr.example.com"));
+        for ms in TIERS {
+            Change::Silence(ms).apply(&mut c);
+            s.refresh(&c);
+            let menu = s.menu("待命", 'K', false);
+            let tiers: Vec<_> = actions(&menu)
+                .into_iter()
+                .filter(|a| matches!(a.3, Event::Configure(Change::Silence(_))))
+                .collect();
+            assert_eq!(tiers.len(), 3);
+            assert!(tiers.iter().all(|a| a.2 && a.1 == Some(a.0 == seconds(ms))));
+        }
+        assert_eq!(s.endpoint, "自定义 · asr.example.com");
+        s.fell_back = true;
+        for face in [
+            Icon::Idle,
+            Icon::Recording,
+            Icon::Recovering,
+            Icon::Processing,
+        ] {
+            s.icon = face;
+            let menu = s.menu("听写中…", 'K', true);
+            assert!(menu.iter().any(|r|matches!(r,Row::Sub(label,_) if label=="切段方式：Silero VAD（本次已回退能量法，当前会话不可切换）")));
+            for (_, _, enabled, event) in actions(&menu) {
+                match event {
+                    Event::Settings(_) | Event::Configure(_) => assert!(!enabled),
+                    Event::Cancel => assert!(enabled),
+                    Event::Toggle => assert_eq!(enabled, face != Icon::Processing),
+                    _ => (),
+                }
+            }
+        }
+        Change::Engine(Engine::Energy).apply(&mut c);
+        s.refresh(&c);
+        assert!(
+            actions(&s.menu("待命", 'K', false))
+                .iter()
+                .all(|r| !matches!(r.3, Event::Configure(Change::Silence(_))) || !r.2)
+        );
+    }
+}

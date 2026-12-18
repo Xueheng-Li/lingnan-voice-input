@@ -40,6 +40,14 @@ impl Panel {
             .with_active(overlay.is_none())
             .with_inner_size(dim)
             .with_resizable(false);
+        if overlay.is_none() {
+            use lingnan_platform::tray::icon::Icon;
+            if let Some((n, dib)) = Icon::Idle.frames().last() {
+                attr = attr.with_window_icon(
+                    winit::window::Icon::from_rgba(Icon::rgba(n, dib), n as u32, n as u32).ok(),
+                );
+            }
+        }
         if overlay.is_some() {
             attr = attr
                 .with_decorations(false)
@@ -56,6 +64,16 @@ impl Panel {
             }
         }
         let window = Arc::new(el.create_window(attr)?);
+        if overlay.is_none()
+            && let Some(screen) = window.current_monitor()
+        {
+            let size = screen.size();
+            let outer = window.outer_size();
+            let mut pos = screen.position();
+            pos.x += (size.width.saturating_sub(outer.width) / 2) as i32;
+            pos.y += (size.height.saturating_sub(outer.height) / 2) as i32;
+            window.set_outer_position(pos);
+        }
         let ctx = egui::Context::default();
         let fonts = super::fonts::load();
         let missing_font = fonts.is_none();

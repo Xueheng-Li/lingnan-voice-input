@@ -40,4 +40,7 @@ features=["x11","wayland","clipboard"]
 x11rb={version="0.13",features=["shape","xtest"]}
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys={version="0.61",features=["Win32_Foundation","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"]}
+windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"]}
+
+[build-dependencies]
+find-msvc-tools = "0.1"

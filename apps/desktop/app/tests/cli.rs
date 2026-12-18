@@ -12,10 +12,12 @@ fn offline_checks() {
         let out = client()
             .arg(flag)
             .env_remove("SILERO_MODEL")
+            .env_remove("ORT_DYLIB_PATH")
             .output()
             .unwrap();
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("16000 Hz mono PCM16"));
+        assert!(out.stderr.is_empty(), "{:?}", out.stderr);
     }
 }
 #[test]
@@ -192,4 +194,20 @@ fn noise_floor_never_reaches_http() {
     padded.extend([-54. / 32768., -99. / 32768.]);
     padded.resize(32 * 512, 0.);
     check(&padded);
+}
+
+#[test]
+fn help_survives_redirected_stdout() {
+    let out = client().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    for token in [
+        "Voice2Text",
+        "--self-check",
+        "--list-devices",
+        "--wav",
+        "--stdout",
+    ] {
+        assert!(help.contains(token))
+    }
 }

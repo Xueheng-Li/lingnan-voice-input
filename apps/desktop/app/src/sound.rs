@@ -224,6 +224,9 @@ fn record<M: Input>(
     tx: &Output,
 ) -> Result<()> {
     let mut pipe = super::pipeline(&settings)?;
+    if pipe.fell_back() {
+        send(tx, Audio::Fallback)?;
+    }
     if !fence.valid(id) || tx.is_closed() {
         return Ok(());
     }
@@ -516,6 +519,7 @@ mod recovery {
             Some(Event::Start(1, false))
         ));
         let mut ui = Ui {
+            tray: tokio::sync::watch::channel(Default::default()).0,
             gui: None,
             fence: fence.clone(),
             capture: start_with::<Device>,

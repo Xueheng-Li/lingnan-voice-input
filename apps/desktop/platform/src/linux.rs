@@ -239,7 +239,54 @@ fn paste_guarded(focus: u32, valid: &dyn Fn() -> bool, begin: impl FnOnce()) -> 
     let released = emit(KEY_RELEASE_EVENT, ctrl);
     result.and(released)
 }
-struct Tray(Events, String);
+use crate::tray::{self, Row};
+struct Tray(Events, String, char, tray::State);
+
+fn item(row: Row) -> ksni::MenuItem<Tray> {
+    use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
+    let escape = |s: String| s.replace('_', "__");
+    match row {
+        Row::Separator => ksni::MenuItem::Separator,
+        Row::Info(label) => StandardItem {
+            label: escape(label),
+            enabled: false,
+            ..Default::default()
+        }
+        .into(),
+        Row::Sub(label, children) => SubMenu {
+            label: escape(label),
+            submenu: children.into_iter().map(item).collect(),
+            ..Default::default()
+        }
+        .into(),
+        Row::Action {
+            label,
+            checked,
+            enabled,
+            event,
+        } => {
+            let activate = Box::new(move |s: &mut Tray| s.0.emit(event));
+            if let Some(checked) = checked {
+                CheckmarkItem {
+                    label: escape(label),
+                    checked,
+                    enabled,
+                    activate,
+                    ..Default::default()
+                }
+                .into()
+            } else {
+                StandardItem {
+                    label: escape(label),
+                    enabled,
+                    activate,
+                    ..Default::default()
+                }
+                .into()
+            }
+        }
+    }
+}
 impl ksni::Tray for Tray {
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
         false
@@ -248,24 +295,53 @@ impl ksni::Tray for Tray {
         "lingnan-voice-desktop".into()
     }
     fn title(&self) -> String {
-        format!("Voice2Text · {}", self.1)
+        tray::NAME.into()
     }
-    fn icon_name(&self) -> String {
-        "audio-input-microphone".into()
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: tray::NAME.into(),
+            ..Default::default()
+        }
+    }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.3
+            .icon
+            .frames()
+            .map(|(n, dib)| {
+                let mut data = tray::icon::Icon::rgba(n, dib);
+                for pixel in data.as_chunks_mut::<4>().0 {
+                    pixel.rotate_right(1);
+                }
+                ksni::Icon {
+                    width: n as i32,
+                    height: n as i32,
+                    data,
+                }
+            })
+            .collect()
     }
     fn activate(&mut self, _: i32, _: i32) {
         self.0.emit(Event::Toggle);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        let status = ksni::menu::StandardItem {
-            label: format!("状态：{}", self.1),
-            enabled: false,
-            ..Default::default()
-        };
-        let mut menu = vec![status.into()];
+        let rows = self.3.menu(&self.1, self.2, self.0.active().is_some());
+        let settings = rows
+            .iter()
+            .position(|r| {
+                matches!(
+                    r,
+                    Row::Action {
+                        event: Event::Settings(false),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let mut menu: Vec<_> = rows.into_iter().map(item).collect();
         if wayland() {
             let state = remote::status();
-            menu.push(
+            menu.insert(
+                settings + 1,
                 ksni::menu::StandardItem {
                     label: format!("Wayland 自动上屏：{} · {}", state.label(), state.action()),
                     enabled: self.0.active().is_none() && state != remote::Status::Requesting,
@@ -275,36 +351,40 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
-        menu.extend(crate::desktop::MENU.iter().copied().map(|(label, event)| {
-            ksni::menu::StandardItem {
-                enabled: crate::desktop::available(event, self.0.active().is_some()),
-                label: label.into(),
-                activate: Box::new(move |s: &mut Self| {
-                    s.0.emit(event);
-                }),
-                ..Default::default()
-            }
-            .into()
-        }));
         menu
     }
 }
-pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
+pub fn controls(
+    tx: Events,
+    key: char,
+    mut status: tokio::sync::watch::Receiver<String>,
+    mut state: tray::Updates,
+) {
     let tray = tx.clone();
     tokio::spawn(async move {
         let mut auth = remote::subscribe();
         let initial = status.borrow_and_update().clone();
-        match Tray(tray.clone(), initial).spawn().await {
+        let snapshot = state.borrow_and_update().clone();
+        match Tray(tray.clone(), initial, key, snapshot).spawn().await {
             Ok(handle) => {
                 let _tray = tray.attach(Surface::Tray);
                 loop {
                     tokio::select! {
+                        changed=state.changed()=>if changed.is_err(){break},
                         changed=auth.changed()=>if changed.is_err(){break},
                         changed=status.changed()=>if changed.is_err(){break},
                         _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else{continue}
                     }
                     let latest = status.borrow_and_update().clone();
-                    if handle.update(move |t| t.1 = latest).await.is_none() {
+                    let snapshot = state.borrow_and_update().clone();
+                    if handle
+                        .update(move |t| {
+                            t.1 = latest;
+                            t.3 = snapshot;
+                        })
+                        .await
+                        .is_none()
+                    {
                         break;
                     }
                 }

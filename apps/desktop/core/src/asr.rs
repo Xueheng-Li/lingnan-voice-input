@@ -66,20 +66,49 @@ fn recognition_seconds(audio: &[u8]) -> u64 {
         .clamp(20, 60)
 }
 
+/// Keep credentials, query strings and transcripts out of tray metadata.
+pub fn endpoint_summary(url: &str) -> String {
+    let Ok(base) = Url::parse(url) else {
+        return "配置无效".into();
+    };
+    let host = base.host_str().unwrap_or_default();
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    let ip = host.parse::<std::net::Ipv4Addr>().ok();
+    let kind = if local && base.port() == Some(19527) {
+        "本地"
+    } else if local || ip.is_some_and(|ip| ip.is_private() || ip.is_loopback()) {
+        "局域网"
+    } else if ip.is_some_and(|ip| ip.octets()[0] == 100) {
+        "ZeroTier"
+    } else {
+        "自定义"
+    };
+    let port = base.port().map(|p| format!(":{p}")).unwrap_or_default();
+    format!("{kind} · {host}{port}{}", base.path().trim_end_matches('/'))
+}
+
+fn base_url(url: &str) -> Result<(Url, bool)> {
+    let mut base = Url::parse(url)?;
+    let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    ensure!(
+        base.username().is_empty()
+            && base.password().is_none()
+            && base.query().is_none()
+            && base.fragment().is_none()
+            && (base.scheme() == "https" || local && base.scheme() == "http"),
+        "远程 ASR 需要 HTTPS，地址不得含凭据、查询或片段"
+    );
+    let prefix = base.path().trim_end_matches('/').trim_end_matches("/v1");
+    base.set_path(&format!("{prefix}/v1/"));
+    Ok((base, local))
+}
+pub fn endpoint_preview(url: &str) -> Result<(Url, Url)> {
+    let (base, _) = base_url(url)?;
+    Ok((base.join("audio/transcriptions")?, base.join("models")?))
+}
 impl Asr {
     pub fn new(url: &str, token: Option<String>) -> Result<Self> {
-        let mut base = Url::parse(url)?;
-        let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        ensure!(
-            base.username().is_empty()
-                && base.password().is_none()
-                && base.query().is_none()
-                && base.fragment().is_none()
-                && (base.scheme() == "https" || local && base.scheme() == "http"),
-            "远程 ASR 需要 HTTPS，地址不得含凭据、查询或片段"
-        );
-        let prefix = base.path().trim_end_matches('/').trim_end_matches("/v1");
-        base.set_path(&format!("{prefix}/v1/"));
+        let (base, local) = base_url(url)?;
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -91,6 +120,12 @@ impl Asr {
             model: "Qwen3-ASR-1.7B".into(),
             context: local,
         })
+    }
+    pub fn fallback_summary(&self) -> String {
+        format!(
+            "临时备用（{}）⤳ 本地恢复后自动切回",
+            self.base.host_str().unwrap_or("备用端点")
+        )
     }
     pub fn configured(mut self, model: &str, extension: Option<bool>) -> Result<Self> {
         ensure!(!model.trim().is_empty(), "需要模型名");

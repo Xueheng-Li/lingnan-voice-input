@@ -88,6 +88,9 @@ impl Card {
     }
 }
 impl Cards {
+    pub fn recent_count(&self) -> usize {
+        self.recent.len()
+    }
     pub fn remember(&mut self, c: Card) {
         // A full recovery replaces only cards from this dictation. Apply
         // the same rule to the visible batch and to reopened history.

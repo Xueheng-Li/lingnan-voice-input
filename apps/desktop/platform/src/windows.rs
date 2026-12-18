@@ -501,31 +501,57 @@ impl Desktop for Native {
         self.guarded(bound, None, &|| true)
     }
 }
-fn menu(hwnd: HWND, status: &str, active: bool) -> Option<Event> {
-    use crate::desktop::{MENU, available};
-    // SAFETY: invoked on the owning message thread. TrackPopupMenu is
-    // synchronous, strings live through AppendMenuW, and no menu is retained.
+use crate::tray::{self, Row, icon::Icon};
+
+fn popup(rows: Vec<Row>, events: &mut Vec<Event>) -> HMENU {
+    // SAFETY: menu and submenus are local to the message thread. The parent
+    // owns each successfully appended submenu. AppendMenuW copies strings.
     unsafe {
         let m = CreatePopupMenu();
         if m.is_null() {
-            return None;
+            return m;
         }
-        let append = |flags, id, text: &str| {
-            let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-            AppendMenuW(m, flags, id, wide.as_ptr());
-        };
-        append(MF_GRAYED, 0, &format!("状态：{status}"));
-        for (index, &(label, event)) in MENU.iter().enumerate() {
-            append(
-                if available(event, active) {
-                    MF_STRING
-                } else {
-                    MF_GRAYED
-                },
-                index + 1,
-                label,
-            );
+        for row in rows {
+            let (flags, id, label) = match row {
+                Row::Separator => (MF_SEPARATOR, 0, String::new()),
+                Row::Info(label) => (MF_GRAYED, 0, label),
+                Row::Sub(label, children) => {
+                    let child = popup(children, events);
+                    if child.is_null() {
+                        continue;
+                    }
+                    (MF_POPUP, child as usize, label)
+                }
+                Row::Action {
+                    label,
+                    checked,
+                    enabled,
+                    event,
+                } => {
+                    let mut flags = if enabled { MF_STRING } else { MF_GRAYED };
+                    if checked == Some(true) {
+                        flags |= MF_CHECKED;
+                    }
+                    events.push(event);
+                    (flags, events.len(), label)
+                }
+            };
+            let wide: Vec<_> = label.replace('&', "&&").encode_utf16().chain([0]).collect();
+            if AppendMenuW(m, flags, id, wide.as_ptr()) == 0 && flags == MF_POPUP {
+                DestroyMenu(id as HMENU);
+            }
         }
+        m
+    }
+}
+fn menu(hwnd: HWND, rows: Vec<Row>) -> Option<Event> {
+    let mut events = vec![];
+    let m = popup(rows, &mut events);
+    if m.is_null() {
+        return None;
+    }
+    // SAFETY: TrackPopupMenu runs synchronously on the window owner thread.
+    unsafe {
         let mut p = POINT::default();
         GetCursorPos(&mut p);
         let previous = GetForegroundWindow();
@@ -544,50 +570,94 @@ fn menu(hwnd: HWND, status: &str, active: bool) -> Option<Event> {
         if GetForegroundWindow() == hwnd && !previous.is_null() {
             SetForegroundWindow(previous);
         }
-        MENU.get((selected as usize).wrapping_sub(1))
-            .map(|row| row.1)
+        events.get((selected as usize).wrapping_sub(1)).copied()
     }
 }
-pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<String>) {
+
+fn load_icon(icon: Icon) -> HICON {
+    // SAFETY: all ICOs are built-in validated 32-bit DIBs, not user input.
+    unsafe {
+        let n = GetSystemMetrics(SM_CXSMICON).max(16);
+        let (_, frame) = icon
+            .frames()
+            .min_by_key(|(size, _)| size.abs_diff(n as usize))
+            .unwrap();
+        CreateIconFromResourceEx(
+            frame.as_ptr(),
+            frame.len() as u32,
+            1,
+            0x00030000,
+            n,
+            n,
+            LR_DEFAULTCOLOR,
+        )
+    }
+}
+
+const TRAY_EVENT: u32 = WM_APP + 1;
+const RESTORE: u32 = WM_APP + 2;
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // The shell can send as well as post messages. Defer the popup to the
+    // pump so neither a shell call nor TrackPopupMenu re-enters our state.
+    unsafe {
+        if msg == WM_APP {
+            PostMessageW(hwnd, TRAY_EVENT, w, l);
+            return 0;
+        }
+        if msg >= 0xc000 && msg == RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")) {
+            PostMessageW(hwnd, RESTORE, 0, 0);
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+pub fn controls(
+    tx: Events,
+    key: char,
+    status: tokio::sync::watch::Receiver<String>,
+    mut state: tray::Updates,
+) {
     automation::warm_up();
-    // SAFETY: this thread creates, pumps and destroys its own hidden window.
+    // SAFETY: the thread owns the hidden top-level window, icons and hotkeys.
     std::thread::spawn(move || unsafe {
-        let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+        let instance = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(tray_proc),
+            hInstance: instance,
+            lpszClassName: windows_sys::w!("Voice2Text.Tray"),
+            ..Default::default()
+        };
+        RegisterClassW(&class);
         let hwnd = CreateWindowExW(
-            0,
-            class.as_ptr(),
+            WS_EX_TOOLWINDOW,
+            class.lpszClassName,
             null(),
-            0,
+            WS_POPUP,
             0,
             0,
             0,
             0,
             null_mut(),
             null_mut(),
-            null_mut(),
+            instance,
             null(),
         );
+        let mut face = Icon::Idle;
         let mut icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
             uCallbackMessage: WM_APP,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: load_icon(face),
             ..Default::default()
         };
-        for (v, c) in icon
-            .szTip
-            .iter_mut()
-            .zip("Voice2Text 左键听写，右键菜单，中键查看未插入文字".encode_utf16())
-        {
+        for (v, c) in icon.szTip.iter_mut().zip(tray::NAME.encode_utf16()) {
             *v = c
         }
-        let tray = !hwnd.is_null() && Shell_NotifyIconW(NIM_ADD, &icon) != 0;
-        let mut tray_lease = tray.then(|| tx.attach(Surface::Tray));
-        if !tray {
-            eprintln!("托盘不可用")
-        }
+        let mut lease = None;
+        let mut restore = true;
+        let mut attempts = 0;
         let hotkey = RegisterHotKey(
             null_mut(),
             1,
@@ -600,7 +670,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         }
         let mut escape = false;
         let mut epoch = None;
-        while !tx.is_closed() && (tray || hotkey) {
+        while !tx.is_closed() {
             let active = tx.active();
             if active.is_some() && active != epoch && !escape {
                 escape = RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_ESCAPE.into()) != 0;
@@ -612,29 +682,65 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
                 escape = false
             }
             epoch = active;
-            if status.has_changed().unwrap_or(false) {
-                let text = format!(
-                    "Voice2Text · {}\n左键听写，右键菜单，中键查看未插入文字",
-                    status.borrow_and_update().as_str()
-                );
-                icon.szTip.fill(0);
-                for (v, c) in icon.szTip.iter_mut().take(127).zip(text.encode_utf16()) {
-                    *v = c
+            let next = state.borrow_and_update().icon;
+            if next != face {
+                let new = load_icon(next);
+                if !new.is_null() {
+                    DestroyIcon(icon.hIcon);
+                    icon.hIcon = new;
+                    face = next;
+                    if !restore && Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
+                        restore = true;
+                    }
                 }
-                if tray && Shell_NotifyIconW(NIM_MODIFY, &icon) == 0 {
-                    tray_lease.take();
+            }
+            if restore && attempts % 10 == 0 {
+                if !hwnd.is_null()
+                    && !icon.hIcon.is_null()
+                    && (Shell_NotifyIconW(NIM_ADD, &icon) != 0
+                        || Shell_NotifyIconW(NIM_MODIFY, &icon) != 0)
+                {
+                    lease.get_or_insert_with(|| tx.attach(Surface::Tray));
+                    restore = false;
+                    attempts = 0;
+                } else if attempts >= 40 || active.is_some() {
+                    lease.take();
+                    restore = false;
+                    if !hotkey {
+                        break;
+                    }
                 }
+            }
+            if restore {
+                attempts += 1
             }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 let event = match msg.message {
                     WM_HOTKEY if msg.wParam == 2 => Some(Event::Cancel),
                     WM_HOTKEY if msg.wParam == 1 => Some(Event::Toggle),
-                    WM_APP if msg.hwnd == hwnd => match msg.lParam as u32 {
+                    RESTORE if msg.hwnd == hwnd => {
+                        restore = true;
+                        attempts = 0;
+                        None
+                    }
+                    TRAY_EVENT if msg.hwnd == hwnd => match msg.lParam as u32 {
                         WM_LBUTTONUP => Some(Event::Toggle),
                         WM_RBUTTONUP => {
-                            let label = status.borrow().clone();
-                            menu(hwnd, &label, tx.active().is_some())
+                            let epoch = tx.active();
+                            let rows = state.borrow().menu(&status.borrow(), key, epoch.is_some());
+                            if escape {
+                                UnregisterHotKey(null_mut(), 2);
+                            }
+                            let selected = menu(hwnd, rows);
+                            if escape {
+                                escape =
+                                    RegisterHotKey(null_mut(), 2, MOD_NOREPEAT, VK_ESCAPE.into())
+                                        != 0;
+                            }
+                            selected.filter(|e| {
+                                !matches!(e, Event::Toggle | Event::Cancel) || tx.active() == epoch
+                            })
                         }
                         WM_MBUTTONUP => Some(Event::Copy),
                         _ => None,
@@ -646,6 +752,10 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
                     }
                 };
                 if let Some(e) = event {
+                    if matches!(e, Event::Quit) {
+                        // The main task may finish before the pump's next tick.
+                        Shell_NotifyIconW(NIM_DELETE, &icon);
+                    }
                     tx.emit(e);
                 }
             }
@@ -656,6 +766,8 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
         }
         UnregisterHotKey(null_mut(), 1);
         Shell_NotifyIconW(NIM_DELETE, &icon);
+        DestroyIcon(icon.hIcon);
         DestroyWindow(hwnd);
+        UnregisterClassW(class.lpszClassName, instance);
     });
 }

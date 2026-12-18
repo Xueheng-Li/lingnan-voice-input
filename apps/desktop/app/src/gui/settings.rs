@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use egui::{Button, RichText, TextEdit, Ui};
 use lingnan_core::{
     asr::Asr,
-    config::{Config, Engine, Mode, flatten},
+    config::{Config, Engine, flatten},
 };
 use std::{
     fs,
@@ -51,7 +51,17 @@ pub fn load(path: &Path, optional: bool) -> Result<Config> {
     decode(read(path, optional)?.as_deref())
 }
 
+use lingnan_platform::tray::{self, Change, Publisher};
+
+pub fn configure(path: PathBuf, change: Change, tray: &Publisher) -> Result<()> {
+    let mut edit = Editor::open(path, false)?;
+    change.apply(&mut edit.config);
+    edit.tray = Some(tray.clone());
+    edit.save()
+}
+
 pub struct Editor {
+    pub tray: Option<Publisher>,
     path: PathBuf,
     original: Option<Vec<u8>>,
     config: Config,
@@ -66,6 +76,7 @@ impl Editor {
         let original = read(&path, true)?;
         let config = decode(original.as_deref())?;
         Ok(Self {
+            tray: None,
             path,
             original,
             key: config.hotkey.to_string(),
@@ -76,12 +87,61 @@ impl Editor {
             reset: false,
         })
     }
+    pub fn title(&self) -> &'static str {
+        if self.words {
+            tray::HOTWORDS
+        } else {
+            tray::SETTINGS
+        }
+    }
+    pub fn reload_if_clean(&mut self) -> Result<()> {
+        if !self.dirty() && read(&self.path, true)? != self.original {
+            let mut latest = Self::open(self.path.clone(), self.words)?;
+            latest.tray = self.tray.clone();
+            *self = latest;
+        }
+        Ok(())
+    }
     pub fn dirty(&self) -> bool {
         let original = decode(self.original.as_deref()).unwrap();
         self.key != original.hotkey.to_string()
             || serde_json::to_value(&self.config).ok() != serde_json::to_value(original).ok()
     }
+    fn merge_changes(&mut self) -> Result<()> {
+        let bytes = read(&self.path, true)?;
+        if bytes == self.original {
+            return Ok(());
+        }
+        ensure!(bytes.is_some(), "配置已删除，请重新打开");
+        let original = decode(self.original.as_deref())?;
+        let before = serde_json::to_value(&original)?;
+        let mut current = serde_json::to_value(decode(bytes.as_deref())?)?;
+        let draft = serde_json::to_value(&self.config)?;
+        for (key, value) in draft.as_object().unwrap() {
+            if before[key] != *value {
+                ensure!(
+                    before[key] == current[key] || current[key] == *value,
+                    "配置已更改，请重新打开"
+                );
+                current[key] = value.clone();
+            }
+        }
+        let merged: Config = serde_json::from_value(current)?;
+        if self.key == original.hotkey.to_string() {
+            self.key = merged.hotkey.to_string();
+        } else {
+            ensure!(original.hotkey == merged.hotkey, "热键已更改，请重新打开");
+        }
+        self.config = merged;
+        self.original = bytes;
+        Ok(())
+    }
     fn save(&mut self) -> Result<()> {
+        // Independently open windows may change different fields. Rebase
+        // non-overlapping edits, but keep the final compare-before-replace.
+        if self.tray.is_some() {
+            self.merge_changes()?;
+        }
         let c = &mut self.config;
         ensure!(
             self.key.len() == 1 && self.key.as_bytes()[0].is_ascii_alphabetic(),
@@ -108,11 +168,17 @@ impl Editor {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
+        // A tray click and an editor save can arrive on different threads.
+        static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITE.lock().unwrap();
         ensure!(
             read(&self.path, true)? == self.original,
             "配置已更改，请重新打开"
         );
         temp.persist(&self.path)?;
+        if let Some(tray) = &self.tray {
+            tray.send_modify(|s| s.refresh(&self.config));
+        }
         self.original = Some(bytes);
         Ok(())
     }
@@ -121,11 +187,7 @@ impl Editor {
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(22);
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(9., 9.);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.words, false, "服务地址与听写");
-                ui.selectable_value(&mut self.words, true, "ASR 热词库");
-            });
-            ui.separator();
+
             if self.words {
                 self.words_ui(ui);
             } else {
@@ -139,8 +201,11 @@ impl Editor {
         let c = &mut self.config;
         ui.heading("编辑本地 ASR 热词库");
         ui.label("每行一个词条，中英皆可。只放词条 / 专名 / 术语，不要写「把 X 改成 Y」这类指令。");
-        ui.checkbox(&mut c.hotword_enabled, "启用热词偏置");
-        ui.weak("词条越多偏置越强。过长的词表可能把生僻外文人名误贴成读音相近的列表词。");
+        let toggled = ui
+            .checkbox(&mut c.hotword_enabled, "启用热词偏置")
+            .changed();
+        ui.weak("录音中切换在下一次听写会话生效；取消勾选时请求体与关闭前逐字节一致。");
+        ui.weak("词条越多偏置越强；过长的词表可能把生僻外文人名误贴成读音相近的列表词。建议精简，高 weight 的词尤其克制。");
         egui::Frame::group(ui.style()).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(218.)
@@ -166,14 +231,57 @@ impl Editor {
                 ""
             }
         ));
+        let seed = Config::default().hotword_raw_text;
+        ui.weak(if c.hotword_raw_text.trim().is_empty() {
+            "当前为空；保存后听写将不带任何热词（等同关闭热词偏置）"
+        } else if c.hotword_raw_text.trim() == seed {
+            "当前为内置默认种子词表"
+        } else {
+            "自定义热词，保存后对新的听写会话生效"
+        });
+        if toggled {
+            // Persist only the checkbox. The visible text may be an unsaved draft.
+            let mut draft = decode(self.original.as_deref()).unwrap().hotword_raw_text;
+            std::mem::swap(&mut self.config.hotword_raw_text, &mut draft);
+            if let Err(e) = self.save() {
+                self.config.hotword_enabled = !self.config.hotword_enabled;
+                self.feedback = format!("保存失败，{e}");
+            }
+            self.config.hotword_raw_text = draft;
+        }
     }
     fn asr_ui(&mut self, ui: &mut Ui) {
         let c = &mut self.config;
         ui.heading("服务地址");
         ui.label("设置语音转写服务的基础地址。命令行地址优先，带令牌更换地址需重启。");
         egui::Grid::new("asr").spacing([16., 9.]).show(ui, |ui| {
+            ui.label("快速选择");
+            let default = Config::default().asr_base_url;
+            let presets = [
+                ("本地（默认）", default.as_str()),
+                ("远端 HTTPS 示例", "https://asr.example.com"),
+            ];
+            let name = presets
+                .iter()
+                .find(|(_, url)| *url == c.asr_base_url)
+                .map_or("自定义", |(name, _)| *name);
+            egui::ComboBox::from_id_salt("service")
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for (name, url) in presets {
+                        ui.selectable_value(&mut c.asr_base_url, url.into(), name);
+                    }
+                    if ui.selectable_label(name == "自定义", "自定义").clicked() {
+                        ui.memory_mut(|m| m.request_focus(egui::Id::unique("base_url")));
+                    }
+                });
+            ui.end_row();
             ui.label("基础地址");
-            ui.add(TextEdit::singleline(&mut c.asr_base_url).desired_width(375.));
+            ui.add(
+                TextEdit::singleline(&mut c.asr_base_url)
+                    .id(egui::Id::unique("base_url"))
+                    .desired_width(375.),
+            );
             ui.end_row();
             ui.label("后端模式");
             ui.horizontal(|ui| {
@@ -199,7 +307,13 @@ impl Editor {
             });
             ui.end_row();
         });
-        ui.weak("后端模式按服务端模型名选择。远程 ASR 请使用 HTTPS。");
+        if let Ok((transcribe, health)) = lingnan_core::asr::endpoint_preview(c.asr_base_url.trim())
+        {
+            ui.add(egui::Label::new(format!("转写接口: {transcribe}")).truncate());
+            ui.add(egui::Label::new(format!("健康检查: {health}")).truncate());
+        } else {
+            ui.weak("请填写有效的基础地址。远程 ASR 请使用 HTTPS。");
+        }
         ui.separator();
         ui.heading("听写");
         #[cfg(target_os = "linux")]
@@ -233,38 +347,19 @@ impl Editor {
                     ui.checkbox(&mut c.terminal_gestures, "增强终端 F8 多击 / F9 按住说话");
                 });
                 ui.end_row();
-                ui.label("转写模式");
-                ui.horizontal(|ui| {
-                    for (v, name) in [
-                        (Mode::Standard, "标准"),
-                        (Mode::Realtime, "实时"),
-                        (Mode::Hybrid, "混合近实时"),
-                    ] {
-                        ui.radio_value(&mut c.transcription_mode, v, name);
-                    }
-                });
-                ui.end_row();
                 ui.label("切段方式");
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut c.segmentation_engine, Engine::Energy, "能量法");
-                    ui.radio_value(
-                        &mut c.segmentation_engine,
-                        Engine::Silero,
-                        "Silero VAD（ONNX）",
-                    );
+                    ui.radio_value(&mut c.segmentation_engine, Engine::Silero, "Silero VAD");
                 });
                 ui.end_row();
                 ui.label("静音时长");
                 ui.horizontal(|ui| {
-                    ui.add_enabled_ui(
-                        c.segmentation_engine == Engine::Silero
-                            && c.transcription_mode == Mode::Standard,
-                        |ui| {
-                            for v in [0.6, 0.8, 1.2] {
-                                ui.radio_value(&mut c.vad_silence_seconds, v, format!("{v} 秒"));
-                            }
-                        },
-                    );
+                    ui.add_enabled_ui(c.segmentation_engine == Engine::Silero, |ui| {
+                        for v in [0.6, 0.8, 1.2] {
+                            ui.radio_value(&mut c.vad_silence_seconds, v, format!("{v} 秒"));
+                        }
+                    });
                 });
                 ui.end_row();
             });
@@ -272,9 +367,18 @@ impl Editor {
             ui.checkbox(&mut c.remove_disfluencies, "去除语气词和口吃");
             ui.checkbox(&mut c.copy_full_text, "结束后复制全文到剪贴板");
             #[cfg(windows)]
-            ui.checkbox(&mut c.auto_send, "自动发送（回车）");
+            ui.checkbox(&mut c.auto_send, "停止监听后自动发送");
         });
         ui.weak("热键修改需重启。标准模式下能量法静音 1.8 秒切段，Silero 不可用时回退能量法。");
+    }
+    fn reset_address(&mut self) -> Result<()> {
+        let mut reset = Self::open(self.path.clone(), false)?;
+        ensure!(reset.original == self.original, "配置已更改，请重新打开");
+        reset.tray = self.tray.clone();
+        reset.config.asr_base_url = Config::default().asr_base_url;
+        reset.save()?;
+        self.config.asr_base_url = reset.config.asr_base_url;
+        self.merge_changes()
     }
     fn footer(&mut self, ui: &mut Ui, close: &mut bool) {
         ui.separator();
@@ -291,7 +395,7 @@ impl Editor {
                 }
             });
         } else if self.discard {
-            ui.label("放弃未保存的修改？");
+            ui.label("放弃未保存的修改？关闭窗口后，当前热词草稿不会保存。");
             ui.horizontal(|ui| {
                 if ui.button("继续编辑").clicked() {
                     self.discard = false;
@@ -304,14 +408,17 @@ impl Editor {
                     .button(if self.words {
                         "恢复默认种子词表"
                     } else {
-                        "恢复默认地址"
+                        "恢复默认"
                     })
                     .clicked()
                 {
                     if self.words {
                         self.reset = true;
                     } else {
-                        self.config.asr_base_url = Config::default().asr_base_url;
+                        self.feedback = match self.reset_address() {
+                            Ok(()) => "已恢复默认地址，新地址已生效。".into(),
+                            Err(e) => format!("恢复失败，{e}"),
+                        };
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -325,6 +432,7 @@ impl Editor {
                     {
                         self.feedback = match self.save() {
                             Ok(()) => {
+                                *close = self.words;
                                 "已保存。热键及带令牌的地址变更需重启，命令行参数优先。".into()
                             }
                             Err(e) => format!("保存失败，{e}"),
@@ -362,4 +470,34 @@ fn settings_round_trip_and_conflict() {
     edit.config.asr_base_url = Config::default().asr_base_url;
     fs::write(&file, b"{}").unwrap();
     assert!(edit.save().is_err());
+}
+
+#[test]
+fn tray_and_both_editors_preserve_unrelated_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("config.json");
+    let (tray, mut updates) =
+        tokio::sync::watch::channel(tray::State::new(&Config::default(), None));
+    let mut settings = Editor::open(file.clone(), false).unwrap();
+    let mut words = Editor::open(file.clone(), true).unwrap();
+    assert_eq!(settings.title(), "服务地址");
+    assert_eq!(words.title(), "ASR 热词库");
+    settings.tray = Some(tray.clone());
+    words.tray = Some(tray.clone());
+    settings.config.asr_base_url = "https://asr.example.com".into();
+    words.config.hotword_raw_text = "测试热词".into();
+    configure(file.clone(), Change::Clean(false), &tray).unwrap();
+    assert!(updates.has_changed().unwrap());
+    updates.borrow_and_update();
+    words.save().unwrap();
+    settings.save().unwrap();
+    assert!(updates.has_changed().unwrap());
+    let saved = load(&file, false).unwrap();
+    assert_eq!(saved.hotword_raw_text, "测试热词");
+    assert_eq!(saved.asr_base_url, "https://asr.example.com");
+    assert!(!saved.remove_disfluencies);
+    settings.config.vad_silence_seconds = 0.6;
+    configure(file.clone(), Change::Silence(1200), &tray).unwrap();
+    assert!(settings.save().is_err());
+    assert_eq!(load(&file, false).unwrap().vad_silence_seconds, 1.2);
 }

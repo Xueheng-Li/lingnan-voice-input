@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use lingnan_core::{
@@ -62,34 +64,41 @@ struct Args {
     #[arg(long, requires = "seconds")]
     stdout: bool,
 }
+#[cfg(windows)]
+const ORT_FILE: &str = "onnxruntime.dll";
+#[cfg(not(windows))]
+const ORT_FILE: &str = "libonnxruntime.so";
+
+fn vad_files(
+    exe: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    model: Option<PathBuf>,
+) -> Option<(PathBuf, PathBuf)> {
+    let locate = |explicit: Option<PathBuf>, name: &str| {
+        explicit
+            .or_else(|| Some(exe.as_ref()?.parent()?.join(name)))
+            .filter(|p| p.is_absolute() && p.is_file())
+    };
+    Some((
+        locate(runtime, ORT_FILE)?,
+        locate(model, "silero_vad.onnx")?,
+    ))
+}
+
 fn pipeline(settings: &Settings) -> Result<Pipeline> {
-    let model = if settings.engine == Engine::Silero {
-        match (
-            std::env::var_os("ORT_DYLIB_PATH"),
-            std::env::var_os("SILERO_MODEL"),
-        ) {
-            (Some(lib), Some(path)) => {
-                let lib = PathBuf::from(lib);
-                let path = PathBuf::from(path);
-                ensure!(
-                    lib.is_absolute() && path.is_absolute(),
-                    "请使用模型与运行库的绝对路径"
-                );
-                Silero::load(&lib, &path)
-                    .inspect_err(|e| eprintln!("Silero ONNX 加载失败 {e}"))
-                    .ok()
-                    .map(|s| Box::new(s) as Box<dyn Probability>)
-            }
-            _ => None,
-        }
+    let runtime = std::env::var_os("ORT_DYLIB_PATH").map(PathBuf::from);
+    let model = std::env::var_os("SILERO_MODEL").map(PathBuf::from);
+    let explicit = runtime.is_some() && model.is_some();
+    let detector = if settings.engine == Engine::Silero {
+        vad_files(std::env::current_exe().ok(), runtime, model)
+            .and_then(|(lib, path)| Silero::load(&lib, &path).ok())
+            .map(|s| Box::new(s) as Box<dyn Probability>)
     } else {
         None
     };
-    let pipe = Pipeline::new(settings.clone(), model);
-    if pipe.fell_back() {
-        eprintln!(
-            "本次已回退能量法。请将 ORT_DYLIB_PATH 和 SILERO_MODEL 分别设为 ONNX Runtime 动态库和 Silero 6.2.3 模型的绝对路径"
-        )
+    let pipe = Pipeline::new(settings.clone(), detector);
+    if explicit && pipe.fell_back() {
+        eprintln!("本次已回退能量法");
     }
     Ok(pipe)
 }
@@ -238,8 +247,49 @@ fn terminal(tx: lingnan_platform::desktop::Events, gestures: bool) -> Result<Raw
     Ok(Raw(enhanced))
 }
 
+#[cfg(any(windows, test))]
+fn needs_console(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.skip(1)
+        .any(|a| a != "--settings" && a != "--hotwords" && a != "--gui-demo")
+}
+
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::{
+        Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType},
+        System::Console::*,
+    };
+    if !needs_console(std::env::args_os()) {
+        return;
+    }
+    // SAFETY: before the runtime and clap touch stdio. Keep redirected handles
+    // (including test harness pipes) even when the parent also has a console.
+    unsafe {
+        let saved = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|id| {
+            let handle = GetStdHandle(id);
+            (
+                id,
+                handle,
+                matches!(GetFileType(handle), FILE_TYPE_DISK | FILE_TYPE_PIPE),
+            )
+        });
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            for (id, handle, redirected) in saved {
+                if redirected {
+                    SetStdHandle(id, handle);
+                }
+            }
+        }
+    }
+}
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    attach_console();
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse();
     let path = match &args.config {
         Some(path) => path.clone(),
@@ -327,11 +377,16 @@ async fn main() -> Result<()> {
     if !args.stdout {
         lingnan_platform::linux::init_insertion();
     }
+    let (tray, snapshots) = tokio::sync::watch::channel(lingnan_platform::tray::State::new(
+        &config,
+        args.endpoint.as_deref(),
+    ));
     let mut ui = live::Ui {
+        tray: tray.clone(),
         gui: if args.stdout {
             None
         } else {
-            gui::start(path.clone())
+            gui::start(path.clone(), tray.clone())
         },
         capture: sound::start,
         recover_local: args.recover_local,
@@ -343,10 +398,10 @@ async fn main() -> Result<()> {
     };
 
     if args.seconds.is_none() {
-        controls(tx.clone(), key, updates);
-        eprintln!(
-            "长按和多击受限，使用 Ctrl+Shift+{key} 或托盘切换。终端空格切换，p 请求本次 AI 润色，Esc 取消，c 请求复制未插入文字，v 查看卡片，q 退出\r"
-        );
+        controls(tx.clone(), key, updates, snapshots);
+        if _raw.is_some() {
+            eprintln!("Ctrl+Shift+{key} 或空格切换听写，Esc 取消，c 复制，v 查看卡片，q 退出\r");
+        }
         let started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let mut requested = false;
@@ -381,8 +436,24 @@ async fn main() -> Result<()> {
         match cmd {
             Event::Quit => break,
             Event::Copy => ui.copy(),
-            Event::Settings(words) => ui.show(Message::Settings(words)),
-            Event::Demo => ui.show(Message::Demo),
+            Event::Settings(words) => {
+                if fence.active().is_none() {
+                    ui.show(Message::Settings(words))
+                }
+            }
+            Event::Configure(change) => {
+                if fence.active().is_none() {
+                    match gui::settings::configure(path.clone(), change, &tray) {
+                        Ok(()) => ui.show(Message::Reload),
+                        Err(e) => {
+                            let msg = "设置保存失败，请检查配置文件".to_string();
+                            ui.status.send_replace(msg.clone());
+                            ui.show(Message::State(Face::Terminal(Tone::Error, msg)));
+                            eprintln!("{e}");
+                        }
+                    }
+                }
+            }
             Event::Review if ui.gui.is_some() => ui.show(Message::Review),
             Event::Review if std::io::stderr().is_terminal() => {
                 if ui.review(&mut rx).await? {
@@ -405,6 +476,7 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
+                tray.send_modify(|s| s.refresh(&config));
                 let run = live::run(
                     (id, triple),
                     &config,
@@ -417,6 +489,12 @@ async fn main() -> Result<()> {
                 let result =
                     tokio::select! {r=run=>r,_=tokio::signal::ctrl_c()=>{fence.cancel(id);break}};
                 fence.commit(id);
+                tray.send_modify(|s| {
+                    s.input = None;
+                    s.icon = Default::default();
+                    s.fell_back = false;
+                    s.backup = None;
+                });
                 match result {
                     Ok(true) => break,
                     Ok(false) => (),
@@ -444,4 +522,53 @@ fn text_limit_precedes_partial_output() {
     assert_eq!(text_budget(TEXT_LIMIT - 1, 1).unwrap(), TEXT_LIMIT);
     assert!(text_budget(TEXT_LIMIT, 1).is_err());
     assert!(text_budget(usize::MAX, 1).is_err());
+}
+
+#[test]
+fn console_routing() {
+    let route = |s: &str| needs_console(s.split_whitespace().map(Into::into));
+    for gui in [
+        "Voice2Text",
+        "app --settings",
+        "app --hotwords",
+        "app --gui-demo",
+    ] {
+        assert!(!route(gui))
+    }
+    for flag in [
+        "--help",
+        "--self-check",
+        "--wav",
+        "--list-devices",
+        "--stdout",
+        "--listen",
+        "--config",
+        "--invalid",
+    ] {
+        assert!(route(&format!("app {flag}")))
+    }
+}
+#[test]
+fn vad_search_is_local_and_respects_explicit_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| dir.path().join(name);
+    let exe = Some(file("Voice2Text"));
+    let lib = file(ORT_FILE);
+    let model = file("silero_vad.onnx");
+    assert!(vad_files(exe.clone(), None, None).is_none());
+    std::fs::write(&model, []).unwrap();
+    assert!(vad_files(exe.clone(), None, None).is_none());
+    std::fs::write(&lib, []).unwrap();
+    assert_eq!(
+        vad_files(exe.clone(), None, None),
+        Some((lib.clone(), model.clone()))
+    );
+    assert!(vad_files(exe.clone(), Some(ORT_FILE.into()), None).is_none());
+    assert!(vad_files(exe.clone(), None, Some(file("missing"))).is_none());
+    let other = file("override");
+    std::fs::write(&other, []).unwrap();
+    assert_eq!(
+        vad_files(exe, Some(other.clone()), None),
+        Some((other, model))
+    );
 }
