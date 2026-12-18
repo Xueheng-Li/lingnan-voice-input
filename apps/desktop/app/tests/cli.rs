@@ -151,21 +151,35 @@ fn timed_mode_needs_explicit_delivery_before_start() {
 fn noise_floor_never_reaches_http() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("noise.wav");
-    // Gate 5 fixture distribution: 5 s of uniform integer PCM16 in [-180,180].
+    // Gate 5 fixture distribution: uniform integer PCM16 in [-180,180].
     let mut rng = 42u32;
-    let samples: Vec<_> = (0..80000)
+    let samples: Vec<_> = (0..90000)
         .map(|_| {
             rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
             ((rng % 361) as f32 - 180.) / 32768.
         })
         .collect();
-    std::fs::write(&path, lingnan_core::audio::wav(&samples).unwrap()).unwrap();
-    let out = client()
-        .env_remove("SILERO_MODEL")
-        .args(["--endpoint", "http://127.0.0.1:0", "--wav"])
-        .arg(path)
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    for n in [80000, 81536, 81537, 81600, 81919, 81920, 90000] {
+        std::fs::write(&path, lingnan_core::audio::wav(&samples[..n]).unwrap()).unwrap();
+        let out = client()
+            .env_remove("SILERO_MODEL")
+            .env_remove("ORT_DYLIB_PATH")
+            .env_remove("ASR_API_KEY")
+            .args(["--endpoint", &url, "--wav"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            matches!(listener.accept(),Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "unexpected connection at {n} samples"
+        );
+        assert!(out.status.success(), "{n} samples");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+            "{n} samples"
+        );
+    }
 }

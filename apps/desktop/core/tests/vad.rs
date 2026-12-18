@@ -245,11 +245,11 @@ fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
             .iter()
             .map(|v| (v * 120. / level).round() as f32 / 32767.)
             .collect();
-        for with_floor in [false, true] {
+        for floor in [0, 80000, 81536, 81537, 81600, 81919, 81920, 90000] {
             let mut pipe = make_pipe();
-            if with_floor {
+            if floor != 0 {
                 let mut rng = 42u32;
-                let noise: Vec<_> = (0..80000)
+                let noise: Vec<_> = (0..floor)
                     .map(|_| {
                         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
                         ((rng % 361) as f32 - 180.) / 32768.
@@ -260,7 +260,7 @@ fn quiet_mandarin(mut make_pipe: impl FnMut() -> Pipeline) {
             assert!(pipe.push(&weak).is_empty());
             assert!(
                 pipe.finish().is_some_and(|tail| tail.ends_with(&weak)),
-                "{len} samples, floor={with_floor}"
+                "{len} samples, floor={floor}"
             );
         }
     }

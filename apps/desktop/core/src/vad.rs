@@ -196,6 +196,9 @@ fn rms(frame: &[f32]) -> f32 {
         as f32
 }
 
+const IDLE_LIMIT: usize = 16000;
+const FRAME: usize = 512;
+
 // The retained pre-roll alone is not evidence of noise. Require at least
 // two seconds of matching low, uncorrelated frames, including the history
 // trimmed from the buffer. A voiced frame, device change or cut resets it.
@@ -225,9 +228,11 @@ impl NoiseHistory {
     }
     fn noise_tail(&self, data: &[f32]) -> bool {
         self.samples >= 32000
-            && data.len() <= 16000
+            // Only complete frames are subject to idle trimming. finish() can
+            // append up to FRAME - 1 samples, also after a stream reset.
+            && data.len() < IDLE_LIMIT + FRAME
             && data
-                .last_chunk::<512>()
+                .last_chunk::<FRAME>()
                 .is_some_and(|f| Self::matches(f, rms(f), self.level))
     }
 }
@@ -303,13 +308,13 @@ impl Pipeline {
     pub fn push(&mut self, mut samples: &[f32]) -> Vec<Vec<f32>> {
         let mut segments = Vec::new();
         while !samples.is_empty() {
-            let n = samples.len().min(512 - self.pending.len());
+            let n = samples.len().min(FRAME - self.pending.len());
             self.pending.extend_from_slice(&samples[..n]);
             samples = &samples[n..];
-            if self.pending.len() < 512 {
+            if self.pending.len() < FRAME {
                 break;
             }
-            let frame: &[f32; 512] = self.pending.as_slice().try_into().unwrap();
+            let frame: &[f32; FRAME] = self.pending.as_slice().try_into().unwrap();
             let level = rms(frame);
             self.energy.step(level, self.settings.mode);
             if let Some(model) = self.model.as_mut() {
@@ -340,7 +345,7 @@ impl Pipeline {
                 if abandoned {
                     self.energy.reset()
                 }
-                if !self.energy.heard && self.buffer.len() > 16000 {
+                if !self.energy.heard && self.buffer.len() > IDLE_LIMIT {
                     self.buffer.drain(..self.buffer.len() - 8192);
                 }
                 self.energy.commit(self.settings.mode)

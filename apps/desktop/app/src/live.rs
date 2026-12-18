@@ -244,11 +244,17 @@ fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> Stri
     format!("{head}{}", if copied { " · 全文已复制" } else { "" })
 }
 
-fn terminal_face(t: &Transcript, failed: bool, status: &str) -> Face {
+fn terminal_face(t: &Transcript, failed: bool, copied: bool, status: &str) -> Face {
     let (tone, label) = if t.uncertain() {
         (Tone::Error, status.to_owned())
     } else if t.withheld > 0 {
-        let suffix = if failed { " · 转写不完整" } else { "" };
+        let suffix = if failed {
+            " · 转写不完整"
+        } else if copied {
+            " · 全文已复制"
+        } else {
+            ""
+        };
         (
             Tone::Partial,
             format!(
@@ -271,7 +277,7 @@ fn terminal_status_preserves_uncertain_warning_before_partial_success_and_failur
     let mut t = Transcript::default();
     let tone = |t: &Transcript, failed| {
         let Face::Terminal(tone, label) =
-            terminal_face(t, failed, &finish_status(t, failed, false, false))
+            terminal_face(t, failed, false, &finish_status(t, failed, false, false))
         else {
             unreachable!()
         };
@@ -290,6 +296,11 @@ fn terminal_status_preserves_uncertain_warning_before_partial_success_and_failur
     assert_eq!(tone(&t, true), Tone::Error);
 }
 
+struct Completion {
+    status: String,
+    face: Face,
+}
+
 // Guard at the last possible moment, even if the native target checks
 // themselves triggered Esc. Only commit can authorize the final clipboard.
 fn finalize(
@@ -300,14 +311,34 @@ fn finalize(
     failed: bool,
     desktop: &impl Desktop,
     copy: impl FnOnce(&str) -> bool,
-) -> Option<String> {
+) -> Option<Completion> {
+    finalize_at(
+        (id, fence),
+        settings,
+        t,
+        failed,
+        desktop,
+        copy,
+        Instant::now,
+    )
+}
+
+fn finalize_at(
+    (id, fence): (u64, &Fence),
+    settings: &Settings,
+    t: &Transcript,
+    failed: bool,
+    desktop: &impl Desktop,
+    copy: impl FnOnce(&str) -> bool,
+    now: impl Fn() -> Instant,
+) -> Option<Completion> {
     if !fence.valid(id) {
         return None;
     }
     let within_deadline = || {
         fence
             .stop(id)
-            .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+            .is_some_and(|(_, at)| now().saturating_duration_since(at) < Duration::from_secs(15))
     };
     // Enter and clipboard share a commit. Native guarded() invokes this
     // after its own checks, immediately before submitting Enter.
@@ -329,12 +360,20 @@ fn finalize(
         settings.copy && eligible && !matches!(enter, Some(Err(_))),
         false,
     );
-    let verified = text.is_some() && desktop.target().ok() == stop;
-    let failed = failed || !within_deadline();
+    let verified = text.is_some() && within_deadline() && desktop.target().ok() == stop;
+    // Expiry can veto an outstanding action, never undo an Enter already
+    // dispatched or turn a complete transcript into a failed one.
     let committed = commit();
-    let copied =
-        verified && !failed && committed && fence.still_committed(id) && text.is_some_and(copy);
-    committed.then(|| finish_status(t, failed, sent, copied))
+    let copied = verified
+        && committed
+        && fence.still_committed(id)
+        && within_deadline()
+        && text.is_some_and(copy);
+    committed.then(|| {
+        let status = finish_status(t, failed, sent, copied);
+        let face = terminal_face(t, failed, copied, &status);
+        Completion { status, face }
+    })
 }
 
 fn endpoint<'a>(primary: &'a Asr, fallback: Option<&'a Asr>, backup: bool) -> &'a Asr {
@@ -772,13 +811,13 @@ pub async fn run(
         if fence.commit(id) && !failed {
             println!("{output}")
         }
-    } else if let Some(status) =
+    } else if let Some(Completion { status, face }) =
         finalize(id, &fence, &settings, &transcript, failed, &Native, |s| {
             ui.clipboard.write(s).is_ok()
         })
     {
         eprintln!("【{status}】\r");
-        ui.show(Message::State(terminal_face(&transcript, failed, &status)));
+        ui.show(Message::State(face));
         ui.status.send_replace(status);
     } else {
         ui.cancelled(transcript.inserted)
@@ -810,6 +849,114 @@ mod tests {
         }
         fn enter(&self, _: Bound) -> Bound {
             panic!("must never send")
+        }
+    }
+    const SAFE: Target = Target {
+        pid: 1,
+        window: 2,
+        focus: 3,
+    };
+    #[derive(Default)]
+    struct TimedDesktop {
+        elapsed_ms: std::cell::Cell<u64>,
+        enters: std::cell::Cell<u32>,
+        delay_ms: u64,
+        changed: bool,
+    }
+    impl Desktop for TimedDesktop {
+        fn target(&self) -> Bound {
+            self.elapsed_ms.set(self.elapsed_ms.get() + self.delay_ms);
+            Ok(if self.changed {
+                Target { focus: 4, ..SAFE }
+            } else {
+                SAFE
+            })
+        }
+        fn enter(&self, bound: Bound) -> Bound {
+            self.enters.set(self.enters.get() + 1);
+            bound
+        }
+        fn insert(&self, _: Bound, _: &str) -> Bound {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn deadline_and_focus_only_veto_pending_actions() {
+        let settings = Config {
+            auto_send: true,
+            copy_full_text: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for (start_ms, delay_ms, changed, sent) in [
+            (15000, 0, false, false),
+            (14930, 140, false, true),
+            (14930, 70, false, true),
+            (14930, 0, true, true),
+        ] {
+            let (tx, _rx, fence) = channel();
+            tx.emit(Event::Toggle);
+            let mut t = Transcript::default();
+            t.record("安全的文字", Ok(SAFE));
+            fence.capture_stop(1, || Ok(SAFE));
+            let (_, at) = fence.stop(1).unwrap();
+            let desktop = TimedDesktop {
+                delay_ms,
+                changed,
+                ..Default::default()
+            };
+            desktop.elapsed_ms.set(start_ms);
+            let result = finalize_at(
+                (1, &fence),
+                &settings,
+                &t,
+                false,
+                &desktop,
+                |_| panic!("unexpected copy"),
+                || at + Duration::from_millis(desktop.elapsed_ms.get()),
+            )
+            .unwrap();
+            assert_eq!(desktop.enters.get(), u32::from(sent));
+            assert_eq!(desktop.elapsed_ms.get(), start_ms + delay_ms);
+            let expected = if sent {
+                "已插入 5 字并发送"
+            } else {
+                "已插入 5 字"
+            };
+            assert_eq!(result.status, expected);
+            assert_eq!(result.face, Face::Terminal(Tone::Done, expected.into()));
+        }
+    }
+
+    #[test]
+    fn partial_capsule_and_tray_report_only_successful_copy() {
+        let settings = Config {
+            auto_send: true,
+            copy_full_text: true,
+            ..Default::default()
+        }
+        .snapshot(false, false);
+        for copied in [true, false] {
+            let (tx, _rx, fence) = channel();
+            tx.emit(Event::Toggle);
+            let mut t = Transcript::default();
+            t.record("成功", Ok(SAFE));
+            t.record("保留", Err(Reason::Changed));
+            fence.capture_stop(1, || Ok(SAFE));
+            let desktop = TimedDesktop::default();
+            let result = finalize(1, &fence, &settings, &t, false, &desktop, |s| {
+                assert_eq!(s, "成功保留");
+                copied
+            })
+            .unwrap();
+            assert_eq!(desktop.enters.get(), 0);
+            assert_eq!(result.status.contains("全文已复制"), copied);
+            let suffix = if copied { " · 全文已复制" } else { "" };
+            assert_eq!(
+                result.face,
+                Face::Terminal(Tone::Partial, format!("已插入 2 字 · 1 段见右下角{suffix}"))
+            );
         }
     }
     #[test]
@@ -855,7 +1002,7 @@ mod tests {
                     t.observe(empty);
                     f.capture_stop(1, || stop);
                     let mut writes = 0;
-                    let status = finalize(
+                    let Completion { status, .. } = finalize(
                         1,
                         &f,
                         &settings,
@@ -891,10 +1038,11 @@ mod tests {
             let mut t = Transcript::default();
             t.record("普通段", mock.target());
             t.record("隐私段", Err(reason));
-            let status = finalize(1, &fence, &settings, &t, false, &mock, |_| {
-                panic!("silent write")
-            })
-            .unwrap();
+            let Completion { status, .. } =
+                finalize(1, &fence, &settings, &t, false, &mock, |_| {
+                    panic!("silent write")
+                })
+                .unwrap();
             assert!(!status.contains("全文已复制"));
         }
     }
@@ -1001,7 +1149,7 @@ mod tests {
                 panic!("clipboard write")
             });
             if failed {
-                let msg = result.unwrap();
+                let msg = result.unwrap().status;
                 assert!(msg.contains("不完整") && !msg.contains("全文已复制"))
             } else {
                 assert!(result.is_none())
@@ -1117,7 +1265,7 @@ mod tests {
             assert_eq!(card.reason, if late { Reason::Unknown } else { reason });
             assert_eq!(card.text, "全文");
             assert!(transcript.clipboard(true, false).is_none());
-            let status = finalize(
+            let Completion { status, .. } = finalize(
                 1,
                 &f,
                 &settings,
