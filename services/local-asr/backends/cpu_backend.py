@@ -1,4 +1,6 @@
 """Bounded faster-whisper CPU fallback, no torch dependency."""
+import unicodedata
+
 from .base import StopCheck, Transcript
 
 engine = "faster-whisper"
@@ -21,16 +23,22 @@ def load(repo: str):
 
 def _repetition(text: str, seconds: float) -> bool:
     """Detect short loops even when Whisper emits EOS below its token limit."""
-    han = "".join(c for c in text if "\u3400" <= c <= "\u9fff")
-    n = len(han)
-    # Short legitimate repetitions are common. Require either very dense
-    # speech or a long loop, and six cycles covering at least 80% of Han.
-    if n < 16 or (n < 32 and n < 12 * seconds):
+    # Keep meaningful differences such as group numbers and letter labels.
+    chars = "".join(c for c in text if not c.isspace() and not unicodedata.category(c).startswith("P"))
+    han = sum("\u3400" <= c <= "\u9fff" for c in chars)
+    if han < 16 or (han < 32 and han < 12 * seconds):
         return False
+    n = len(chars)
     for period in range(1, min(12, n // 6) + 1):
-        run = period
+        # One changed character breaks two comparisons a period apart.
+        # Keep the run lengths allowing zero, one and two mismatches.
+        exact = one = two = period
         for i in range(period, n):
-            run = run + 1 if han[i] == han[i - period] else period
+            if chars[i] == chars[i - period]:
+                exact, one, two = exact + 1, one + 1, two + 1
+            else:
+                exact, one, two = period, exact + 1, one + 1
+            run = two if han >= 32 else exact
             if run >= 6 * period and run * 5 >= n * 4:
                 return True
     return False

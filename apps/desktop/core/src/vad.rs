@@ -169,7 +169,9 @@ impl Energy {
         self.active = if was {
             avg >= self.floor()
         } else {
-            !broadband && avg > self.onset()
+            // A few correlated samples followed by digital silence can
+            // inherit a high average from noise. Require fresh onset energy.
+            !broadband && rms.min(avg) > self.onset()
         };
         if self.active {
             self.heard = true;

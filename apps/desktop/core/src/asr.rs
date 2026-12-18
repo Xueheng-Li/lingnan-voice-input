@@ -213,7 +213,11 @@ mod tests {
     }
     #[test]
     fn chinese_eos_loop_is_reviewable_even_on_older_servers() {
-        for text in ["你好".repeat(36), "谢谢大家，".repeat(16)] {
+        for text in [
+            "你好".repeat(36),
+            "谢谢大家，".repeat(16),
+            format!("{}你们{}", "你好".repeat(18), "你好".repeat(17)),
+        ] {
             assert_eq!(
                 Asr::parse(serde_json::json!({"text": text, "stopped":"eos"})),
                 Err(Failure::Incomplete(text))
@@ -224,6 +228,19 @@ mod tests {
             Asr::parse(serde_json::json!({"text":valid,"stopped":"eos"})),
             Ok(valid.into())
         );
+    }
+    #[test]
+    fn numbered_and_lettered_groups_are_not_chinese_loops() {
+        for labels in [
+            (1..=16).map(|i| format!("第{i}组")).collect::<Vec<_>>(),
+            ('A'..='P').map(|i| format!("第{i}组")).collect(),
+        ] {
+            let text = labels.join("，");
+            assert_eq!(
+                Asr::parse(serde_json::json!({"text":text,"stopped":"eos"})),
+                Ok(text)
+            );
+        }
     }
     #[test]
     fn stop_reason_and_endpoint_profiles() {

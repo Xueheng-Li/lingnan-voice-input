@@ -274,10 +274,20 @@ fn short_white_noise_and_noise_before_silence_stay_local() {
         .map(|_| ((-2. * random().ln()).sqrt() * (std::f64::consts::TAU * random()).cos()) as f32)
         .collect();
     for level in [0.005, 0.006, 0.008] {
-        let noise: Vec<_> = gaussian
+        let mut noise: Vec<_> = gaussian
             .iter()
             .map(|s| (s * level * 32768.).round() / 32768.)
             .collect();
+        // Reproduce the correlated two-sample tail of the seed-17 PCM16
+        // probe. The 510th zero completes an otherwise nearly silent frame.
+        let scale = level / 0.008 / 32768.;
+        noise[15872..15874].copy_from_slice(&[-54. * scale, -99. * scale]);
+        for silence in [0, 509, 510, 1024] {
+            let mut p = Pipeline::new(Config::default().snapshot(false, false), None);
+            assert!(p.push(&noise[..15874]).is_empty());
+            assert!(p.push(&vec![0.; silence]).is_empty());
+            assert!(p.finish().is_none(), "rms={level} silence={silence}");
+        }
         for len in [
             501, 512, 1023, 1024, 1600, 2048, 4096, 16000, 24000, 31744, 32000, 32512, 80000,
         ] {

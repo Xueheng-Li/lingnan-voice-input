@@ -190,6 +190,7 @@ def test_cpu_mandarin_65_tokens_survives_budget(cpu, tmp_path):
 
 @pytest.mark.parametrize("text,reason", [
     ("你好" * 36, "repetition"),
+    ("你好" * 18 + "你们" + "你好" * 17, "repetition"),
     ("谢谢大家，" * 16, "repetition"),
     ("正常开头" + "再见" * 32, "repetition"),
     ("你好，今天我们来练习发音。你好，再见。", "eos"),
@@ -207,6 +208,16 @@ def test_cpu_chinese_loop_below_token_cap(cpu, tmp_path, text, reason):
         out = upload(client, str(path)).json()
     assert out["max_tokens"] == 85 and out["generation_tokens"] == 72
     assert out["stopped"] == reason and out["text"] == text
+
+
+@pytest.mark.parametrize("labels", [range(1, 17), "ABCDEFGHIJKLMNOP"])
+def test_cpu_distinct_group_labels_survive(cpu, quiet_wav, labels):
+    text = "，".join(f"第{i}组" for i in labels)
+    segment = SimpleNamespace(start=0, end=15, tokens=[1] * 72, text=text)
+    cpu[1].transcribe.side_effect = lambda *a, **kw: (iter([segment]), None)
+    result = cpu_backend.infer(cpu[1], quiet_wav(15), max_tokens=212, deadline_s=10,
+                               cancel=None, system_prompt=None)
+    assert result.stopped == "eos" and result.text == text
 
 
 def test_cpu_cancellation_after_capped_window_keeps_draft(cpu, quiet_wav):

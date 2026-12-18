@@ -30,23 +30,32 @@ fn repetition_threshold() {
 /// Guard remote and older ASR servers that report long Chinese loops as EOS.
 /// Return a reviewable draft instead of deleting the text during cleanup.
 pub fn chinese_loop(text: &str) -> bool {
+    use unicode_categories::UnicodeCategories;
+    // Keep group numbers and letters, as in the CPU backend.
     let chars: Vec<_> = text
         .chars()
-        .filter(|c| ('\u{3400}'..='\u{9fff}').contains(c))
+        .filter(|c| !c.is_whitespace() && !c.is_punctuation())
         .collect();
     let n = chars.len();
-    if n < 32 {
+    if chars
+        .iter()
+        .filter(|&c| ('\u{3400}'..='\u{9fff}').contains(c))
+        .count()
+        < 32
+    {
         return false;
     }
     for period in 1..=12.min(n / 6) {
-        let mut run = period;
+        // One substitution breaks two lag comparisons. Track the longest
+        // suffix allowing zero, one and two mismatches respectively.
+        let (mut exact, mut one, mut two) = (period, period, period);
         for i in period..n {
-            run = if chars[i] == chars[i - period] {
-                run + 1
+            (exact, one, two) = if chars[i] == chars[i - period] {
+                (exact + 1, one + 1, two + 1)
             } else {
-                period
+                (period, exact + 1, one + 1)
             };
-            if run >= period * 6 && run * 5 >= n * 4 {
+            if two >= period * 6 && two * 5 >= n * 4 {
                 return true;
             }
         }
