@@ -212,6 +212,7 @@ async fn supervise(mut id: usize, mut restoring: bool) {
 impl Grant {
     async fn new() -> Result<Self> {
         let portal = RemoteDesktop::new().await?;
+        super::portal::register(portal.connection()).await;
         ensure!(
             portal
                 .available_device_types()

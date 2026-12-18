@@ -1,7 +1,5 @@
 use crate::desktop::{Desktop, Event, Events, Surface};
 use anyhow::{Context, Result, bail, ensure};
-use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
-use futures_util::StreamExt;
 use ksni::TrayMethods;
 use lingnan_core::insertion::{Bound, Reason};
 use x11rb::{
@@ -14,6 +12,7 @@ mod clipboard;
 mod focus;
 #[cfg(test)]
 mod gtk;
+mod portal;
 mod seat;
 pub(crate) use clipboard::write_wayland;
 pub mod remote;
@@ -125,39 +124,6 @@ pub fn wayland() -> bool {
         std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
         std::env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()),
     )
-}
-async fn portal(tx: Events, key: char) -> Result<()> {
-    let proxy = GlobalShortcuts::new().await?;
-    let session = proxy.create_session().await?;
-    let handle = serde_json::to_value(&session)?;
-    let mut closed = session.receive_closed().await?;
-    let mut down = proxy.receive_activated().await?;
-    let mut up = proxy.receive_deactivated().await?;
-    let trigger = format!("CTRL+SHIFT+{key}");
-    let bindings =
-        [NewShortcut::new("toggle", "开始或停止听写").preferred_trigger(trigger.as_str())];
-    let response = proxy
-        .bind_shortcuts(&session, &bindings, None)
-        .await?
-        .response()?;
-    ensure!(
-        response.shortcuts().iter().any(|s| s.id() == "toggle"),
-        "未授权全局热键"
-    );
-    let _key = tx.attach(Surface::Hotkey);
-    loop {
-        tokio::select! {
-            _ = closed.next() => bail!("全局热键会话已关闭"),
-            _ = tx.closed() => return Ok(()),
-            event = down.next() => {
-                let event = event.context("热键不可用")?;
-                if handle == event.session_handle().as_str() && event.shortcut_id() == "toggle" {
-                    tx.emit(Event::Toggle)
-                }
-            },
-            event = up.next() => { event.context("热键不可用")?; }
-        }
-    }
 }
 fn code(c: &RustConnection, sym: u32) -> Result<u8> {
     let first = c.setup().min_keycode;
@@ -351,7 +317,7 @@ pub fn controls(tx: Events, key: char, mut status: tokio::sync::watch::Receiver<
     });
     tokio::spawn(async move {
         let result = if wayland() {
-            portal(tx, key).await
+            portal::shortcuts(tx, key).await
         } else {
             tokio::task::spawn_blocking(move || x11(tx, key, None)).await?
         };

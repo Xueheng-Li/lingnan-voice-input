@@ -1,54 +1,22 @@
 //! Exercise the wire protocol on a private session bus, never the user's bus.
 use super::*;
-use std::{collections::HashMap, process::Command, sync::Mutex};
+use crate::linux::portal::{
+    BASE, NAME,
+    tests::{Dict, Registry, Shortcuts, assert_activated, handle, respond},
+};
+use std::{process::Command, sync::Mutex};
 use zbus::{
     Connection,
     message::Header,
     zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
-type Dict = HashMap<String, OwnedValue>;
-const BASE: &str = "/org/freedesktop/portal/desktop";
-const NAME: &str = "org.freedesktop.portal.Desktop";
-
-fn handle(h: &Header<'_>, o: &Dict, kind: &str, key: &str) -> OwnedObjectPath {
-    let client = h
-        .sender()
-        .unwrap()
-        .as_str()
-        .trim_start_matches(':')
-        .replace('.', "_");
-    let token = <&str>::try_from(&o[key]).unwrap();
-    format!("{BASE}/{kind}/{client}/{token}")
-        .try_into()
-        .unwrap()
-}
-async fn respond(
-    c: &Connection,
-    h: Header<'_>,
-    o: Dict,
-    result: Dict,
-    status: u32,
-) -> OwnedObjectPath {
-    let path = handle(&h, &o, "request", "handle_token");
-    c.emit_signal(
-        h.sender().map(|s| s.as_str()),
-        &path,
-        "org.freedesktop.portal.Request",
-        "Response",
-        &(status, result),
-    )
-    .await
-    .unwrap();
-    path
-}
-
 #[derive(Default)]
 struct Log {
     session: Option<OwnedObjectPath>,
     options: Vec<(u32, u32, Option<String>)>,
     keys: Vec<(i32, u32)>,
 }
-struct Mock(Arc<Mutex<Log>>);
+struct Mock(Arc<Mutex<Log>>, Registry);
 #[zbus::interface(name = "org.freedesktop.portal.RemoteDesktop")]
 impl Mock {
     #[zbus(property, name = "version")]
@@ -65,6 +33,7 @@ impl Mock {
         #[zbus(header)] h: Header<'_>,
         #[zbus(connection)] c: &Connection,
     ) -> OwnedObjectPath {
+        self.1.check(&h);
         let session = handle(&h, &o, "session", "session_handle_token");
         self.0.lock().unwrap().session = Some(session.clone());
         let result = Dict::from([(
@@ -134,14 +103,25 @@ async fn isolated_keyboard_portal() -> Result<()> {
         return Ok(());
     }
     let log = Arc::new(Mutex::new(Log::default()));
+    let registry = Registry::default();
     let c = zbus::connection::Builder::session()?
         .name(NAME)?
-        .serve_at(BASE, Mock(log.clone()))?
+        .serve_at(BASE, registry.clone())?
+        .serve_at(
+            BASE,
+            Shortcuts {
+                registry: Some(registry.clone()),
+                saved: true,
+            },
+        )?
+        .serve_at(BASE, Mock(log.clone(), registry))?
         .build()
         .await?;
     let path = path().unwrap();
     save(&path, "original")?;
     init(true);
+    // Automatic keyboard restore can race shortcut startup on the same peer.
+    assert_activated().await?;
     let wait = |want| async move {
         let mut changes = subscribe();
         timeout(
@@ -179,9 +159,11 @@ async fn isolated_keyboard_portal() -> Result<()> {
     wait(Status::Unavailable).await;
     assert_eq!(epoch(), 0);
     assert_eq!(load(&path).as_deref(), Some("rotated"));
+    let registry = Registry::default();
     let c = zbus::connection::Builder::session()?
         .name(NAME)?
-        .serve_at(BASE, Mock(log.clone()))?
+        .serve_at(BASE, registry.clone())?
+        .serve_at(BASE, Mock(log.clone(), registry))?
         .build()
         .await?;
     wait(Status::Ready).await;

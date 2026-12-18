@@ -56,6 +56,12 @@ cargo run --locked -- --config /path/to/config.json
 }
 ```
 
+## Wayland 快捷键与桌面入口
+
+宿主安装请将可启动的桌面入口命名为 `lingnan-voice-input.desktop`，放入 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`）或系统应用目录。保留已有启动脚本时，`Exec` 可继续指向该脚本。[Portal Registry](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html) 要求 AppID 与桌面文件去掉 `.desktop` 后的名称匹配。Debian 13 的 xdg-desktop-portal 1.20.3 接受 `lingnan-voice-input`，无需改成反向域名。ashpd 0.12 的 AppID 校验要求分段名称，因此客户端通过同一条 zbus 连接直接调用 `Registry.Register`。
+
+GlobalShortcuts 和 RemoteDesktop 共享注册。老版本缺少 Registry 或找不到桌面入口时仍尝试授权。为兼容 [KDE 6.3.5 的空 AppID 回退规则](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/session.h#L186-L189)，热键会话令牌固定为 `lingnan_voice_input`。启动时优先复用系统已保存的 `toggle`，仅在缺失时用配置的组合键申请绑定。要更改已有绑定，请在系统设置中修改。旧版生成的 `token_ashpd_*` 项不会自动删除，清理前请核对所属应用。
+
 ## Silero 6.2.3
 
 设置 `ORT_DYLIB_PATH` 为可信 ONNX Runtime 1.23 动态库的绝对路径，`SILERO_MODEL` 为 [silero-vad 6.2.3](https://pypi.org/project/silero-vad/6.2.3/) wheel 内 `silero_vad/data/silero_vad.onnx` 的绝对路径。SHA-256 为 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`。不自动下载，缺失或失败时本次回退能量法。分发模型时附带 [MIT 声明](../../shared/vad/LICENSE-silero-vad.txt)。
