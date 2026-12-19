@@ -158,6 +158,16 @@ impl Asr {
         }
         serde_json::from_slice(&data).map_err(|_| Failure::Invalid)
     }
+    /// Startup needs only the HTTP status and must not forward any ASR token.
+    pub async fn models_status(&self, timeout: Duration) -> reqwest::Result<u16> {
+        let response = self
+            .client
+            .get(self.base.join("models").unwrap())
+            .timeout(timeout)
+            .send()
+            .await?;
+        Ok(response.status().as_u16())
+    }
     pub async fn models(&self) -> Result<String, Failure> {
         let req = self.client.get(self.base.join("models").unwrap());
         self.request(req, 5).await?["data"][0]["id"]

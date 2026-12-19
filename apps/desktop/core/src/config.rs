@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    env,
+    path::{Path, PathBuf},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +48,8 @@ pub struct Config {
     pub copy_full_text: bool,
     #[serde(rename = "asrBaseURL")]
     pub asr_base_url: String,
+    #[serde(rename = "localAsrDir", default)]
+    pub local_asr_dir: Option<String>,
     pub diarization_base_url: String,
     pub diarization_auto_identify: bool,
     pub asr_credential: Option<String>,
@@ -81,9 +87,57 @@ impl Default for Config {
             asr_context: None,
             fallback_context: None,
             asr_base_url: "http://127.0.0.1:19527".into(),
+            local_asr_dir: None,
             input_uid: None,
         }
     }
+}
+
+/// Search explicit overrides, the per-user install and finally a packaged
+/// or source checkout relative to the binary. Never search the working directory implicitly.
+pub fn resolve_local_asr_dir(configured: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
+    let override_dir = env::var_os("LINGNAN_LOCAL_ASR_DIR")
+        .filter(|s| !s.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from);
+    let configured = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    #[cfg(unix)]
+    let configured = configured.and_then(|path| match path.strip_prefix("~") {
+        Ok(rest) => env::home_dir().map(|home| home.join(rest)),
+        Err(_) => Some(path),
+    });
+    #[cfg(windows)]
+    let standard = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|root| root.join("LingnanVoiceInput/local-asr"));
+    #[cfg(unix)]
+    let standard = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
+        .map(|root| root.join("Voice2Text/local-asr"));
+    let bin = exe_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty());
+    [
+        override_dir,
+        configured,
+        standard,
+        bin.map(|p| p.join("services/local-asr")),
+        bin.map(|p| p.join("local-asr")),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        bin.into_iter()
+            .flat_map(|p| p.ancestors().skip(1).take(5))
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("services/local-asr")),
+    )
+    .find(|p| p.join("server.py").is_file())
 }
 
 pub fn flatten(raw: &str) -> String {

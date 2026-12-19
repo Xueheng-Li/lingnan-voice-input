@@ -200,6 +200,13 @@ impl Editor {
             *url = Config::default().asr_base_url;
         }
         lingnan_core::asr::endpoint_preview(url)?;
+        self.config.local_asr_dir = self
+            .config
+            .local_asr_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self.token = self.token.trim().to_owned();
         ensure!(
             self.token.bytes().all(|b| b.is_ascii_graphic()),
@@ -424,6 +431,21 @@ impl Editor {
             }
         }
         ui.separator();
+        ui.label("本地 ASR 服务目录（可选）");
+        let mut dir = c.local_asr_dir.clone().unwrap_or_default();
+        if ui
+            .add(
+                TextEdit::singleline(&mut dir)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("留空自动探测"),
+            )
+            .changed()
+        {
+            c.local_asr_dir = (!dir.is_empty()).then_some(dir);
+            self.feedback.clear();
+        }
+        ui.weak("启动时若本机 19527 未运行，将自动在后台拉起该目录中的本地识别服务。");
+        ui.separator();
         ui.horizontal(|ui| {
             ui.label("访问令牌");
             ui.add(
@@ -573,6 +595,7 @@ impl Editor {
 
         let defaults = Config::default();
         reset.config.asr_base_url = defaults.asr_base_url;
+        reset.config.local_asr_dir = defaults.local_asr_dir;
 
         if reset.config.asr_credential.is_some() {
             crate::credentials::replace(&reset.config.clone(), "", |_| {
@@ -587,6 +610,7 @@ impl Editor {
         }
         self.original = reset.original;
         self.config.asr_base_url = reset.config.asr_base_url;
+        self.config.local_asr_dir = reset.config.local_asr_dir;
         self.config.asr_credential = None;
         self.token.clear();
         self.saved_token.clear();
@@ -649,7 +673,7 @@ impl Editor {
                         self.reset = true;
                     } else {
                         self.feedback = match self.reset_address() {
-                            Ok(()) => "已恢复默认地址并清除已存令牌。".into(),
+                            Ok(()) => "已恢复默认地址和目录自动探测，并清除已存令牌。".into(),
                             Err(e) => format!("恢复失败，{e}"),
                         };
                     }
@@ -794,6 +818,31 @@ fn opening_and_toggling_keep_the_hotword_draft_separate() -> Result<()> {
             .hotword_raw_text
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn local_asr_dir_round_trip_clear_and_reset() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("config.json");
+    fs::write(&path, "{}")?;
+    let mut editor = Editor::open(path.clone(), Page::Asr)?;
+    assert_eq!(editor.config.local_asr_dir, None);
+    editor.config.local_asr_dir = Some("  ~/语音 服务  ".into());
+    assert!(editor.dirty());
+    editor.save_services()?;
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(json["localAsrDir"], "~/语音 服务");
+    let mut editor = Editor::open(path.clone(), Page::Asr)?;
+    assert_eq!(editor.config.local_asr_dir.as_deref(), Some("~/语音 服务"));
+    editor.config.local_asr_dir = Some("  ".into());
+    editor.save_services()?;
+    assert_eq!(load(&path, false)?.local_asr_dir, None);
+    editor.config.local_asr_dir = Some("custom".into());
+    editor.save_services()?;
+    editor.reset_address()?;
+    assert!(!editor.dirty());
+    assert_eq!(load(&path, false)?.local_asr_dir, None);
     Ok(())
 }
 

@@ -19,6 +19,15 @@ pub(crate) use clipboard::{copy_explicit, write_wayland};
 pub mod remote;
 use lingnan_core::insertion::{Attempt, Target, check};
 
+/// Request orderly shutdown only while this child is still unreaped.
+pub fn terminate_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    if child.try_wait()?.is_none() {
+        kill_process(Pid::from_child(child), Signal::TERM)?;
+    }
+    Ok(())
+}
+
 pub struct Native;
 impl Desktop for Native {
     fn delivery_timeout(&self) -> std::time::Duration {

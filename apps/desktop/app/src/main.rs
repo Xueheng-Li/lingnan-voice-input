@@ -21,6 +21,7 @@ mod startup;
 use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
+mod local_asr;
 mod meeting;
 mod sound;
 
@@ -539,6 +540,11 @@ async fn run(args: Args) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await
         }
     }
+    let _local_asr = if args.resident() {
+        local_asr::start(&config, ui.status.clone())
+    } else {
+        None
+    };
     if args.listen {
         tx.emit(Event::Toggle)
     }
