@@ -4,7 +4,7 @@
 
 Offline dictation for **Apple Silicon Macs, Windows and Linux**. Place the cursor in a text field and speak. All three platforms can run **Qwen3-ASR** locally or connect to an OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 
-The Mac app includes on-device **CoreML Silero VAD**, dual-stream meeting recording, meeting summaries and speaker identification. The [Windows and Linux client](docs/windows-and-linux.md) supports desktop dictation with energy-based segmentation or an optional local Silero ONNX model.
+All three platforms support dual-stream meeting recording and AI meeting minutes. The Mac app includes **CoreML Silero VAD**. The [Windows and Linux client](docs/windows-and-linux.md) uses energy-based segmentation or an optional local Silero ONNX model.
 
 For everyday use, download an official desktop package from [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases). Follow the [quick start](#install-from-github-releases-recommended) to install the client and configure speech recognition.
 
@@ -76,8 +76,8 @@ Install and verify Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-vo
 - **Menu bar and system tray** — A floating capsule at the bottom of the screen shows recording and transcription status. On macOS, an additional indicator can follow the cursor using Accessibility APIs.
 - **Safe insertion and review** — Password fields and app switches can block insertion. If insertion is uncertain, review and copy the text from the dictation card. All three platforms can automatically copy the full transcript when you finish. Windows and Linux also check for a locked screen and can store remote service tokens in the system credential store.
 - **Local speech cleanup and hotwords** — Local rules from `DisfluencyFilter` remove fillers and repeated syllables. Add names and technical terms in the hotword editor. The client sends them via `prompt` and, when configured, `context`.
+- **Dual-stream meeting recording and AI meeting minutes** — macOS, Windows and Linux can capture system audio and microphone input together. On Windows and Linux, start recording from the tray and stop to transcribe and save the original mixed WAV and Markdown notes. macOS also includes a meeting list and optional local speaker identification aligned with the transcript.
 - **Optional AI text polishing** — In Standard mode, macOS, Windows and Linux can send transcribed text to the OpenAI-compatible LLM service you choose for cleanup and punctuation.
-- **Dual-stream meeting recording, summaries and speaker identification (macOS)** — macOS 15+ captures system audio and microphone input together via `ScreenCaptureKit`. macOS 14 automatically mixes the two streams. Identify speakers, generate structured summaries and export meeting notes.
 
 ### Mobile Apps, Shared Models, and Local Services
 
@@ -207,7 +207,7 @@ Windows and Linux copy the full text by default. If a dictation card appears, ch
 
 Dictation works without an LLM. To enable polishing, enter the API base URL, model and API key in **LLM Settings**, save, then turn on **默认使用 AI 润色**. Windows and Linux store keys entered here in the system credential store. `LLM_API_KEY` takes precedence.
 
-On Mac, you can also use an LLM to generate meeting summaries. See also [ASR configuration](docs/asr-service.md) and [speaker identification](docs/diarization-service.md).
+On Windows and Linux, configuring an LLM automatically sends meeting transcripts to that service for minutes, even when dictation polishing is off. Without an LLM, the client exports the transcript alone. See also [ASR configuration](docs/asr-service.md) and [speaker identification](docs/diarization-service.md).
 
 ---
 

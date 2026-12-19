@@ -139,6 +139,9 @@ mod backend {
     ) -> Result<Vec<i16>> {
         let mut recorder = Recorder(
             command
+                .env_remove("LLM_API_KEY")
+                .env_remove("ASR_API_KEY")
+                .env_remove("ASR_FALLBACK_API_KEY")
                 .stdin(Stdio::null())
                 .stderr(Stdio::null())
                 .stdout(Stdio::piped())

@@ -53,7 +53,14 @@ impl Controls {
             WindowEvent::RedrawRequested => {
                 let active = tx.active().is_some();
                 let label = if *english {
-                    if active { "Dictation active" } else { "Ready" }.to_owned()
+                    use lingnan_platform::tray::Meeting;
+                    match state.borrow().meeting {
+                        Meeting::Recording => "Recording meeting",
+                        Meeting::Processing => "Processing meeting…",
+                        Meeting::Idle if active => "Dictation active",
+                        Meeting::Idle => "Ready",
+                    }
+                    .to_owned()
                 } else {
                     status.borrow().clone()
                 };
@@ -63,6 +70,7 @@ impl Controls {
                         ui.label(&label);
                         ui.separator();
                         let state = state.borrow_and_update().clone();
+                        let meeting = state.meeting.action(active);
                         let mut polish = state.polish;
                         if ui
                             .add_enabled(
@@ -92,9 +100,16 @@ impl Controls {
                                     },
                                     "Start / Stop",
                                     Event::Toggle,
-                                    true,
+                                    state.meeting == lingnan_platform::tray::Meeting::Idle,
                                 ),
                                 ("取消", "Cancel", Event::Cancel, active),
+                                meeting,
+                                (
+                                    "打开会议记录文件夹",
+                                    "Open meetings folder",
+                                    Event::OpenMeetings,
+                                    true,
+                                ),
                                 ("最近未插入的文字", "Review / Copy", Event::Review, true),
                                 (
                                     "ASR 服务地址设置…",
@@ -280,7 +295,7 @@ impl App {
         match m {
             #[cfg(target_os = "linux")]
             Message::Controls(tx, status) => {
-                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 230), None)?;
+                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 290), None)?;
                 let english = panel.missing_font;
                 // This window provides its own English fallback.
                 panel.missing_font = false;

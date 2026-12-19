@@ -40,8 +40,36 @@ impl Change {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Meeting {
+    #[default]
+    Idle,
+    Recording,
+    Processing,
+}
+impl Meeting {
+    pub fn action(self, dictating: bool) -> (&'static str, &'static str, Event, bool) {
+        match self {
+            Self::Idle => (
+                "开始会议录音",
+                "Start meeting",
+                Event::StartMeeting,
+                !dictating,
+            ),
+            Self::Recording => ("停止会议录音", "Stop meeting", Event::StopMeeting, true),
+            Self::Processing => (
+                "正在整理会议纪要…",
+                "Processing meeting…",
+                Event::StopMeeting,
+                false,
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    pub meeting: Meeting,
     endpoint: String,
     override_endpoint: Option<String>,
     engine: Engine,
@@ -148,6 +176,7 @@ impl State {
     ) -> Vec<Row> {
         use Event::{Configure, Settings};
         use Row::{Info, Separator, Sub};
+        let (meeting, _, command, enabled) = self.meeting.action(active);
         let mut rows = vec![Info(format!("状态：{status}"))];
         if active && let Some(input) = &self.input {
             rows.push(Info(format!("输入：{input}")))
@@ -177,9 +206,13 @@ impl State {
                     "开始听写"
                 },
                 Event::Toggle,
-                !active || self.icon != Icon::Processing,
+                self.meeting == Meeting::Idle && (!active || self.icon != Icon::Processing),
             ),
             action("取消", Event::Cancel, active),
+            Separator,
+            action(meeting, command, enabled),
+            action("打开会议记录文件夹", Event::OpenMeetings, true),
+            Separator,
             group(
                 "听写热键".into(),
                 vec![
@@ -388,6 +421,33 @@ mod tests {
             }
         }
         output
+    }
+    #[test]
+    fn meeting_actions_follow_recording_and_dictation() {
+        for (meeting, dictating, label, enabled) in [
+            (Meeting::Idle, false, "开始会议录音", true),
+            (Meeting::Idle, true, "开始会议录音", false),
+            (Meeting::Recording, false, "停止会议录音", true),
+            (Meeting::Processing, false, "正在整理会议纪要…", false),
+        ] {
+            let state = State {
+                meeting,
+                ..State::default()
+            };
+            let rows = state.menu("", None, dictating, false);
+            let a = actions(&rows);
+            assert!(a.iter().any(|r| r.0 == label
+                && r.2 == enabled
+                && matches!(r.3, Event::StartMeeting | Event::StopMeeting)));
+            assert!(
+                a.iter()
+                    .any(|r| matches!(r, ("打开会议记录文件夹", None, true, Event::OpenMeetings)))
+            );
+            assert!(
+                a.iter()
+                    .any(|r| matches!(r.3, Event::Toggle) && r.2 == (meeting == Meeting::Idle))
+            );
+        }
     }
     #[test]
     fn polish_is_a_toggle_and_llm_editors_are_actions() {

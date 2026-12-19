@@ -699,6 +699,7 @@ async fn run_inner(
         }
         let ms = start.elapsed().as_millis() as u64;
         match signal {
+            Signal::Command(Some(Event::OpenMeetings)) => crate::meeting::open_folder(),
             Signal::Command(Some(Event::Copy)) => ui.copy(),
             Signal::Command(Some(Event::Review)) => ui.show(Message::Review),
             Signal::Command(None) => anyhow::bail!("没有可用控制入口，已停止录音"),

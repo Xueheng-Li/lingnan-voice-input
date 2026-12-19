@@ -13,6 +13,7 @@ fn help_describes_options_for_this_platform() {
     let help = String::from_utf8(out.stdout).unwrap();
     for (flag, description) in [
         ("--config", "JSON 配置文件"),
+        ("--meeting-wav", "导出纪要"),
         ("--self-check", "离线检查"),
         ("--list-devices", "输入设备"),
         ("--license", "MIT"),
@@ -234,4 +235,106 @@ fn help_survives_redirected_stdout() {
     ] {
         assert!(help.contains(token))
     }
+}
+
+#[test]
+fn meeting_cli_requires_explicit_file_input() {
+    for args in [
+        vec!["--meeting-system-wav", "s.wav"],
+        vec!["--meeting-wav", "a.wav", "--dry-run"],
+        vec!["--meeting-wav", "a.wav", "--listen"],
+        vec!["--meeting-wav", "a.wav", "--wav", "b.wav"],
+    ] {
+        assert_eq!(client().args(args).output().unwrap().status.code(), Some(2));
+    }
+}
+
+#[test]
+fn meeting_cli_uses_hotwords_and_optional_minutes() -> anyhow::Result<()> {
+    use serde_json::json;
+    for with_llm in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let input = dir.path().join("input.wav");
+        let system = dir.path().join("system.wav");
+        std::fs::write(&input, lingnan_core::audio::wav(&[0.5; 16000])?)?;
+        std::fs::write(&system, lingnan_core::audio::wav(&[-0.5; 16000])?)?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let config = dir.path().join("config.json");
+        std::fs::write(
+            &config,
+            json!({
+                "asrBaseURL":base,"asrModel":"speech-test","hotwordRawText":"岭南学院",
+                "llmBaseURL":format!("{base}/v1/chat/completions"),"llmModel":"minutes-test",
+                "aiRefineEnabled":false
+            })
+            .to_string(),
+        )?;
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader};
+            for i in 0..=usize::from(with_llm) {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let head = reader
+                    .by_ref()
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .to_ascii_lowercase();
+                let n = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length: ")?.parse::<usize>().ok())
+                    .unwrap();
+                let mut data = vec![0; n];
+                reader.read_exact(&mut data).unwrap();
+                let text = String::from_utf8_lossy(&data);
+                let result=if i==0 {
+                    assert!(head.starts_with("post /v1/audio/transcriptions "));
+                    assert!(!head.contains("authorization:"));
+                    assert!(text.contains("speech-test") && text.contains("岭南学院"));
+                    json!({"text":"周五开会。"})
+                } else {
+                    assert!(head.starts_with("post /v1/chat/completions "));
+                    assert!(head.contains("authorization: bearer fixture"));
+                    assert!(text.contains("minutes-test") && text.contains("周五开会。"));
+                    json!({"choices":[{"message":{"content":json!({"overview":"例会安排"}).to_string()}}]})
+                }.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{result}",
+                    result.len()
+                )
+                .unwrap();
+            }
+        });
+        let mut cmd = client();
+        cmd.env("XDG_DATA_HOME", dir.path())
+            .env("LOCALAPPDATA", dir.path())
+            .env_remove("ASR_API_KEY")
+            .env_remove("LLM_API_KEY")
+            .arg("--config")
+            .arg(config)
+            .arg("--meeting-wav")
+            .arg(&input)
+            .arg("--meeting-system-wav")
+            .arg(&system);
+        if with_llm {
+            cmd.env("LLM_API_KEY", "fixture");
+        }
+        let out = cmd.output()?;
+        assert!(out.status.success());
+        let path = std::path::PathBuf::from(String::from_utf8(out.stdout)?.trim());
+        assert!(path.starts_with(dir.path().join("Voice2Text/meetings")));
+        let md = std::fs::read_to_string(&path)?;
+        assert!(md.contains("[00:00 - 00:01] 周五开会。"));
+        assert_eq!(md.contains("例会安排"), with_llm);
+        assert_eq!(md.contains("## 会议摘要"), with_llm);
+        assert!(!md.contains("fixture"));
+        let wav = std::fs::read(path.with_file_name("recording.wav"))?;
+        assert!(wav[44..].iter().all(|&b| b == 0));
+        server.join().unwrap();
+    }
+    Ok(())
 }

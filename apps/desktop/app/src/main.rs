@@ -21,6 +21,7 @@ mod startup;
 use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
+mod meeting;
 mod sound;
 
 #[cfg(windows)]
@@ -52,7 +53,7 @@ struct Args {
     key: Option<char>,
     /// 连接交互终端，可用 start /wait 等待程序退出
     #[cfg(windows)]
-    #[arg(long, help_heading = "设置", conflicts_with_all=["gui","wav","dry_run","self_check","list_devices","seconds"])]
+    #[arg(long, help_heading = "设置", conflicts_with_all=["gui","wav","meeting_wav","dry_run","self_check","list_devices","seconds"])]
     terminal: bool,
 
     /// 离线检查音频处理，不启用麦克风或请求识别服务
@@ -77,6 +78,17 @@ struct Args {
     /// 将单声道或双声道 PCM16 WAV 发给识别服务，正文写入标准输出
     #[arg(long, value_name = "FILE", help_heading = "转写")]
     wav: Option<PathBuf>,
+    /// 将已有 PCM16 WAV 转为会议录音并导出纪要，不打开麦克风
+    #[arg(long, value_name="FILE", help_heading="转写", conflicts_with_all=["gui","wav","listen","dry_run","self_check","list_devices","allow_fallback"])]
+    meeting_wav: Option<PathBuf>,
+    /// 与 --meeting-wav 混合的系统音轨（PCM16 WAV）
+    #[arg(
+        long,
+        value_name = "FILE",
+        help_heading = "转写",
+        requires = "meeting_wav"
+    )]
+    meeting_system_wav: Option<PathBuf>,
     /// 启动后立即录音
     #[arg(long, help_heading = "转写")]
     listen: bool,
@@ -335,6 +347,7 @@ impl Args {
             && !self.dry_run
             && !self.self_check
             && self.wav.is_none()
+            && self.meeting_wav.is_none()
             && self.seconds.is_none()
     }
 }
@@ -433,6 +446,9 @@ async fn run(args: Args) -> Result<()> {
     if args.dry_run || args.self_check || args.wav.is_some() {
         return tokio::select! {result=file(&args,&config)=>result,_=tokio::signal::ctrl_c()=>Ok(())};
     }
+    if let Some(wav) = &args.meeting_wav {
+        return meeting::file(wav, args.meeting_system_wav.as_deref(), &config).await;
+    }
     let key = args.key.unwrap_or(config.hotkey).to_ascii_uppercase();
     ensure!(key.is_ascii_alphabetic(), "热键需为英文字母");
     let initial_llm_url = config.llm_base_url.clone();
@@ -529,16 +545,38 @@ async fn run(args: Args) -> Result<()> {
     // Only actual controls keep the channel alive. Timed capture has its own stop.
     let _timer = args.seconds.map(|_| tx.clone());
     drop(tx);
+    let mut meeting = meeting::Controller::default();
     loop {
         let caps = fence.capabilities();
         ensure!(args.stdout || caps.ready() || caps.recovering, CONTROL_HELP);
         if fence.quitting() {
             break;
         }
-        let cmd =
-            tokio::select! {e=rx.recv()=>e.context(CONTROL_HELP)?,_=tokio::signal::ctrl_c()=>break};
+        let cmd = tokio::select! {
+            e=rx.recv()=>e.context(CONTROL_HELP)?,
+            _=meeting.update(&ui)=>continue,
+            _=tokio::signal::ctrl_c()=>break
+        };
         match cmd {
             Event::Quit => break,
+            Event::StartMeeting => {
+                if !fence.meeting_control() {
+                    continue;
+                }
+                let Some(mic) = fence.begin_meeting() else {
+                    continue;
+                };
+                match read_config().and_then(|cfg| Ok((clients(&cfg)?.0, cfg))) {
+                    Ok((primary, cfg)) => meeting.start(&ui, mic, cfg, primary, &initial_llm_url),
+                    Err(_) => {
+                        fence.end_meeting();
+                        meeting::failure(&ui, "无法读取会议设置，请检查配置与访问令牌");
+                    }
+                }
+            }
+            Event::StopMeeting => meeting.stop(&ui),
+            Event::MeetingBusy => meeting.busy(&ui),
+            Event::OpenMeetings => meeting::open_folder(),
             Event::Copy => ui.copy(),
             Event::LlmSettings | Event::Template => {
                 if fence.active().is_none() {
@@ -573,7 +611,7 @@ async fn run(args: Args) -> Result<()> {
                 }
             }
             Event::Review if ui.gui.is_some() && tray.borrow().gui => ui.show(Message::Review),
-            Event::Review if std::io::stderr().is_terminal() => {
+            Event::Review if !meeting.active() && std::io::stderr().is_terminal() => {
                 if ui.review(&mut rx).await? {
                     break;
                 }
@@ -664,6 +702,8 @@ fn resident_routing() {
         "app --dry-run",
         "app --list-devices",
         "app --wav x",
+        "app --meeting-wav x",
+        "app --meeting-wav x --meeting-system-wav y",
         "app --listen --stdout --seconds 1",
     ] {
         assert!(

@@ -38,6 +38,10 @@ pub trait Desktop {
 }
 #[derive(Debug, Copy, Clone)]
 pub enum Event {
+    StartMeeting,
+    StopMeeting,
+    MeetingBusy,
+    OpenMeetings,
     Toggle,
     Polish,
     Start(u64, bool),
@@ -114,6 +118,7 @@ impl Drop for Lease {
 struct State {
     users: [usize; 7],
     generation: u64,
+    meeting: Option<Fence>,
     active: bool,
     cancelled: bool,
     quit: bool,
@@ -147,6 +152,25 @@ impl State {
 #[derive(Default, Clone)]
 pub struct Fence(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
 impl Fence {
+    // Admission shares the hotkey lock. A rejected chord must never start a
+    // dictation epoch or capture a paste target, even during meeting startup.
+    pub fn begin_meeting(&self) -> Option<Fence> {
+        let mut s = self.0.lock().unwrap();
+        if s.active || s.meeting.is_some() || s.quit {
+            return None;
+        }
+        // Keep the recording cutoff independent of prior dictation jobs.
+        let mic = Fence::default();
+        s.meeting = Some(mic.clone());
+        Some(mic)
+    }
+    pub fn end_meeting(&self) {
+        self.0.lock().unwrap().meeting = None;
+    }
+    pub fn meeting_control(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.users[Surface::Tray as usize] > 0 || s.users[Surface::ControlWindow as usize] > 0
+    }
     pub fn capabilities(&self) -> Capabilities {
         self.0.lock().unwrap().capabilities()
     }
@@ -425,6 +449,18 @@ impl Events {
     }
     fn emit_with(&self, event: Event, target: impl FnOnce() -> Bound) {
         let wake = match event {
+            Event::StopMeeting => {
+                let s = self.fence.0.lock().unwrap();
+                let Some(mic) = &s.meeting else { return };
+                // Stop even when the event queue is full. Mic::read/stop
+                // trim late buffers using this same immutable boundary.
+                mic.0
+                    .lock()
+                    .unwrap()
+                    .cutoff
+                    .get_or_insert_with(Instant::now);
+                event
+            }
             Event::Cancel | Event::Quit => {
                 let mut s = self.fence.0.lock().unwrap();
                 s.quit |= matches!(event, Event::Quit);
@@ -435,6 +471,10 @@ impl Events {
             Event::Toggle | Event::Polish => {
                 let mut s = self.fence.0.lock().unwrap();
                 if s.quit || s.capabilities().recovering {
+                    return;
+                }
+                if s.meeting.is_some() {
+                    let _ = self.tx.try_send(Event::MeetingBusy);
                     return;
                 }
                 if !s.active {
@@ -466,6 +506,34 @@ impl Events {
         let _ = self.tx.try_send(wake);
     }
 }
+#[test]
+fn meeting_and_dictation_admission_are_mutually_exclusive() {
+    let (tx, mut rx, fence) = channel();
+    let window = tx.attach(Surface::ControlWindow);
+    assert!(fence.meeting_control());
+    let mic = fence.begin_meeting().unwrap();
+    assert!(fence.begin_meeting().is_none());
+    for cmd in [Event::Toggle, Event::Polish] {
+        tx.emit_with(cmd, || panic!("must not capture a target"));
+        assert!(matches!(rx.try_recv(), Ok(Event::MeetingBusy)));
+        assert!(fence.active().is_none());
+    }
+    for _ in 0..40 {
+        tx.emit(Event::MeetingBusy);
+    }
+    tx.emit(Event::StopMeeting);
+    let cutoff = mic.stop(0).unwrap().1;
+    tx.emit(Event::StopMeeting);
+    assert_eq!(mic.stop(0).unwrap().1, cutoff);
+    while rx.try_recv().is_ok() {}
+    fence.end_meeting();
+    tx.emit(Event::Toggle);
+    assert!(matches!(rx.try_recv(), Ok(Event::Start(1, false))));
+    assert!(fence.begin_meeting().is_none());
+    drop(window);
+    assert!(!fence.meeting_control());
+}
+
 #[test]
 fn window_without_tray_or_terminal_supplies_controls_and_card_review() {
     let (tx, mut rx, fence) = channel();

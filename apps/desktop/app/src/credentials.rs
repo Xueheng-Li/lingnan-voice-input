@@ -104,6 +104,10 @@ pub async fn refiner(cfg: &Config) -> Option<Refiner> {
     {
         return None;
     }
+    Refiner::new(cfg, llm_key(cfg).await?)
+}
+
+pub async fn llm_key(cfg: &Config) -> Option<String> {
     let key = if let Some(value) = std::env::var_os("LLM_API_KEY") {
         value.into_string().ok()?
     } else {
@@ -122,7 +126,7 @@ pub async fn refiner(cfg: &Config) -> Option<Refiner> {
             .ok()?
             .ok()??
     };
-    Refiner::new(cfg, key)
+    llm::valid_key(&key).then_some(key)
 }
 
 #[test]

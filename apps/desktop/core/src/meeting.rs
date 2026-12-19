@@ -25,7 +25,7 @@ const PCM16: WavSpec = WavSpec {
     sample_format: SampleFormat::Int,
 };
 
-fn meetings_dir() -> Result<PathBuf> {
+pub fn meetings_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     let root = env::var_os("LOCALAPPDATA")
         .or_else(|| env::var_os("APPDATA"))
@@ -74,6 +74,46 @@ fn timestamp(start: SystemTime) -> Result<(String, String)> {
 pub struct MeetingRecording {
     pub wav_path: PathBuf,
     pub started_at: SystemTime,
+}
+
+impl MeetingRecording {
+    /// Replace the microphone WAV only after the mixed file is complete.
+    /// The monitor starts independently, so its first sample may be delayed.
+    pub fn mix_system(&self, offset: usize, system: &[i16]) -> Result<()> {
+        if system.is_empty() {
+            return Ok(());
+        }
+        let tmp = self.wav_path.with_file_name("mix.tmp");
+        let mut mixer = MeetingAudioMixer {
+            recording: self.clone(),
+            writer: WavWriter::create(&tmp, PCM16)?,
+        };
+        let mut pos = 0;
+        let mut track = system.iter().map(|&v| v as f32 / 32768.);
+        for block in crate::audio::read_wav(&self.wav_path)? {
+            let mic = block?;
+            let prefix = offset.saturating_sub(pos).min(mic.len());
+            mixer.push(&mic[..prefix], None)?;
+            let samples: Vec<_> = track.by_ref().take(mic.len() - prefix).collect();
+            mixer.push(&mic[prefix..], Some(&samples))?;
+            pos += mic.len();
+        }
+        while pos < offset {
+            let silence = (offset - pos).min(8192);
+            mixer.push(&[0.; 8192][..silence], None)?;
+            pos += silence;
+        }
+        loop {
+            let samples: Vec<_> = track.by_ref().take(8192).collect();
+            if samples.is_empty() {
+                break;
+            }
+            mixer.push(&[], Some(&samples))?;
+        }
+        mixer.finish()?;
+        fs::rename(tmp, &self.wav_path)?;
+        Ok(())
+    }
 }
 
 /// Disk-backed mixer for time-aligned blocks of normalized 16 kHz mono audio.
@@ -285,7 +325,7 @@ const MINUTES_PROMPT: &str = r#"你是一个专业的会议助手。请根据会
     "followUps": ["待跟进事项1", "待跟进事项2", ...]
 }
 
-如果某个字段没有相关内容，使用空数组 []。"#;
+仅记录原文中明确提及的决定、行动项和待跟进事项。不要把现状、测试或描述推断为任务，不要添加建议或猜测负责人。没有相关内容的列表使用空数组 []。"#;
 const SPEAKER_PROMPT: &str = r#"说话人标注说明：转写每行可能以方括号包裹的说话人姓名开头（如 `[说话人 1]` 或用户自定义的姓名 `[张三]`），表示该行由这位说话人发言；无前缀＝紧接上一位说话人的同一发言或无法判定的片段。
 
 请充分利用该信息：
@@ -387,10 +427,7 @@ async fn request_minutes(
     if speech.is_empty() {
         return None;
     }
-    // Reuse the desktop endpoint validation, including HTTPS outside loopback
-    // and normalization of an optional /v1 suffix.
-    let (_, models) = asr::endpoint_preview(config.base_url.trim()).ok()?;
-    let url = models.join("chat/completions").ok()?;
+    let url = crate::llm::endpoint(&config.base_url).ok()?;
     let mut system = MINUTES_PROMPT.to_owned();
     if transcript.segments.iter().any(|s| s.speaker.is_some()) {
         system.push_str("\n\n");
@@ -565,6 +602,30 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn delayed_monitor_preserves_mic_prefix_and_both_tails() -> Result<()> {
+        for (offset, len) in [(8191, 3), (8200, 4), (0, 0), (3, 5)] {
+            let dir = TempDir::new();
+            let mut mixer = dir.mixer();
+            mixer.push(&[0.5; 8193], None)?;
+            let recording = mixer.finish()?;
+            recording.mix_system(offset, &vec![-16384; len])?;
+            let pcm = WavReader::open(recording.wav_path)?
+                .into_samples::<i16>()
+                .collect::<hound::Result<Vec<_>>>()?;
+            assert_eq!(pcm.len(), 8193.max(offset + len));
+            for (n, value) in pcm.iter().enumerate() {
+                let expected = match (n < 8193, (offset..offset + len).contains(&n)) {
+                    (true, true) | (false, false) => 0,
+                    (true, false) => 16384,
+                    (false, true) => -16384,
+                };
+                assert!((*value as i32 - expected).abs() <= 1);
+            }
+        }
+        Ok(())
     }
 
     #[test]

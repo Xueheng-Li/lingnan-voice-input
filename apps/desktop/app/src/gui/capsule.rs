@@ -40,6 +40,7 @@ pub enum Face {
     },
     Finishing(bool),
     Refining,
+    MeetingProgress(String),
     Terminal(Tone, String),
 }
 
@@ -108,6 +109,7 @@ impl Capsule {
                 },
                 Color32::LIGHT_GRAY,
             ),
+            Face::MeetingProgress(label) => (label, Color32::WHITE),
             Face::Refining => ("AI 润色中…", Color32::WHITE),
             Face::Finishing(false) => ("识别中…", Color32::WHITE),
             Face::Finishing(true) => ("识别中…  备用", super::AMBER),
@@ -141,6 +143,7 @@ impl Capsule {
                 self.face,
                 Face::Finishing(_)
                     | Face::Refining
+                    | Face::MeetingProgress(_)
                     | Face::Recording {
                         busy: true,
                         warning: false,
@@ -202,7 +205,10 @@ impl Capsule {
                 color,
             );
             left = 36.;
-        } else if matches!(self.face, Face::Finishing(_) | Face::Refining) {
+        } else if matches!(
+            self.face,
+            Face::Finishing(_) | Face::Refining | Face::MeetingProgress(_)
+        ) {
             p.circle_stroke(pos2(21., y), 6., (1.5, Color32::GRAY));
             p.circle_filled(
                 pos2(21. + 6. * (time * 6.).cos(), y + 6. * (time * 6.).sin()),

@@ -871,7 +871,7 @@ impl Editor {
         if std::env::var_os("LLM_API_KEY").is_some() {
             ui.weak("优先使用 LLM_API_KEY。更换地址后，请更新环境变量并重启。");
         }
-        ui.label("保存后，勾选「默认使用 AI 润色」即可启用。");
+        ui.label("配置后，会议转写文字会发给此服务生成纪要。");
     }
     fn template_ui(&mut self, ui: &mut Ui) {
         ui.label("用 {{TRANSCRIPT}} 表示原始转写。留空使用默认模板。");
