@@ -169,7 +169,7 @@ Download one matching package and `SHA256SUMS.txt` from the same [GitHub Release
 | Debian / Ubuntu | Download the amd64 or arm64 DEB. After verification run `sudo apt install ./voice2text_*.deb`. |
 | Fedora / RHEL | Download the x86_64 or aarch64 RPM. After verification run `sudo dnf install ./voice2text-*.rpm`. |
 
-On Linux, keep just this package and the checksum file in a new folder. Run `sha256sum --ignore-missing -c SHA256SUMS.txt` there and look for `OK` next to your package. RPMs are built on Fedora and require compatible system libraries.
+On Linux, keep just this package and the checksum file in a new folder. Run `sha256sum --ignore-missing -c SHA256SUMS.txt` there and look for `OK` next to your package. DEBs are built on Ubuntu and RPMs on Fedora. Older distributions may lack the required system libraries.
 
 The Mac app is ad-hoc signed and has not been notarized by Apple. If first launch is blocked, confirm the source and checksum before running the following command.
 

@@ -64,6 +64,9 @@ struct Args {
     /// 离线演示听写状态与卡片，不录音
     #[arg(long, group = "gui", help_heading = "检查")]
     gui_demo: bool,
+    /// 显示项目的 MIT 许可全文
+    #[arg(long, exclusive = true, help_heading = "检查")]
+    license: bool,
     /// 显示帮助
     #[arg(short = 'h', long, action = clap::ArgAction::Help, help_heading = "检查")]
     help: Option<bool>,
@@ -315,6 +318,7 @@ impl Args {
     }
     fn resident(&self) -> bool {
         !self.graphical()
+            && !self.license
             && !self.list_devices
             && !self.dry_run
             && !self.self_check
@@ -329,6 +333,12 @@ fn main() -> Result<()> {
         startup::attach_console()?;
     }
     let args = parsed.unwrap_or_else(|e| e.exit());
+    if args.license {
+        // Keep the notice in the binary even when the EXE is distributed alone.
+        use std::io::Write;
+        std::io::stdout().write_all(include_bytes!("../../../../LICENSE"))?;
+        return Ok(());
+    }
     #[cfg(windows)]
     let notify =
         (args.resident() || args.graphical()) && !args.terminal && !startup::has_error_output();

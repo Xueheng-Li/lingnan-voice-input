@@ -48,7 +48,7 @@
 Start-Process .\lingnan-voice-desktop.exe -ArgumentList '--terminal' -NoNewWindow -Wait
 ```
 
-在 cmd 中可用 `start /wait "" lingnan-voice-desktop.exe --terminal`。
+在 cmd 中可用 `start /wait "" lingnan-voice-desktop.exe --terminal`。如需查看程序内置的项目 MIT 许可全文，把 `--terminal` 换成 `--license`。
 
 ## 控制与取消
 

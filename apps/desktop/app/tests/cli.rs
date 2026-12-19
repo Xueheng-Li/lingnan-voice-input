@@ -15,6 +15,7 @@ fn help_describes_options_for_this_platform() {
         ("--config", "JSON 配置文件"),
         ("--self-check", "离线检查"),
         ("--list-devices", "输入设备"),
+        ("--license", "MIT"),
         ("--endpoint", "主服务地址"),
     ] {
         assert!(
@@ -24,6 +25,9 @@ fn help_describes_options_for_this_platform() {
         );
     }
     assert_eq!(help.contains("--terminal"), cfg!(windows));
+    let license = client().arg("--license").output().unwrap();
+    assert!(license.status.success());
+    assert_eq!(license.stdout, include_bytes!("../../../../LICENSE"));
 }
 
 #[test]

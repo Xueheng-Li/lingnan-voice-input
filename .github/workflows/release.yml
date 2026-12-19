@@ -72,8 +72,14 @@ jobs:
           mkdir "$stage"
           ditto "$app" "$stage/Voice2Text.app"
           ln -s /Applications "$stage/Applications"
+          cp ../../LICENSE ../../shared/vad/LICENSE-silero-vad.txt "$stage/"
           hdiutil create -volname Voice2Text -srcfolder "$stage" -format UDZO Voice2Text-macos-arm64.dmg
           hdiutil verify Voice2Text-macos-arm64.dmg
+          mountpoint=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" Voice2Text-macos-arm64.dmg
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          cmp ../../LICENSE "$mountpoint/LICENSE"
+          cmp ../../shared/vad/LICENSE-silero-vad.txt "$mountpoint/LICENSE-silero-vad.txt"
       - uses: actions/upload-artifact@v7
         with:
           name: package-macos-arm64
@@ -130,6 +136,15 @@ jobs:
           }
           $proc = Start-Process $path -ArgumentList '--help' -NoNewWindow -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "Help exited with $($proc.ExitCode)" }
+          $info = [Diagnostics.ProcessStartInfo]::new($path, '--license')
+          $info.UseShellExecute = $false
+          $info.RedirectStandardOutput = $true
+          $proc = [Diagnostics.Process]::Start($info)
+          $notice = $proc.StandardOutput.ReadToEnd()
+          $proc.WaitForExit()
+          if ($proc.ExitCode -ne 0 -or $notice -cne (Get-Content -Raw LICENSE)) {
+            throw 'Embedded license differs from LICENSE'
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: package-${{ matrix.host }}
@@ -288,6 +303,20 @@ jobs:
         run: |
           set -euo pipefail
           (cd dist && sha256sum -c SHA256SUMS.txt)
+          # The authenticated, paginated list includes unpublished drafts.
+          releases="repos/$GH_REPO/releases"
+          matching_releases() {
+            gh api --paginate "$releases?per_page=100" |
+              jq -sce --arg tag "$TAG" '
+                if length > 0 and all(.[]; type == "array")
+                then [.[][] | select(.tag_name == $tag)]
+                else error("Invalid release list") end'
+          }
+          matches=$(matching_releases)
+          if [[ $matches != '[]' ]]; then
+            echo "A release or draft already exists for $TAG. Choose a new tag." >&2
+            exit 1
+          fi
           # A manual branch run may create a tag, but never retarget one.
           ref="refs/tags/$TAG"
           if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
@@ -303,6 +332,9 @@ jobs:
           岭南语音输入法提供 Apple M 系列 Mac、Windows 11 和 Linux 桌面听写。请按系统与架构下载一个安装包，用同页的 `SHA256SUMS.txt` 核对。可在本机运行 Qwen3-ASR，也可以连接已有的转写服务。
 
           Voice2Text brings desktop dictation to Apple Silicon Macs, Windows 11 and Linux. Download the package for your system, check it against `SHA256SUMS.txt`, then set up local Qwen3-ASR or connect to an existing service.
+
+          Linux 请在仅含已核对安装包与校验清单的目录中运行安装命令。
+          On Linux, run the install command in a folder containing only the verified package and checksum file.
 
           | 系统 / System | 安装 / Install |
           | --- | --- |
@@ -322,15 +354,30 @@ jobs:
             printf '\n## 更新记录 / Changes\n\n' >> notes.md
             cat changes.md >> notes.md
           fi
-          if gh release view "$TAG" >/dev/null; then
-            gh release upload "$TAG" dist/*.dmg dist/*.exe dist/*.deb dist/*.rpm --clobber
-            gh release upload "$TAG" dist/SHA256SUMS.txt --clobber
-            gh release edit "$TAG" --notes-file notes.md --draft=false
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "Voice2Text $TAG" --notes-file notes.md
-          fi
-          patterns=()
-          for asset in dist/*; do patterns+=(--pattern "${asset#dist/}"); done
-          gh release download "$TAG" --dir published "${patterns[@]}"
-          cmp dist/SHA256SUMS.txt published/SHA256SUMS.txt
-          (cd published && sha256sum -c SHA256SUMS.txt)
+          # All writes below address only the draft ID returned by this POST.
+          # A failed run leaves its draft private for manual inspection.
+          prerelease=false
+          if [[ $TAG == *-* ]]; then prerelease=true; fi
+          gh api "$releases" --method POST -f tag_name="$TAG" -f name="Voice2Text $TAG" \
+            -F body=@notes.md -F draft=true -F prerelease="$prerelease" > created.json
+          id=$(jq -er --arg tag "$TAG" 'select(.draft == true and .tag_name == $tag) | .id' created.json)
+          [[ $id =~ ^[0-9]+$ ]]
+          upload=$(jq -er '.upload_url | split("{")[0]' created.json)
+          [[ $upload == "https://uploads.github.com/$releases/$id/assets" ]]
+          for asset in dist/*; do
+            curl --fail --silent --show-error -o /dev/null \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" \
+              --data-binary "@$asset" "$upload?name=${asset#dist/}"
+          done
+          # Recheck ownership, tag and every server-side digest before publishing.
+          matching_releases | jq -e --argjson id "$id" '
+            select(length == 1) | .[0] |
+            select(.id == $id and .draft == true and (.assets | length == 8))' > draft.json
+          for asset in dist/*; do
+            hash=$(sha256sum "$asset")
+            jq -e --arg name "${asset#dist/}" --arg digest "sha256:${hash%% *}" '
+              any(.assets[]; .name == $name and .state == "uploaded" and .digest == $digest)
+            ' draft.json >/dev/null
+          done
+          test "$(gh api "repos/$GH_REPO/commits/$ref" --jq .sha)" = "$GITHUB_SHA"
+          gh api "$releases/$id" --method PATCH -F draft=false --silent

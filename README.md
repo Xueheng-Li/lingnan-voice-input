@@ -201,14 +201,16 @@ lingnan-voice-input/
 
 ### 从 GitHub Releases 下载安装（推荐）
 
-从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载一个与设备匹配的安装包和同版本的 `SHA256SUMS.txt`。核对文件名与 SHA-256 后再安装。[Windows 与 Linux 指南](docs/windows-and-linux.md)列出了各架构的文件名和校验命令。
+从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载一个与设备匹配的安装包和同版本的 `SHA256SUMS.txt`，把这两个文件放入空文件夹。核对文件名与 SHA-256 后再安装。[Windows 与 Linux 指南](docs/windows-and-linux.md)列出了各架构的文件名和校验命令。
 
 | 系统 | 安装方法 |
 | --- | --- |
 | Apple M 系列芯片 Mac | 用 `shasum -a 256 Voice2Text-macos-arm64.dmg` 核对摘要。打开磁盘镜像，把 Voice2Text 拖入「应用程序」 |
 | Windows 11 | 选择 x64 或 ARM64 的 `.exe`，保存到固定目录，双击运行 |
-| Debian / Ubuntu | 在只放了本次下载文件的目录运行 `sudo apt install ./voice2text_*.deb` |
-| Fedora / RHEL | 在下载目录运行 `sudo dnf install ./voice2text-*.rpm` |
+| Debian / Ubuntu | 在该文件夹中运行 `sudo apt install ./voice2text_*.deb` |
+| Fedora / RHEL | 在该文件夹中运行 `sudo dnf install ./voice2text-*.rpm` |
+
+Linux 的 DEB 在 Ubuntu 构建，RPM 在 Fedora 构建。较旧的发行版可能缺少所需版本的系统库，请留意安装时的依赖提示。
 
 Mac 版采用 ad-hoc 临时签名，未经 Apple 公证。若首次打开受阻，请先确认下载来源和校验结果，再在终端执行：
 
