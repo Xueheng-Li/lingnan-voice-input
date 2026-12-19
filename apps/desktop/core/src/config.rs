@@ -33,6 +33,11 @@ pub struct Config {
     pub remove_disfluencies: bool,
     #[serde(rename = "aiRefineEnabled")]
     pub auto_polish: bool,
+    #[serde(rename = "llmBaseURL", alias = "llmBaseUrl")]
+    pub llm_base_url: String,
+    pub llm_model: String,
+    pub llm_credential: Option<String>,
+    pub ai_refine_custom_template: String,
     #[serde(rename = "autoSendAfterStopEnabled")]
     pub auto_send: bool,
     #[serde(rename = "copyFullSessionToClipboardOnStop")]
@@ -61,6 +66,11 @@ impl Default for Config {
             hotword_enabled: true,
             remove_disfluencies: true,
             auto_polish: false,
+            // An old preference alone must never opt users into a provider.
+            llm_base_url: String::new(),
+            llm_model: String::new(),
+            llm_credential: None,
+            ai_refine_custom_template: String::new(),
             auto_send: false,
             copy_full_text: true,
             diarization_base_url: "http://127.0.0.1:19528".into(),
@@ -101,6 +111,17 @@ pub struct Settings {
     filter: bool,
 }
 impl Config {
+    pub fn llm_configured(&self) -> bool {
+        !self.llm_model.trim().is_empty()
+            && crate::llm::endpoint(&self.llm_base_url).is_ok()
+            && match std::env::var_os("LLM_API_KEY") {
+                Some(key) => key.to_str().is_some_and(crate::llm::valid_key),
+                None => self
+                    .llm_credential
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty()),
+            }
+    }
     pub fn snapshot(&self, triple: bool, llm: bool) -> Settings {
         let mode = if triple {
             Mode::Standard
@@ -115,8 +136,8 @@ impl Config {
             mode,
             engine: self.segmentation_engine,
             silence_ms,
-            polish: mode == Mode::Standard && (triple || self.auto_polish) && llm,
-            degraded: triple && !llm,
+            polish: mode == Mode::Standard && self.auto_polish && llm,
+            degraded: triple && !(llm && self.auto_polish),
             copy: self.copy_full_text,
             send: self.auto_send,
             terms: flatten(&self.hotword_raw_text),
@@ -166,6 +187,7 @@ fn triple_tap_is_session_only() {
         auto_polish: true,
         ..Config::default()
     };
+    assert!(!Config::default().snapshot(true, true).polish);
     let s = c.snapshot(true, false);
     assert_eq!(s.mode, Mode::Standard);
     assert!(s.degraded && !s.polish);

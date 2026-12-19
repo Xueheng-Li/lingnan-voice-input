@@ -164,8 +164,27 @@ enum Signal {
     Clock,
     Probe(u64, bool),
     Reply(Reply),
+    Refined(Key, Bound, usize, String),
     Audio(Audio),
 }
+// Fetch the credential only once per session, on the first eligible segment.
+struct SessionRefiner {
+    config: Config,
+    client: tokio::sync::OnceCell<Option<lingnan_core::llm::Refiner>>,
+}
+impl SessionRefiner {
+    async fn refine(&self, text: String) -> String {
+        match self
+            .client
+            .get_or_init(|| crate::credentials::refiner(&self.config))
+            .await
+        {
+            Some(client) => client.refine(text).await,
+            None => text,
+        }
+    }
+}
+
 fn dispatch(
     tasks: &mut JoinSet<Reply>,
     api: &Asr,
@@ -221,6 +240,7 @@ async fn recover_local() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env_remove("LLM_API_KEY")
         .env_remove("ASR_API_KEY")
         .env_remove("ASR_FALLBACK_API_KEY")
         .status();
@@ -559,12 +579,22 @@ async fn run_inner(
         "无法显示听写结果，请启用托盘或交互终端"
     );
     let mut session = Session::new(id, fallback.is_some());
-    let mut settings = cfg.snapshot(triple, false);
+    let mut settings = cfg.snapshot(triple, cfg.llm_configured());
+    let polish = settings.polish.then(|| {
+        std::sync::Arc::new(SessionRefiner {
+            config: Config {
+                transcription_mode: settings.mode,
+                ..cfg.clone()
+            },
+            client: tokio::sync::OnceCell::new(),
+        })
+    });
+    let mut refining = JoinSet::new();
     if cfg!(target_os = "linux") {
         settings.send = false;
     }
-    if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
-        eprintln!("此客户端不支持 AI 润色，本次使用标准听写\r")
+    if settings.degraded || cfg.auto_polish && !settings.polish && settings.mode == Mode::Standard {
+        eprintln!("AI 润色不可用，本次使用原文转写\r")
     }
     ui.show(Message::State(Face::Warming(fence.capabilities().escape)));
     ui.tray.send_modify(|s| s.mode = settings.mode);
@@ -632,6 +662,7 @@ async fn run_inner(
         if let Some((_, at)) = stop {
             if session.phase != Phase::Draining {
                 session.phase = Phase::Draining;
+                last_status.clear();
                 ui.show(Message::State(Face::Finishing(session.fallback)));
                 ui.tray.send_modify(|s| s.icon = Icon::Processing);
                 ui.status
@@ -645,7 +676,7 @@ async fn run_inner(
                 "停止采集超时"
             );
         }
-        if done && active.is_empty() && retries.is_empty() {
+        if done && active.is_empty() && retries.is_empty() && refining.is_empty() {
             break;
         }
         let signal = tokio::select! {
@@ -653,6 +684,10 @@ async fn run_inner(
             command=rx.recv()=>Signal::Command(command),
             _=tick.tick()=>Signal::Clock,
             Some(probe)=probes.join_next()=>{let (id,healthy)=probe?;Signal::Probe(id,healthy)},
+            Some(reply)=refining.join_next()=>{
+                let (key,target,original_bytes,text)=reply?;
+                Signal::Refined(key,target,original_bytes,text)
+            },
             Some(reply)=active.join_next()=>Signal::Reply(reply?),
             data=audio.recv(),if !done=>{
                 if !fence.valid(id){continue}
@@ -703,7 +738,24 @@ async fn run_inner(
                         probes.spawn(async move { (id, api.models().await.is_ok()) });
                     }
                 }
-                if session.phase == Phase::Listening {
+                if !refining.is_empty()
+                    && matches!(session.phase, Phase::Draining | Phase::Listening)
+                {
+                    let label = "AI 润色中…";
+                    if last_status != label {
+                        ui.status.send_replace(label.into());
+                        last_status = label.into();
+                    }
+                    ui.show(Message::State(if session.phase == Phase::Draining {
+                        Face::Refining
+                    } else {
+                        Face::Recording {
+                            label: label.into(),
+                            warning: false,
+                            busy: true,
+                        }
+                    }));
+                } else if session.phase == Phase::Listening {
                     let status = if let Some(n) = session.visible(ms) {
                         n.display().0.to_owned()
                     } else if ms < long_until {
@@ -772,6 +824,20 @@ async fn run_inner(
                     ui.tray.send_modify(|s| s.backup = None);
                 }
             }
+            Signal::Refined(key, target, original_bytes, text) => {
+                text_bytes = super::text_budget(text_bytes - original_bytes, text.len())?;
+                pending.remove(&key.number);
+                if refining.is_empty() && session.phase == Phase::Draining && !pending.is_empty() {
+                    last_status.clear();
+                    ui.show(Message::State(Face::Finishing(session.fallback)));
+                    ui.status
+                        .send_replace("已停止听写，正在识别最后一段…".into());
+                }
+                if let Some(original) = recovery.waiting.get_mut(&key.number) {
+                    *original = text.clone();
+                }
+                ready.extend(ordered.submit(key, (target, Ok(text))));
+            }
             Signal::Reply((job, result)) => {
                 if job.attempts > 0 {
                     retry_busy = false
@@ -790,7 +856,6 @@ async fn run_inner(
                 {
                     continue;
                 }
-                pending.remove(&key.number);
                 // Preserve overdue retry text for review without authorizing
                 // a stale automatic action.
                 let target = if stale { Err(Reason::Late) } else { target };
@@ -801,6 +866,28 @@ async fn run_inner(
                         recovery.waiting.insert(key.number, text.clone());
                     }
                 }
+                // Keep pumping audio and cancellation while a segment is refined.
+                // The original stays in recovery until a complete response arrives.
+                if let (Some(shared), Ok(text)) = (&polish, &result)
+                    && unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true)
+                        .nth(3)
+                        .is_some()
+                {
+                    let shared = shared.clone();
+                    let text = text.clone();
+                    let fence = fence.clone();
+                    refining.spawn(async move {
+                        let original_bytes = text.len();
+                        let refined = tokio::select! {
+                            biased;
+                            _ = fence.invalidated(id) => String::new(),
+                            value = shared.refine(text) => value,
+                        };
+                        (key, target, original_bytes, refined)
+                    });
+                    continue;
+                }
+                pending.remove(&key.number);
                 ready.extend(ordered.submit(key, (target, result)));
             }
             Signal::Audio(event) => {
@@ -1949,5 +2036,142 @@ mod tests {
         let t = schedule(12000, &mut next, &mut s).unwrap();
         assert!(t.retry_fallback && t.pump);
         assert!(schedule(12001, &mut next, &mut s).is_none());
+    }
+}
+
+#[tokio::test]
+async fn polish_after_cleanup_respects_switch_and_cancellation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Isolate environment precedence without mutating the test runner's environment.
+    if std::env::var_os("VOICE2TEXT_TEST_REFINE").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "live::polish_after_cleanup_respects_switch_and_cancellation",
+            ])
+            .env("VOICE2TEXT_TEST_REFINE", "1")
+            .env("LLM_API_KEY", "fixture")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    fn mock(
+        id: u64,
+        fence: Fence,
+        _: Settings,
+        _: Option<String>,
+        _: bool,
+    ) -> Receiver<Result<Audio>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        fence.capture_stop(id, || Err(Reason::Secure));
+        tx.try_send(Ok(Audio::Segment(vec![0; 44], Err(Reason::Secure), true)))
+            .ok()
+            .unwrap();
+        tx.try_send(Ok(Audio::Done(0))).ok().unwrap();
+        rx
+    }
+    for (enabled, cancel) in [(false, false), (true, false), (true, true)] {
+        let (events, mut rx, fence) = lingnan_platform::desktop::channel();
+        let _lease = events.attach(lingnan_platform::desktop::Surface::ControlWindow);
+        let (status, mut messages) = tokio::sync::watch::channel(String::new());
+        let mut ui = Ui {
+            gui: None,
+            capture: mock,
+            recover_local: false,
+            fence,
+            tray: tokio::sync::watch::channel(Default::default()).0,
+            status,
+            clipboard: Clipboard::default(),
+            stdout: false,
+            cards: Cards::default(),
+        };
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let api = Asr::new(&url, None).unwrap();
+        let cfg = Config {
+            auto_polish: enabled,
+            llm_base_url: url,
+            llm_model: "test".into(),
+            llm_credential: Some("invalid-reference".into()),
+            copy_full_text: false,
+            ..Default::default()
+        };
+        events.emit(Event::Toggle);
+        let responder = async {
+            let (mut asr, _) = server.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"--\r\n") {
+                assert!(asr.read_buf(&mut bytes).await.unwrap() > 0);
+            }
+            let body = r#"{"text":"嗯，今天下午三点开会"}"#;
+            asr.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            if !enabled {
+                return;
+            }
+            let (mut socket, _) = server.accept().await.unwrap();
+            bytes.clear();
+            while !bytes.ends_with(b"}") {
+                assert!(socket.read_buf(&mut bytes).await.unwrap() > 0);
+            }
+            let request = String::from_utf8(bytes).unwrap();
+            assert!(
+                request
+                    .to_ascii_lowercase()
+                    .contains("authorization: bearer fixture")
+            );
+            assert!(request.contains("今天下午三点开会") && !request.contains('嗯'));
+            messages.wait_for(|s| s == "AI 润色中…").await.unwrap();
+            if cancel {
+                events.emit(Event::Cancel);
+                let mut tail = [0; 1];
+                assert!(matches!(socket.read(&mut tail).await, Ok(0) | Err(_)));
+            } else {
+                let body = r#"{"choices":[{"message":{"content":"今天下午三点开会。"}}]}"#;
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let work = run((1, false), &cfg, &api, None, &mut ui, &mut rx, None);
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(work, responder)
+        })
+        .await
+        .unwrap();
+        assert!(!result.unwrap());
+        ui.cards.reopen(0);
+        assert_eq!(
+            ui.cards.combined(),
+            if cancel {
+                ""
+            } else if enabled {
+                "今天下午三点开会。"
+            } else {
+                "今天下午三点开会"
+            }
+        );
+        if !enabled {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), server.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

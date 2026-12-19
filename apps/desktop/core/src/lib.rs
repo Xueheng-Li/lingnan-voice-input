@@ -4,5 +4,6 @@ pub mod audio;
 pub mod config;
 pub mod filter;
 pub mod insertion;
+pub mod llm;
 pub mod session;
 pub mod vad;

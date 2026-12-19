@@ -114,6 +114,12 @@ fn control_window(stale: bool) -> Result<()> {
 #[test]
 #[ignore = "requires Xvfb and X11 runtime libraries"]
 fn settings_idle_waits_for_events() -> Result<()> {
+    for flag in ["--settings", "--llm-settings"] {
+        settings_idle(flag)?;
+    }
+    Ok(())
+}
+fn settings_idle(flag: &str) -> Result<()> {
     let (_server, display) = isolated_display()?;
     let dir = tempfile::tempdir()?;
     let mut editor = Process(
@@ -121,7 +127,7 @@ fn settings_idle_waits_for_events() -> Result<()> {
             .env("DISPLAY", &display)
             .env_remove("WAYLAND_DISPLAY")
             .env_remove("WAYLAND_SOCKET")
-            .arg("--settings")
+            .arg(flag)
             .arg("--config")
             .arg(dir.path().join("settings.json"))
             .spawn()?,

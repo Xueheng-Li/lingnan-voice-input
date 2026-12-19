@@ -39,6 +39,7 @@ pub enum Face {
         warning: bool,
     },
     Finishing(bool),
+    Refining,
     Terminal(Tone, String),
 }
 
@@ -107,6 +108,7 @@ impl Capsule {
                 },
                 Color32::LIGHT_GRAY,
             ),
+            Face::Refining => ("AI 润色中…", Color32::WHITE),
             Face::Finishing(false) => ("识别中…", Color32::WHITE),
             Face::Finishing(true) => ("识别中…  备用", super::AMBER),
             Face::Terminal(t, label) => (label, t.color()),
@@ -138,6 +140,7 @@ impl Capsule {
             && matches!(
                 self.face,
                 Face::Finishing(_)
+                    | Face::Refining
                     | Face::Recording {
                         busy: true,
                         warning: false,
@@ -199,7 +202,7 @@ impl Capsule {
                 color,
             );
             left = 36.;
-        } else if matches!(self.face, Face::Finishing(_)) {
+        } else if matches!(self.face, Face::Finishing(_) | Face::Refining) {
             p.circle_stroke(pos2(21., y), 6., (1.5, Color32::GRAY));
             p.circle_filled(
                 pos2(21. + 6. * (time * 6.).cos(), y + 6. * (time * 6.).sin()),

@@ -85,8 +85,8 @@ pub fn endpoint_summary(url: &str) -> String {
     format!("{kind} · {host}{port}{}", base.path().trim_end_matches('/'))
 }
 
-fn base_url(url: &str) -> Result<(Url, bool)> {
-    let mut base = Url::parse(url)?;
+pub(crate) fn service_url(url: &str) -> Result<(Url, bool)> {
+    let base = Url::parse(url)?;
     let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     ensure!(
         base.username().is_empty()
@@ -94,8 +94,12 @@ fn base_url(url: &str) -> Result<(Url, bool)> {
             && base.query().is_none()
             && base.fragment().is_none()
             && (base.scheme() == "https" || local && base.scheme() == "http"),
-        "远程 ASR 需要 HTTPS，地址不得含凭据、查询或片段"
+        "远程服务需要 HTTPS，地址不得含凭据、查询或片段"
     );
+    Ok((base, local))
+}
+fn base_url(url: &str) -> Result<(Url, bool)> {
+    let (mut base, local) = service_url(url)?;
     let prefix = base.path().trim_end_matches('/').trim_end_matches("/v1");
     base.set_path(&format!("{prefix}/v1/"));
     Ok((base, local))

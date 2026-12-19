@@ -38,6 +38,9 @@ struct Args {
     /// 打开服务地址与听写设置
     #[arg(long, group = "gui", help_heading = "设置")]
     settings: bool,
+    /// 打开 LLM 设置
+    #[arg(long, group = "gui", help_heading = "设置")]
+    llm_settings: bool,
     /// 编辑 ASR 热词库
     #[arg(long, group = "gui", help_heading = "设置")]
     hotwords: bool,
@@ -190,6 +193,11 @@ async fn file(args: &Args, cfg: &Config) -> Result<()> {
         },
     )?
     .configured(&cfg.asr_model, cfg.asr_context)?;
+    let llm = if offline {
+        None
+    } else {
+        credentials::refiner(cfg).await
+    };
     let mut full = String::new();
     let (mut samples, mut parts) = (0, 0);
     for block in blocks.map(Some).chain([None]) {
@@ -220,6 +228,10 @@ async fn file(args: &Args, cfg: &Config) -> Result<()> {
                         other => anyhow::anyhow!("ASR 请求失败 {other:?}"),
                     })?;
                 let clean = settings.clean(&result);
+                let clean = match &llm {
+                    Some(client) => client.refine(clean).await,
+                    None => clean,
+                };
                 text_budget(full.len(), clean.len())?;
                 full.push_str(&clean)
             }
@@ -314,7 +326,7 @@ fn terminal(tx: lingnan_platform::desktop::Events, gestures: bool) -> Result<Raw
 
 impl Args {
     fn graphical(&self) -> bool {
-        self.settings || self.hotwords || self.gui_demo
+        self.settings || self.llm_settings || self.hotwords || self.gui_demo
     }
     fn resident(&self) -> bool {
         !self.graphical()
@@ -385,6 +397,8 @@ async fn run(args: Args) -> Result<()> {
             path,
             if args.gui_demo {
                 Message::Demo
+            } else if args.llm_settings {
+                Message::LlmSettings
             } else {
                 Message::Settings(args.hotwords)
             },
@@ -421,6 +435,7 @@ async fn run(args: Args) -> Result<()> {
     }
     let key = args.key.unwrap_or(config.hotkey).to_ascii_uppercase();
     ensure!(key.is_ascii_alphabetic(), "热键需为英文字母");
+    let initial_llm_url = config.llm_base_url.clone();
     let clients = |cfg: &Config| -> Result<_> {
         ensure!(
             !args.recover_local || cfg.asr_base_url == Config::default().asr_base_url,
@@ -525,6 +540,15 @@ async fn run(args: Args) -> Result<()> {
         match cmd {
             Event::Quit => break,
             Event::Copy => ui.copy(),
+            Event::LlmSettings | Event::Template => {
+                if fence.active().is_none() {
+                    ui.show(if matches!(cmd, Event::Template) {
+                        Message::Template
+                    } else {
+                        Message::LlmSettings
+                    })
+                }
+            }
             Event::HotkeySettings => {
                 if fence.active().is_none() {
                     ui.show(Message::HotkeySettings)
@@ -558,7 +582,7 @@ async fn run(args: Args) -> Result<()> {
             Event::Cancel | Event::Wake | Event::Toggle | Event::Polish => (),
             Event::Start(id, triple) => {
                 let reload = read_config().and_then(|cfg| Ok((clients(&cfg)?, cfg)));
-                let ((primary, fallback), config) = match reload {
+                let ((primary, fallback), mut config) = match reload {
                     Ok(result) => result,
                     Err(e) if args.stdout => return Err(e),
                     Err(e) => {
@@ -571,6 +595,12 @@ async fn run(args: Args) -> Result<()> {
                     }
                 };
                 tray.send_modify(|s| s.refresh(&config));
+                if std::env::var_os("LLM_API_KEY").is_some()
+                    && config.llm_base_url != initial_llm_url
+                {
+                    config.auto_polish = false;
+                    eprintln!("LLM 地址已改变，请更新环境变量并重启");
+                }
                 let run = live::run(
                     (id, triple),
                     &config,

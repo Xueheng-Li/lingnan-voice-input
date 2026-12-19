@@ -47,6 +47,8 @@ pub enum Event {
     Review,
     Settings(bool),
     HotkeySettings,
+    LlmSettings,
+    Template,
     Configure(crate::tray::Change),
     Previous,
     Next,

@@ -3,6 +3,7 @@ use egui::{Button, RichText, TextEdit, Ui};
 use lingnan_core::{
     asr::Asr,
     config::{Config, Engine, flatten},
+    llm,
 };
 use std::{
     fs,
@@ -46,19 +47,27 @@ pub fn load(path: &Path, optional: bool) -> Result<Config> {
 use lingnan_platform::tray::{self, Change, Publisher};
 
 pub fn configure(path: PathBuf, change: Change, tray: &Publisher) -> Result<()> {
-    let mut edit = Editor::open(path, true)?;
+    let mut edit = Editor::open(path, Page::Words)?;
     change.apply(&mut edit.config);
     edit.tray = Some(tray.clone());
     edit.save()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Asr,
+    Words,
+    Llm,
+    Template,
+}
 pub struct Editor {
     pub tray: Option<Publisher>,
     path: PathBuf,
     original: Option<Vec<u8>>,
     config: Config,
     key: String,
-    pub words: bool,
+    pub page: Page,
+    remove_key: bool,
     feedback: String,
     pub discard: bool,
     reset: bool,
@@ -70,10 +79,10 @@ pub struct Editor {
     custom: bool,
 }
 impl Editor {
-    pub fn open(path: PathBuf, words: bool) -> Result<Self> {
+    pub fn open(path: PathBuf, page: Page) -> Result<Self> {
         let original = read(&path, true)?;
         let config = decode(original.as_deref())?;
-        let token = if words {
+        let token = if page != Page::Asr {
             Ok(None)
         } else {
             crate::credentials::stored(&config)
@@ -89,7 +98,7 @@ impl Editor {
             token: saved_token.clone(),
             saved_token,
             token_unavailable,
-            focus_url: !words,
+            focus_url: matches!(page, Page::Asr | Page::Llm),
             focus_hotkey: false,
             custom: false,
             tray: None,
@@ -97,22 +106,24 @@ impl Editor {
             original,
             key: config.hotkey.to_string(),
             config,
-            words,
+            page,
+            remove_key: false,
             feedback,
             discard: false,
             reset: false,
         })
     }
     pub fn title(&self) -> &'static str {
-        if self.words {
-            tray::HOTWORDS
-        } else {
-            tray::SETTINGS
+        match self.page {
+            Page::Asr => tray::SETTINGS,
+            Page::Words => tray::HOTWORDS,
+            Page::Llm => "LLM 设置",
+            Page::Template => "编辑 AI 润色模板",
         }
     }
     pub fn reload_if_clean(&mut self) -> Result<()> {
         if !self.dirty() && read(&self.path, true)? != self.original {
-            let mut latest = Self::open(self.path.clone(), self.words)?;
+            let mut latest = Self::open(self.path.clone(), self.page)?;
             latest.tray = self.tray.clone();
             *self = latest;
         }
@@ -120,7 +131,8 @@ impl Editor {
     }
     pub fn dirty(&self) -> bool {
         let original = decode(self.original.as_deref()).unwrap();
-        self.token != self.saved_token
+        self.remove_key
+            || self.token != self.saved_token
             || self.key != original.hotkey.to_string()
             || serde_json::to_value(&self.config).ok() != serde_json::to_value(original).ok()
     }
@@ -131,7 +143,15 @@ impl Editor {
         }
         ensure!(bytes.is_some(), "配置已删除，请重新打开");
         let original = decode(self.original.as_deref())?;
-        if !self.words {
+        if self.page == Page::Llm {
+            let latest = decode(bytes.as_deref())?;
+            ensure!(
+                latest.llm_credential == original.llm_credential
+                    && latest.llm_base_url == original.llm_base_url,
+                "服务或令牌已更改，请重新打开"
+            );
+        }
+        if self.page == Page::Asr {
             let latest = decode(bytes.as_deref())?;
             ensure!(
                 latest.asr_credential == original.asr_credential
@@ -226,9 +246,15 @@ impl Editor {
         let mut json: serde_json::Value =
             serde_json::from_slice(self.original.as_deref().unwrap_or(b"{}"))?;
         // Keep extension keys from newer clients. Never read credentials from the environment here.
-        json.as_object_mut()
-            .context("配置必须为对象")?
-            .extend(serde_json::to_value(c)?.as_object().unwrap().clone());
+        let fields = json.as_object_mut().context("配置必须为对象")?;
+        fields.extend(serde_json::to_value(c)?.as_object().unwrap().clone());
+        fields.remove("llmBaseUrl");
+        fields.retain(|key, _| {
+            !matches!(
+                key.to_ascii_lowercase().as_str(),
+                "llmapikey" | "llm_api_key"
+            )
+        });
         let bytes = serde_json::to_vec_pretty(&json)?;
         let parent = self
             .path
@@ -256,14 +282,18 @@ impl Editor {
     }
     pub fn draw(&mut self, ui: &mut Ui) -> bool {
         let mut close = false;
-        let frame =
-            egui::Frame::central_panel(ui.style()).inner_margin(if self.words { 16 } else { 20 });
+        let frame = egui::Frame::central_panel(ui.style())
+            .inner_margin(if self.page == Page::Words { 16 } else { 20 });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
 
             let body_height = ui.available_height() - 76.;
             ui.add_enabled_ui(!self.reset && !self.discard, |ui| {
-                if self.words {
+                if self.page == Page::Llm {
+                    self.llm_ui(ui);
+                } else if self.page == Page::Template {
+                    self.template_ui(ui);
+                } else if self.page == Page::Words {
                     self.words_ui(ui);
                 } else {
                     egui::ScrollArea::vertical()
@@ -538,7 +568,7 @@ impl Editor {
     fn reset_address(&mut self) -> Result<()> {
         // Load only persisted configuration. Reset must remain available when
         // the old system credential has been removed or cannot be read.
-        let mut reset = Self::open(self.path.clone(), true)?;
+        let mut reset = Self::open(self.path.clone(), Page::Words)?;
         ensure!(reset.original == self.original, "配置已更改，请重新打开");
 
         let defaults = Config::default();
@@ -567,9 +597,13 @@ impl Editor {
     }
     pub fn request_close(&mut self) {
         self.reset = false;
-        self.discard = self.words && self.dirty();
+        self.discard = self.page == Page::Words && self.dirty();
     }
     fn footer(&mut self, ui: &mut Ui, close: &mut bool) {
+        if matches!(self.page, Page::Llm | Page::Template) {
+            self.llm_footer(ui, close);
+            return;
+        }
         ui.separator();
         if self.reset && !self.discard {
             ui.strong("恢复默认热词？");
@@ -604,14 +638,14 @@ impl Editor {
         } else {
             ui.horizontal(|ui| {
                 if ui
-                    .button(if self.words {
+                    .button(if self.page == Page::Words {
                         "恢复默认热词"
                     } else {
                         "恢复默认"
                     })
                     .clicked()
                 {
-                    if self.words {
+                    if self.page == Page::Words {
                         self.reset = true;
                     } else {
                         self.feedback = match self.reset_address() {
@@ -621,7 +655,7 @@ impl Editor {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let enter = !self.words
+                    let enter = self.page != Page::Words
                         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                     if ui
                         .add_sized(
@@ -632,7 +666,7 @@ impl Editor {
                         .clicked()
                         || enter
                     {
-                        let result = if self.words {
+                        let result = if self.page == Page::Words {
                             self.config.hotword_raw_text = self
                                 .config
                                 .hotword_raw_text
@@ -647,8 +681,8 @@ impl Editor {
                         };
                         self.feedback = match result {
                             Ok(()) => {
-                                *close = self.words;
-                                if self.words {
+                                *close = self.page == Page::Words;
+                                if self.page == Page::Words {
                                     "热词已保存，下次听写生效。"
                                 } else {
                                     "设置已保存，修改热键后请重启。"
@@ -670,7 +704,7 @@ fn settings_round_trip_and_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("config.json");
     fs::write(&file, r#"{"future":42}"#).unwrap();
-    let mut edit = Editor::open(file.clone(), true).unwrap();
+    let mut edit = Editor::open(file.clone(), Page::Words).unwrap();
     edit.config.hotword_raw_text = "岭南\nLingnan\nlingnan".into();
     edit.key = "k".into();
     edit.config.auto_send = true;
@@ -698,8 +732,8 @@ fn tray_and_both_editors_preserve_unrelated_changes() {
     let file = dir.path().join("config.json");
     let (tray, mut updates) =
         tokio::sync::watch::channel(tray::State::new(&Config::default(), None));
-    let mut settings = Editor::open(file.clone(), false).unwrap();
-    let mut words = Editor::open(file.clone(), true).unwrap();
+    let mut settings = Editor::open(file.clone(), Page::Asr).unwrap();
+    let mut words = Editor::open(file.clone(), Page::Words).unwrap();
     assert_eq!(settings.title(), "服务地址");
     assert_eq!(words.title(), "ASR 热词库");
     settings.tray = Some(tray.clone());
@@ -739,7 +773,7 @@ fn tray_and_both_editors_preserve_unrelated_changes() {
 fn opening_and_toggling_keep_the_hotword_draft_separate() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("config.json");
-    let mut editor = Editor::open(file.clone(), true)?;
+    let mut editor = Editor::open(file.clone(), Page::Words)?;
     assert!(!file.exists() && editor.config.hotword_enabled);
     editor.config.hotword_raw_text = "未保存".into();
     editor.config.hotword_enabled = false;
@@ -750,11 +784,16 @@ fn opening_and_toggling_keep_the_hotword_draft_separate() -> Result<()> {
     assert_eq!(editor.config.hotword_raw_text, "未保存");
     editor.request_close();
     assert!(editor.discard);
-    let mut reopened = Editor::open(file.clone(), true)?;
+    let mut reopened = Editor::open(file.clone(), Page::Words)?;
     assert!(!reopened.config.hotword_enabled);
     reopened.config.hotword_raw_text.clear();
     reopened.save()?;
-    assert!(Editor::open(file, true)?.config.hotword_raw_text.is_empty());
+    assert!(
+        Editor::open(file, Page::Words)?
+            .config
+            .hotword_raw_text
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -762,7 +801,7 @@ fn opening_and_toggling_keep_the_hotword_draft_separate() -> Result<()> {
 fn service_save_and_reset_preserve_legacy_meeting_settings() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("config.json");
-    let mut editor = Editor::open(file.clone(), false)?;
+    let mut editor = Editor::open(file.clone(), Page::Asr)?;
     editor.config.asr_base_url = "http://asr.example.com".into();
     assert!(editor.save_services().is_err());
     assert!(!file.exists());
@@ -770,7 +809,7 @@ fn service_save_and_reset_preserve_legacy_meeting_settings() -> Result<()> {
         &file,
         r#"{"diarizationBaseUrl":"invalid","diarizationAutoIdentify":true}"#,
     )?;
-    let mut editor = Editor::open(file.clone(), false)?;
+    let mut editor = Editor::open(file.clone(), Page::Asr)?;
     editor.config.asr_base_url = " https://asr.example.com/ ".into();
     editor.save_services()?;
     let saved = load(&file, false)?;
@@ -782,5 +821,178 @@ fn service_save_and_reset_preserve_legacy_meeting_settings() -> Result<()> {
     assert_eq!(reset.asr_base_url, Config::default().asr_base_url);
     assert_eq!(reset.diarization_base_url, "invalid");
     assert!(reset.diarization_auto_identify);
+    Ok(())
+}
+
+impl Editor {
+    fn llm_ui(&mut self, ui: &mut Ui) {
+        let c = &mut self.config;
+        ui.strong("OpenAI 兼容服务");
+        ui.label("开启 AI 润色后，标准模式的转写文字会发给此服务。");
+        ui.add_space(6.);
+        egui::Grid::new("llm").spacing([16., 12.]).show(ui, |ui| {
+            ui.label("API 地址");
+            let url = ui.add(
+                TextEdit::singleline(&mut c.llm_base_url)
+                    .hint_text("https://openrouter.ai/api")
+                    .desired_width(350.),
+            );
+            if std::mem::take(&mut self.focus_url) {
+                url.request_focus();
+            }
+            ui.end_row();
+            ui.label("模型");
+            ui.add(
+                TextEdit::singleline(&mut c.llm_model)
+                    .hint_text("google/gemini-3-flash-preview")
+                    .desired_width(350.),
+            );
+            ui.end_row();
+            ui.label("API Key");
+            ui.add_enabled(
+                !self.remove_key,
+                TextEdit::singleline(&mut self.token)
+                    .password(true)
+                    .desired_width(350.)
+                    .hint_text(if c.llm_credential.is_some() {
+                        "留空保留已存密钥"
+                    } else {
+                        "输入密钥或使用 LLM_API_KEY"
+                    }),
+            );
+            ui.end_row();
+        });
+        if c.llm_credential.is_some() {
+            ui.checkbox(&mut self.remove_key, "移除已存密钥");
+        }
+        ui.add_space(6.);
+        ui.weak("远端地址需使用 HTTPS。本机回环地址可用 HTTP。");
+        ui.weak("密钥保存在系统凭据库，仅用于保存时的地址。");
+        if std::env::var_os("LLM_API_KEY").is_some() {
+            ui.weak("优先使用 LLM_API_KEY。更换地址后，请更新环境变量并重启。");
+        }
+        ui.label("保存后，勾选「默认使用 AI 润色」即可启用。");
+    }
+    fn template_ui(&mut self, ui: &mut Ui) {
+        ui.label("用 {{TRANSCRIPT}} 表示原始转写。留空使用默认模板。");
+        egui::ScrollArea::vertical()
+            .max_height(ui.available_height() - 90.)
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.config.ai_refine_custom_template)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(15)
+                        .hint_text(llm::DEFAULT_TEMPLATE),
+                );
+            });
+    }
+    fn llm_footer(&mut self, ui: &mut Ui, close: &mut bool) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            if self.page == Page::Template && ui.button("恢复默认模板").clicked() {
+                self.config.ai_refine_custom_template = llm::DEFAULT_TEMPLATE.into();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_sized(
+                        [90., 28.],
+                        Button::new(RichText::new("保存").color(egui::Color32::WHITE))
+                            .fill(super::BLUE),
+                    )
+                    .clicked()
+                {
+                    match self.save_llm() {
+                        Ok(()) => *close = true,
+                        Err(err) => self.feedback = format!("保存失败，{err}"),
+                    }
+                }
+                if ui.button("取消").clicked() {
+                    *close = true;
+                }
+            });
+        });
+        ui.label(&self.feedback);
+    }
+    fn save_llm(&mut self) -> Result<()> {
+        if self.page == Page::Template {
+            let template = self.config.ai_refine_custom_template.trim();
+            ensure!(
+                template.is_empty() || llm::valid_template(template),
+                "模板须包含 {{{{TRANSCRIPT}}}}，最多 8192 字"
+            );
+            self.config.ai_refine_custom_template = template.into();
+            return self.save();
+        }
+        if self.tray.is_some() {
+            self.merge_changes()?;
+        }
+        let original = decode(self.original.as_deref())?;
+        let c = &mut self.config;
+        c.llm_base_url = c.llm_base_url.trim().trim_end_matches('/').into();
+        c.llm_model = c.llm_model.trim().into();
+        llm::endpoint(&c.llm_base_url)?;
+        ensure!(!c.llm_model.is_empty(), "需要模型名");
+        let key = if self.remove_key {
+            String::new()
+        } else {
+            self.token.trim().to_owned()
+        };
+        ensure!(
+            key.is_empty() || llm::valid_key(&key),
+            "访问令牌需为无空格的可打印 ASCII 字符"
+        );
+        if self.remove_key || c.llm_base_url != original.llm_base_url {
+            c.auto_polish = false;
+        }
+        if key.is_empty() && !self.remove_key {
+            ensure!(
+                c.llm_credential.is_none() || c.llm_base_url == original.llm_base_url,
+                "地址已改变，请移除或更换密钥"
+            );
+            return self.save();
+        }
+        crate::credentials::replace_llm(&c.clone(), &key, |id| {
+            self.config.llm_credential = id;
+            if let Err(err) = self.save() {
+                self.config.llm_credential = original.llm_credential;
+                return Err(err);
+            }
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn llm_settings_preserve_legacy_fields_and_require_explicit_opt_in() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.json");
+    fs::write(
+        &path,
+        r#"{"aiRefineEnabled":true,"llmBaseUrl":"","other":42,"llmApiKey":"obsolete"}"#,
+    )?;
+    let mut edit = Editor::open(path.clone(), Page::Llm)?;
+    assert!(edit.config.auto_polish);
+    assert_eq!(edit.title(), "LLM 设置");
+    edit.config.llm_model = " fixture ".into();
+    edit.config.llm_base_url = "http://example.org".into();
+    assert!(edit.save_llm().is_err());
+    edit.config.llm_base_url = " https://example.org/api/ ".into();
+    edit.save_llm()?;
+    let c = load(&path, false)?;
+    assert!(!c.auto_polish);
+    assert_eq!(c.llm_base_url, "https://example.org/api");
+    assert_eq!(c.llm_model, "fixture");
+    let (tray, _) = tokio::sync::watch::channel(tray::State::new(&c, None));
+    configure(path.clone(), Change::Polish(true), &tray)?;
+    assert!(tray.borrow().polish && load(&path, false)?.auto_polish);
+    let mut edit = Editor::open(path.clone(), Page::Template)?;
+    edit.config.ai_refine_custom_template = "missing".into();
+    assert!(edit.save_llm().is_err());
+    edit.config.ai_refine_custom_template = "改写 {{TRANSCRIPT}}".into();
+    edit.save_llm()?;
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(json["other"], 42);
+    assert_eq!(json["aiRefineCustomTemplate"], "改写 {{TRANSCRIPT}}");
+    assert!(json.get("llmApiKey").is_none());
     Ok(())
 }

@@ -22,6 +22,7 @@ pub enum Change {
     Engine(Engine),
     Silence(u16),
     Clean(bool),
+    Polish(bool),
     Send(bool),
     Copy(bool),
 }
@@ -31,6 +32,7 @@ impl Change {
             Self::Mode(v) => c.transcription_mode = v,
             Self::Engine(v) => c.segmentation_engine = v,
             Self::Silence(ms) => c.vad_silence_seconds = f64::from(ms) / 1000.,
+            Self::Polish(v) => c.auto_polish = v,
             Self::Clean(v) => c.remove_disfluencies = v,
             Self::Send(v) => c.auto_send = v,
             Self::Copy(v) => c.copy_full_text = v,
@@ -45,6 +47,8 @@ pub struct State {
     engine: Engine,
     silence: u16,
     clean: bool,
+    pub polish: bool,
+    pub llm_configured: bool,
     send: bool,
     copy: bool,
     words: bool,
@@ -77,6 +81,8 @@ impl State {
         self.mode = c.transcription_mode;
         self.silence = c.snapshot(false, false).silence_ms as u16;
         self.clean = c.remove_disfluencies;
+        self.polish = c.auto_polish;
+        self.llm_configured = c.llm_configured();
         self.send = c.auto_send;
         self.copy = c.copy_full_text;
         self.words = c.hotword_enabled;
@@ -126,6 +132,13 @@ fn mode_name(mode: Mode) -> &'static str {
 }
 
 impl State {
+    pub fn polish_label(&self) -> &'static str {
+        if self.llm_configured {
+            "默认使用 AI 润色"
+        } else {
+            "默认使用 AI 润色（LLM 未配置）"
+        }
+    }
     pub(crate) fn menu(
         &self,
         status: &str,
@@ -188,6 +201,12 @@ impl State {
                 Configure(Change::Clean(!self.clean)),
                 self.clean,
                 !active,
+            ),
+            check(
+                self.polish_label(),
+                Configure(Change::Polish(!self.polish)),
+                self.polish,
+                !active && self.llm_configured,
             ),
         ]);
         let silero = self.engine == Engine::Silero;
@@ -298,6 +317,11 @@ impl State {
                 self.copy,
                 !active,
             ),
+            action(
+                "编辑 AI 润色模板…",
+                Event::Template,
+                self.gui && !active && self.llm_configured,
+            ),
             // Like NSMenuItem.state this check only reflects the saved preference.
             check(
                 "编辑 ASR 热词库…",
@@ -305,6 +329,7 @@ impl State {
                 self.words,
                 self.gui && !active,
             ),
+            action("LLM 设置…", Event::LlmSettings, self.gui && !active),
         ]);
         if self.recent > 0 {
             rows.extend([
@@ -363,6 +388,42 @@ mod tests {
             }
         }
         output
+    }
+    #[test]
+    fn polish_is_a_toggle_and_llm_editors_are_actions() {
+        let mut config = Config::default();
+        let mut state = State::new(&config, None);
+        state.gui = true;
+        let menu = state.menu("待命", None, false, false);
+        assert!(actions(&menu).iter().any(|row| matches!(
+            row,
+            (
+                "默认使用 AI 润色（LLM 未配置）",
+                Some(false),
+                false,
+                Event::Configure(Change::Polish(true))
+            )
+        )));
+        state.llm_configured = true;
+        for active in [false, true] {
+            let menu = state.menu("待命", None, active, false);
+            let rows = actions(&menu);
+            for (label, checked, enabled, event) in rows {
+                if let Event::Configure(change @ Change::Polish(_)) = event {
+                    assert_eq!(
+                        (label, checked, enabled),
+                        ("默认使用 AI 润色", Some(false), !active)
+                    );
+                    if enabled {
+                        change.apply(&mut config);
+                    }
+                }
+                if matches!(event, Event::LlmSettings | Event::Template) {
+                    assert_eq!((checked, enabled), (None, !active));
+                }
+            }
+        }
+        assert!(config.auto_polish);
     }
     #[test]
     fn original_names_grouping_checks_and_history() {

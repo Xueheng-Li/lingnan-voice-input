@@ -4,7 +4,7 @@
 
 支持 **Apple M 系列芯片 Mac、Windows 与 Linux** 的本地离线语音输入法。把光标放进输入框，按下快捷键就能开始听写。三端都可以在本机运行 **Qwen3-ASR**，也可以连接兼容 OpenAI `/v1/audio/transcriptions` 的语音识别服务。
 
-Mac 内置本地 **CoreML Silero VAD**，另有会议录音、AI 润色与会议纪要。[Windows 与 Linux 客户端](docs/windows-and-linux.md)提供桌面听写，未安装 Silero 时按音量切段，也可以配合本地 Silero ONNX 模型使用。
+Mac 内置本地 **CoreML Silero VAD**，另有双流会议录音、会议纪要与说话人识别。[Windows 与 Linux 客户端](docs/windows-and-linux.md)提供桌面听写，未安装 Silero 时按音量切段，也可以配合本地 Silero ONNX 模型使用。
 
 日常使用推荐从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 直接下载官方安装包。下载后按[快速上手指南](#从-github-releases-下载安装推荐)安装客户端并配置识别服务。
 
@@ -76,7 +76,8 @@ Windows 在「任务管理器 → 性能」查看硬件。Linux 需图形桌面�
 - **系统托盘与底部状态胶囊**：客户端常驻菜单栏或系统托盘，屏幕底部的悬浮胶囊显示录音与转写状态。macOS 还可通过无障碍接口让状态提示跟随光标。
 - **落字安全保护与听写卡片**：检测到密码框或前台应用切换时暂停插入，无法确认落字时可在听写卡片中核对、复制。各平台均可在听写结束后自动复制全文。Windows 与 Linux 还会检查锁屏状态，并可将远端服务令牌存入系统凭据库。
 - **本地口语清理与热词偏置**：用本地规则（`DisfluencyFilter`）过滤语气词和单字口吃。在图形界面中维护人名、术语等热词，客户端通过 `prompt` 字段发送热词，并可按服务配置同时发送 `context` 字段。
-- **双流会议录音与 AI 纪要（macOS）**：macOS 15+ 通过 `ScreenCaptureKit` 同时录制系统声音与麦克风，macOS 14 自动切换到双流混音。支持导出会议记录，也可用大语言模型润色文本、生成结构化纪要。
+- **AI 文字润色（可选）**　macOS、Windows 与 Linux 都可在标准模式下润色听写文字。开启后，转写文字会发往你配置的兼容 OpenAI 的大语言模型服务。
+- **双流会议录音、会议纪要与说话人识别（macOS）**：macOS 15+ 通过 `ScreenCaptureKit` 同时录制系统声音与麦克风，macOS 14 自动切换到双流混音。可区分发言人，生成结构化纪要并导出会议记录。
 
 ### iOS 端、自定义键盘与 Apple Watch（`apps/ios`）
 
@@ -228,9 +229,11 @@ xattr -dr com.apple.quarantine /Applications/Voice2Text.app
 
 Windows 与 Linux 默认在听写结束后复制全文。若出现听写卡片，请先核对输入框中已有的文字，再补齐缺少的部分。
 
-### Mac 可选功能
+### AI 文字润色（可选）
 
-听写无需大语言模型。可在「LLM 设置」中填写兼容 OpenAI 的接口，启用文字润色和会议纪要。另见 [ASR 服务配置](docs/asr-service.md)与[说话人识别](docs/diarization-service.md)。
+听写无需大语言模型。如需润色，打开「LLM 设置…」，填写 API 地址、模型和密钥，保存后勾选「默认使用 AI 润色」。Windows 与 Linux 优先读取 `LLM_API_KEY`，在窗口中填写的密钥保存在系统凭据库。
+
+Mac 还可使用大语言模型生成会议纪要。另见 [ASR 服务配置](docs/asr-service.md)与[说话人识别](docs/diarization-service.md)。
 
 ---
 

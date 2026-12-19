@@ -35,6 +35,7 @@ struct Controls {
     status: tokio::sync::watch::Receiver<String>,
     _lease: Lease,
     english: bool,
+    state: lingnan_platform::tray::Updates,
 }
 #[cfg(target_os = "linux")]
 impl Controls {
@@ -44,6 +45,7 @@ impl Controls {
             tx,
             status,
             english,
+            state,
             ..
         } = self;
         match event {
@@ -60,6 +62,26 @@ impl Controls {
                         ui.heading("Voice2Text");
                         ui.label(&label);
                         ui.separator();
+                        let state = state.borrow_and_update().clone();
+                        let mut polish = state.polish;
+                        if ui
+                            .add_enabled(
+                                !active && state.llm_configured,
+                                egui::Checkbox::new(
+                                    &mut polish,
+                                    if *english {
+                                        "AI polish"
+                                    } else {
+                                        state.polish_label()
+                                    },
+                                ),
+                            )
+                            .changed()
+                        {
+                            tx.emit(Event::Configure(lingnan_platform::tray::Change::Polish(
+                                polish,
+                            )));
+                        }
                         ui.horizontal_wrapped(|ui| {
                             for (cn, en, action, enabled) in [
                                 (
@@ -86,6 +108,13 @@ impl Controls {
                                     Event::Settings(true),
                                     !active,
                                 ),
+                                (
+                                    "编辑 AI 润色模板…",
+                                    "Edit template",
+                                    Event::Template,
+                                    !active && state.llm_configured,
+                                ),
+                                ("LLM 设置…", "LLM settings", Event::LlmSettings, !active),
                                 ("退出 Voice2Text", "Quit Voice2Text", Event::Quit, true),
                             ] {
                                 if ui
@@ -122,6 +151,8 @@ pub enum Message {
     Review,
     Settings(bool),
     HotkeySettings,
+    LlmSettings,
+    Template,
     Reload,
     Demo,
     Exit,
@@ -249,7 +280,7 @@ impl App {
         match m {
             #[cfg(target_os = "linux")]
             Message::Controls(tx, status) => {
-                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 168), None)?;
+                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 230), None)?;
                 let english = panel.missing_font;
                 // This window provides its own English fallback.
                 panel.missing_font = false;
@@ -257,6 +288,7 @@ impl App {
                     panel,
                     english,
                     status,
+                    state: self.tray.as_ref().unwrap().subscribe(),
                     _lease: tx.attach(Surface::ControlWindow),
                     tx,
                 });
@@ -286,18 +318,29 @@ impl App {
                 self.open_card(el)?;
             }
             Message::Reload => {
+                #[cfg(target_os = "linux")]
+                if let Some(controls) = &self.controls {
+                    controls.panel.window.request_redraw();
+                }
                 for (panel, edit) in &mut self.editors {
                     edit.reload_if_clean()?;
                     panel.window.request_redraw();
                 }
             }
-            Message::Settings(_) | Message::HotkeySettings => {
-                let words = matches!(m, Message::Settings(true));
+            Message::Settings(_)
+            | Message::HotkeySettings
+            | Message::LlmSettings
+            | Message::Template => {
+                use settings::Page;
+                let page = match m {
+                    Message::Settings(true) => Page::Words,
+                    Message::LlmSettings => Page::Llm,
+                    Message::Template => Page::Template,
+                    _ => Page::Asr,
+                };
                 let hotkey = matches!(m, Message::HotkeySettings);
-                if let Some((panel, edit)) = self
-                    .editors
-                    .iter_mut()
-                    .find(|(_, edit)| edit.words == words)
+                if let Some((panel, edit)) =
+                    self.editors.iter_mut().find(|(_, edit)| edit.page == page)
                 {
                     edit.reload_if_clean()?;
                     if hotkey {
@@ -307,10 +350,15 @@ impl App {
                     panel.window.focus_window();
                     panel.window.request_redraw();
                 } else {
-                    let mut edit = settings::Editor::open(self.path.clone(), words)?;
+                    let mut edit = settings::Editor::open(self.path.clone(), page)?;
                     edit.tray = self.tray.clone();
                     edit.focus_hotkey = hotkey;
-                    let size = if words { (500, 460) } else { (520, 500) };
+                    let size = match page {
+                        Page::Words => (500, 460),
+                        Page::Llm => (520, 390),
+                        Page::Template => (540, 480),
+                        Page::Asr => (520, 500),
+                    };
                     let panel = Panel::new(el, edit.title(), size, None)?;
                     self.editors.push((panel, edit));
                 }
@@ -491,6 +539,10 @@ impl App {
             }
             if close {
                 self.editors.remove(index);
+                #[cfg(target_os = "linux")]
+                if let Some(controls) = &self.controls {
+                    controls.panel.window.request_redraw();
+                }
                 if self.standalone {
                     el.exit();
                 }
@@ -504,7 +556,11 @@ impl ApplicationHandler<Message> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, m: Message) {
         let settings = matches!(
             m,
-            Message::Settings(_) | Message::HotkeySettings | Message::Reload
+            Message::Settings(_)
+                | Message::HotkeySettings
+                | Message::LlmSettings
+                | Message::Template
+                | Message::Reload
         );
         let result = self.message(el, m);
         // Invalid edits on disk should not disable live overlays.
@@ -558,7 +614,8 @@ impl ApplicationHandler<Message> for App {
 fn render_all_surfaces_without_a_display() {
     use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
     let dir = tempfile::tempdir().unwrap();
-    let mut editor = settings::Editor::open(dir.path().join("test.json"), false).unwrap();
+    let mut editor =
+        settings::Editor::open(dir.path().join("test.json"), settings::Page::Asr).unwrap();
     let ctx = egui::Context::default();
     let mut renderer = EguiSoftwareRender::new(ColorFieldOrder::Bgra);
     let mut view = card::View::default();
@@ -584,7 +641,14 @@ fn render_all_surfaces_without_a_display() {
     );
     state.rms = 0.12;
     state.tick(100);
-    for (page, width, height) in [(0, 520, 500), (1, 500, 460), (2, 340, 310), (3, 190, 38)] {
+    for (page, width, height) in [
+        (0, 520, 500),
+        (1, 500, 460),
+        (2, 340, 310),
+        (3, 190, 38),
+        (4, 520, 390),
+        (5, 540, 480),
+    ] {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -593,8 +657,14 @@ fn render_all_surfaces_without_a_display() {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| match page {
-            0 | 1 => {
-                editor.words = page == 1;
+            0 | 1 | 4 | 5 => {
+                use settings::Page;
+                editor.page = match page {
+                    1 => Page::Words,
+                    4 => Page::Llm,
+                    5 => Page::Template,
+                    _ => Page::Asr,
+                };
                 assert!(!editor.draw(ui));
             }
             2 => {

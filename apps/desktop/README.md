@@ -2,10 +2,10 @@
 
 [安装与首次听写](../../docs/windows-and-linux.md) · [本地 ASR 服务](../../services/local-asr/README.md)
 
-客户端无需 WebView 或 Python，可连接本机或已有的语音识别服务。目前提供桌面听写，不含 macOS 版的会议录音、完整转写历史和 AI 润色。
+客户端无需 WebView 或 Python，可连接本机或已有的语音识别服务。与 macOS 版一样，支持桌面听写和可选的 AI 文字润色。双流会议录音、会议纪要与说话人识别仅限 macOS 版。
 
 - `app/` 负责听写流程、设置窗口、听写卡片和命令行。
-- `core/` 负责音频处理、切段、转写请求和口语清理。
+- `core/` 负责音频处理、切段、转写请求、口语清理和 AI 润色。
 - `platform/` 负责麦克风、热键、托盘和文本输入。
 - `packaging/` 提供 Debian 打包脚本和 RPM 规格文件，供[发布工作流](../../.github/workflows/release.yml)使用。
 
@@ -23,9 +23,10 @@
 ./lingnan-voice-desktop
 ./lingnan-voice-desktop --settings
 ./lingnan-voice-desktop --hotwords
+./lingnan-voice-desktop --llm-settings
 ```
 
-无参数时常驻。后两条命令分别打开「服务地址」和「ASR 热词库」窗口。Windows 同一会话只运行一个常驻实例，设置、检查、文件转写和定时录音可以单独启动。
+无参数时常驻。后三条命令分别打开「服务地址」「ASR 热词库」和「LLM 设置」窗口。Windows 同一会话只运行一个常驻实例，设置、检查、文件转写和定时录音可以单独启动。
 
 ### 检查音频与设备
 
@@ -76,6 +77,14 @@ Wayland 使用系统授权的切换键，已有绑定请在系统设置中修改
 
 Windows 与 Linux 客户端只插入各段定稿。混合近实时模式不会在输入框中显示或回改临时文字。
 
+## AI 文字润色（可选）
+
+在「LLM 设置…」中填写兼容 OpenAI 的 API 地址、模型和 API Key，保存后勾选「默认使用 AI 润色」。基础地址会自动补齐 `/v1/chat/completions`。远端需使用 HTTPS，本机回环地址可用 HTTP。
+
+开启后，标准模式的听写和文件转写会把各段文字发给所选的大语言模型服务。若启用口语清理，先清理再润色。少于 4 个字的短句直接保留。请求超过 15 秒、服务出错或回复异常时保留润色前的文字。实时和混合近实时模式不润色。
+
+优先读取环境变量 `LLM_API_KEY`。窗口中填写的密钥与地址绑定，保存在 Windows 凭据管理器或 Linux Secret Service 中。更换地址前请移除或更新环境变量并重启。可在「编辑 AI 润色模板…」中调整要求，保留 `{{TRANSCRIPT}}` 供程序填入转写文字。
+
 ## 卡片与复制
 
 Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇总显示。部分内容可能已经写入，请等文字显示完整后再核对。「全部复制」包含卡片内各段全文。鼠标悬停可暂停 20 秒倒计时。托盘「最近未插入的文字」在内存中保留最近 20 条，退出后清空。
@@ -115,8 +124,12 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 | `asrModel` / `fallbackModel` | 均为 `Qwen3-ASR-1.7B` | 主、备用服务请求中的模型名 |
 | `asrContext` / `fallbackContext` | 均为 `null` | 分别选择主、备用服务的热词字段 |
 | `asrCredential` | `null` | 系统凭据引用，由设置窗口管理 |
+| `aiRefineEnabled` | `false` | 标准模式默认使用 AI 润色 |
+| `llmBaseURL` / `llmModel` | 空 | 大语言模型服务地址与模型名 |
+| `llmCredential` | `null` | 系统凭据引用，由 LLM 设置窗口管理 |
+| `aiRefineCustomTemplate` | 空 | 留空使用默认润色模板 |
 
-保留 `aiRefineEnabled`、`diarizationBaseUrl` 和 `diarizationAutoIdentify` 以兼容已有配置，客户端不执行 AI 润色或会议说话人识别。
+保留 `diarizationBaseUrl` 和 `diarizationAutoIdentify` 以兼容已有配置。
 
 启动和每次听写前读取配置。修改热键或增强终端手势后请重启。「编辑 ASR 热词库…」的勾选表示当前已启用热词。开关自动保存，改完词条请点「保存」。每行一个，常用的放在前面，最多保存 8192 个字素。关闭后不发送热词，口语清理仍会保护词库中的名称。
 
