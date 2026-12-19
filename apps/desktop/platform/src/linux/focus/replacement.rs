@@ -73,7 +73,9 @@ impl Replacement {
         self.start == 0 && self.end == self.count
     }
     pub fn direct(self) -> bool {
-        self.start == self.end || self.whole()
+        // GTK4 SetTextContents discards the document's undo history.
+        // Never simulate replacement with two separately fallible edits.
+        self.start == self.end
     }
     pub fn covers(self, at: i32, len: i32) -> bool {
         at == self.start && len == self.len
@@ -96,7 +98,9 @@ impl Replacement {
         deadline: std::time::Instant,
     ) -> Result<bool> {
         ensure!(
-            Self::capture(c, n, text).await? == self && verify(c, n).await?.is_ok(),
+            self.direct()
+                && Self::capture(c, n, text).await? == self
+                && verify(c, n).await?.is_ok(),
             "选区已变化"
         );
         ensure!(
@@ -104,22 +108,16 @@ impl Replacement {
                 && CURRENT.lock().unwrap().portal(generation).is_ok(),
             "焦点已过期"
         );
-        let dest = Some(n.0.as_str());
-        let reply = if self.start == self.end {
-            // GtkTextBuffer expects a UTF-8 byte length.
-            c.call_method(
-                dest,
+        // GtkTextBuffer expects a UTF-8 byte length.
+        let reply = c
+            .call_method(
+                Some(n.0.as_str()),
                 &n.1,
                 Some(EDIT),
                 "InsertText",
                 &(self.start, text, i32::try_from(text.len())?),
             )
-            .await?
-        } else {
-            ensure!(self.whole(), "无法原子替换部分选区");
-            c.call_method(dest, &n.1, Some(EDIT), "SetTextContents", &(text,))
-                .await?
-        };
+            .await?;
         Ok(reply.body().deserialize()?)
     }
 }
@@ -199,7 +197,7 @@ fn differences_require_known_unchanged_characters_and_exact_deletions() {
 }
 
 #[test]
-fn direct_edit_never_deletes_a_partial_selection() {
+fn direct_edit_rejects_partial_and_full_selections() {
     let selection = Replacement {
         start: 1,
         end: 3,
@@ -215,7 +213,7 @@ fn direct_edit_never_deletes_a_partial_selection() {
         .direct()
     );
     assert!(
-        Replacement {
+        !Replacement {
             start: 0,
             end: 4,
             ..selection

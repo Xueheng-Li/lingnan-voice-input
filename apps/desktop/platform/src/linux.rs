@@ -8,6 +8,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
+pub mod accessibility;
 mod clipboard;
 mod focus;
 #[cfg(test)]
@@ -420,10 +421,24 @@ impl ksni::Tray for Tray {
         let mut menu: Vec<_> = rows.into_iter().map(item).collect();
         if wayland() {
             let state = remote::status();
+            let access = accessibility::status();
+            let hint = if access.can_enable() {
+                "请到「服务地址」启用辅助功能"
+            } else if access != accessibility::Status::Enabled {
+                access.label()
+            } else if accessibility::writable() {
+                "已检测到可写控件"
+            } else {
+                "请聚焦文本框，必要时重启编辑器"
+            };
             menu.insert(
                 settings + 1,
                 ksni::menu::StandardItem {
-                    label: format!("Wayland 自动上屏：{} · {}", state.label(), state.action()),
+                    label: format!(
+                        "Wayland 自动上屏：{} · {} · {hint}",
+                        state.label(),
+                        state.action()
+                    ),
                     enabled: self.0.active().is_none() && state != remote::Status::Requesting,
                     activate: Box::new(|_: &mut Self| remote::authorize()),
                     ..Default::default()
@@ -443,6 +458,8 @@ pub fn controls(
     let tray = tx.clone();
     tokio::spawn(async move {
         let mut auth = remote::subscribe();
+        let mut access = accessibility::subscribe();
+        let mut widget = accessibility::WRITABLE.subscribe();
         let initial = status.borrow_and_update().clone();
         let snapshot = state.borrow_and_update().clone();
         let mut keys = tray.keys(key, wayland());
@@ -455,6 +472,8 @@ pub fn controls(
                 loop {
                     tokio::select! {
                         changed=state.changed()=>if changed.is_err(){break},
+                        changed=access.changed()=>if changed.is_err(){break},
+                        changed=widget.changed()=>if changed.is_err(){break},
                         changed=auth.changed()=>if changed.is_err(){break},
                         changed=status.changed()=>if changed.is_err(){break},
                         _=tokio::time::sleep(std::time::Duration::from_millis(50))=>if handle.is_closed(){break}else if keys==tray.keys(key,wayland()){continue}
@@ -603,6 +622,13 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     }
     drop(rx);
     listener.join().unwrap()
+}
+
+pub fn init_settings() {
+    if wayland() {
+        remote::init(false);
+        focus::start();
+    }
 }
 
 pub fn init_insertion() {

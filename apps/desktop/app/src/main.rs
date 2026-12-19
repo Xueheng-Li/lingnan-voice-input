@@ -349,7 +349,7 @@ async fn run(args: Args) -> Result<()> {
         );
         #[cfg(target_os = "linux")]
         if !args.gui_demo {
-            lingnan_platform::linux::remote::init(false);
+            lingnan_platform::linux::init_settings();
         }
         return gui::standalone(
             path,

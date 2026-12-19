@@ -369,6 +369,14 @@ fn isolated_editor_readback() -> Result<()> {
     )?;
     c.set_input_focus(InputFocus::PARENT, xid, 0u32)?.check()?;
     let ctrl = code(&c, 0xffe3)?;
+    let key = |sym| -> Result<()> {
+        let k = code(&c, sym)?;
+        for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            xtest::fake_input(&c, kind, k, 0, 0, 0, 0, 0)?.check()?;
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        Ok(())
+    };
     let hotkey = |sym: u8| -> Result<()> {
         let k = code(&c, sym.into())?;
         for (kind, b) in [
@@ -382,8 +390,18 @@ fn isolated_editor_readback() -> Result<()> {
         Ok(())
     };
     let mut clip = arboard::Clipboard::new()?;
-    focus::start();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let _guard = runtime.enter();
+    init_settings();
     std::thread::sleep(Duration::from_millis(1200));
+    eprintln!(
+        "ACCESS {:?} writable={}",
+        accessibility::status(),
+        accessibility::writable()
+    );
     // Negative fixtures use the same focused browser and isolated seat.
     // Require the expected *stage* of rejection, not just any error.
     let mut reject = std::env::var("VOICE2TEXT_TEST_REJECT").ok();
@@ -397,11 +415,56 @@ fn isolated_editor_readback() -> Result<()> {
             Err(Reason::Unknown | Reason::Secure)
         ));
         eprintln!("REJECT no-widget before dispatch");
-        return Ok(());
+        if std::env::var_os("VOICE2TEXT_TEST_ENABLE").is_some() {
+            // Only in a private dbus-run-session with a disposable settings directory.
+            let dir = std::env::var("XDG_RUNTIME_DIR")?;
+            assert!(dir.starts_with("/tmp/"));
+            assert_eq!(std::env::var("XDG_CONFIG_HOME")?, format!("{dir}/config"));
+            assert!(std::env::var("DBUS_SESSION_BUS_ADDRESS")?.starts_with("unix:path=/tmp/dbus-"));
+            assert_eq!(accessibility::status(), accessibility::Status::Disabled);
+            assert!(!accessibility::writable());
+            accessibility::enable();
+            let until = Instant::now() + Duration::from_secs(4);
+            while accessibility::status() != accessibility::Status::Enabled {
+                assert!(Instant::now() < until, "{:?}", accessibility::status());
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            eprintln!("ACCESS enabled after explicit consent");
+            std::thread::sleep(Duration::from_secs(3));
+            // The private harness reopens the editor. Keep the same listener
+            // and grant state, just like the resident application.
+            let until = Instant::now() + Duration::from_secs(12);
+            while !accessibility::writable() {
+                assert!(
+                    Instant::now() < until,
+                    "editor did not report a text widget"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            reject = None;
+        } else {
+            return Ok(());
+        }
     }
+    let read_all = || -> Result<()> {
+        hotkey(b'a')?;
+        std::thread::sleep(Duration::from_millis(80));
+        hotkey(b'c')?;
+        std::thread::sleep(Duration::from_millis(175));
+        Ok(())
+    };
+    if reject.as_deref() == Some("selection") {
+        for _ in 0..3 {
+            key(b'x'.into())?;
+        }
+        read_all()?;
+        assert_eq!(clip.get_text()?, "xxx");
+    }
+    let mut document = String::new();
     for i in 0..5 {
         let f = focus::portal_snapshot().unwrap();
         let strict = focus::snapshot().map(|_| ());
+        assert!(accessibility::writable());
         let text = if i == 0 {
             "岭南学院的同学正在用 Qwen3-ASR 和 Silero VAD 测试语音输入。".to_owned()
         } else {
@@ -424,6 +487,21 @@ fn isolated_editor_readback() -> Result<()> {
         };
         if let Some(mode) = reject.as_deref() {
             match mode {
+                "selection" => {
+                    assert!(bridge && !tr.started() && !tr.target_read());
+                    assert_eq!(r, Err(Reason::Unknown));
+                    assert_eq!(clip.get_text()?, "OLD");
+                    read_all()?;
+                    assert_eq!(clip.get_text()?, "xxx");
+                    // Undo the user's original typing, collapse any selection
+                    // and type a sentinel. A lost undo stack yields xxxx.
+                    hotkey(b'z')?;
+                    std::thread::sleep(Duration::from_millis(190));
+                    key(0xff53)?;
+                    key(b'x'.into())?;
+                    read_all()?;
+                    assert_eq!(clip.get_text()?, "x");
+                }
                 "opaque" => {
                     assert!(bridge && !tr.started() && !tr.target_read());
                     assert_eq!(r, Err(Reason::Unknown));
@@ -454,11 +532,14 @@ fn isolated_editor_readback() -> Result<()> {
             return Ok(());
         }
         let stable = focus::portal_snapshot() == Ok(f);
-        hotkey(b'a')?;
-        std::thread::sleep(Duration::from_millis(80));
-        hotkey(b'c')?;
-        std::thread::sleep(Duration::from_millis(175));
-        let exact = clip.get_text().is_ok_and(|s| s == text);
+        read_all()?;
+        if bridge {
+            document.push_str(&text);
+            key(0xff53)?; // Right collapses the selection at the end.
+        } else {
+            document.clone_from(&text);
+        }
+        let exact = clip.get_text().is_ok_and(|s| s == document);
         eprintln!("REAL {app} {i} strict={strict:?} stable={stable} result={r:?} exact={exact}");
         assert!(exact && stable);
         assert_eq!(tr.target_read(), !bridge);

@@ -1,6 +1,6 @@
 //! Require a focused editable AT-SPI widget and a live lock monitor.
 //! Wayland also requires a portal grant.
-use super::clipboard::Transfer;
+use super::{accessibility, clipboard::Transfer};
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use lingnan_core::insertion::Reason;
@@ -40,6 +40,17 @@ impl Focus {
         self.known = None;
         self.role = None;
         self.window = None;
+        if accessibility::writable() {
+            accessibility::WRITABLE.send_replace(false);
+        }
+    }
+    fn bind(&mut self, c: &Connection, node: Node) {
+        self.target = Some((c.clone(), node.clone()));
+        if super::wayland() {
+            // UI hint only. Check the role without blocking focus events or
+            // allowing a late reply to revive a previous widget.
+            tokio::spawn(inspect(c.clone(), node, self.generation));
+        }
     }
     fn lock(&mut self, value: Option<bool>) {
         if self.locked != value {
@@ -75,6 +86,12 @@ async fn access(c: &Connection, n: &Node, method: &str) -> Result<zbus::Message>
         c.call_method(Some(n.0.as_str()), &n.1, Some(ACCESSIBLE), method, &())
             .await?,
     )
+}
+async fn owner_pid(c: &Connection, node: &Node) -> Result<u32> {
+    Ok(zbus::fdo::DBusProxy::new(c)
+        .await?
+        .get_connection_unix_process_id(node.0.as_str().try_into()?)
+        .await?)
 }
 async fn state(c: &Connection, n: &Node) -> Result<u32> {
     let flags: Vec<u32> = access(c, n, "GetState").await?.body().deserialize()?;
@@ -157,10 +174,7 @@ pub(super) fn portal_snapshot() -> Result<(usize, u32), Reason> {
                 return Ok((role, 0, 0));
             }
             let flags = state(&c, &n).await?;
-            let pid = zbus::fdo::DBusProxy::new(&c)
-                .await?
-                .get_connection_unix_process_id(n.0.as_str().try_into()?)
-                .await?;
+            let pid = owner_pid(&c, &n).await?;
             Ok((role, pid, flags))
         })?;
         let mut f = CURRENT.lock().unwrap();
@@ -205,10 +219,7 @@ pub(super) fn snapshot() -> Result<(usize, u32), Reason> {
     };
     let (classification, pid) = query(async move {
         let classification = verify(&c, &n).await?;
-        let pid = zbus::fdo::DBusProxy::new(&c)
-            .await?
-            .get_connection_unix_process_id(n.0.as_str().try_into()?)
-            .await?;
+        let pid = owner_pid(&c, &n).await?;
         Ok((classification, pid))
     })?;
     classification?;
@@ -469,10 +480,7 @@ pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<R
         verify(&c, &node)
             .await?
             .map_err(|_| anyhow::anyhow!("无可写文本控件"))?;
-        let pid = zbus::fdo::DBusProxy::new(&c)
-            .await?
-            .get_connection_unix_process_id(node.0.as_str().try_into()?)
-            .await?;
+        let pid = owner_pid(&c, &node).await?;
         ensure!(pid == transfer.pid, "控件所属进程已变化");
         let gecko = firefox(pid);
         let qt = kde_editor(pid);
@@ -600,6 +608,48 @@ async fn initial(c: &Connection) -> Result<Node> {
     }
     anyhow::bail!("无法核验初始焦点")
 }
+async fn inspect(c: Connection, node: Node, generation: usize) {
+    let checked = timeout(Duration::from_millis(150), verify(&c, &node)).await;
+    if matches!(checked, Ok(Ok(Ok(())))) {
+        let f = CURRENT.lock().unwrap();
+        if f.generation == generation && f.locked == Some(false) {
+            accessibility::WRITABLE.send_replace(true);
+        }
+        return;
+    }
+    // Firefox can announce a container while loading, then focus a
+    // textarea without a second notification. Only rediscover in the same
+    // application and focus epoch. Never replace a known password node.
+    if matches!(checked, Ok(Ok(Err(Reason::Secure | Reason::Unsupported)))) {
+        return;
+    }
+    let owner = owner_pid(&c, &node);
+    if !matches!(timeout(Duration::from_millis(150),owner).await,Ok(Ok(pid)) if firefox(pid)) {
+        return;
+    }
+    for delay in [600, 1500] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if CURRENT.lock().unwrap().generation != generation {
+            return;
+        }
+        if let Ok(Ok(candidate)) = timeout(Duration::from_millis(900), initial(&c)).await
+            && candidate.0 == node.0
+            && matches!(
+                timeout(Duration::from_millis(150), verify(&c, &candidate)).await,
+                Ok(Ok(Ok(())))
+            )
+        {
+            let mut f = CURRENT.lock().unwrap();
+            if f.generation == generation && f.locked == Some(false) && f.role != Some(PASSWORD) {
+                f.invalidate();
+                f.target = Some((c, candidate));
+                accessibility::WRITABLE.send_replace(true);
+            }
+            return;
+        }
+    }
+}
+
 async fn watch() -> Result<()> {
     let bus = Connection::session().await?;
     let address: String = Proxy::new(&bus, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus")
@@ -643,7 +693,7 @@ async fn watch() -> Result<()> {
                 f.probing=false;
                 f.invalidate();
                 if focused!=0{
-                    f.target=Some((c.clone(),node));
+                    f.bind(&c,node);
                 }
             }
             result=&mut probe,if probing=>{
@@ -652,7 +702,7 @@ async fn watch() -> Result<()> {
                 f.probing=false;
                 if f.generation==epoch && let Ok(Ok(node))=result{
                     f.invalidate();
-                    f.target=Some((c.clone(),node));
+                    f.bind(&c,node);
                 }
             }
         }
@@ -669,11 +719,19 @@ async fn monitor() -> Result<()> {
         locks::observe(&bus, Some(&system)).await
     })
     .await??;
+    let mut settings = accessibility::subscribe();
     CURRENT.lock().unwrap().lock(Some(locked));
     loop {
         tokio::select! {
             biased;
             _ = changes.next() => break,
+            _ = settings.changed(), if !locked => {
+                // Reconnect and reprobe the focused control after a desktop
+                // setting change, retaining the live lock subscription.
+                let mut f=CURRENT.lock().unwrap();
+                f.invalidate();
+                f.probing=true;
+            }
             _ = watch(), if !locked => {
                 if !super::wayland() {
                     break;

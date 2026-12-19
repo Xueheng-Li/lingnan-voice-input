@@ -454,7 +454,26 @@ impl Editor {
                     remote::authorize()
                 }
             });
-            ui.weak("授权后向当前光标发送 Ctrl+V。部分应用不报告密码框，请勿听写密码。");
+            use lingnan_platform::linux::accessibility;
+            let access = accessibility::status();
+            ui.horizontal(|ui| {
+                ui.label(access.label());
+                if access.can_enable() && ui.button("启用系统辅助功能").clicked() {
+                    accessibility::enable();
+                }
+            });
+            if access.can_enable() {
+                ui.weak("Kate、Firefox 等需要辅助功能才能识别可写文本框。启用会更改桌面设置，其他辅助应用也能访问控件信息。");
+            } else if access == accessibility::Status::Unavailable {
+                ui.weak("请在系统设置中启用辅助功能，然后重新打开编辑器。");
+            } else if access == accessibility::Status::Enabled {
+                ui.weak(if accessibility::writable() {
+                    "已检测到可写文本框。"
+                } else {
+                    "请在编辑器中放置光标。刚启用辅助功能时，请重新打开 Kate 或 Firefox。"
+                });
+            }
+            ui.weak("键盘授权和辅助功能分别设置。无法确认可写控件时请手动复制。");
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));
         }

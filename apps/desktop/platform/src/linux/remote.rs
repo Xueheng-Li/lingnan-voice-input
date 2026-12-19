@@ -141,6 +141,7 @@ pub fn init(restore: bool) {
     if !wayland() {
         return;
     }
+    super::accessibility::init();
     RUNTIME.get_or_init(Handle::current);
     if restore && path().and_then(|p| load(&p)).is_some() {
         request(true)
