@@ -46,22 +46,59 @@ Windows 在「任务管理器 → 性能」查看硬件。Linux 需图形桌面�
 
 ## 🤖 用你的 AI Agent 一键自动部署（推荐）
 
-把下面这段话发给 Claude Code、Codex、Cursor 或你常用的编程助手。它会先检查设备，再请你确认安装方式和识别服务。
+把下面这段话直接复制发给 **WorkBuddy、Codex、Claude Code、Cursor** 或你常用的 AI 助手。它会自动识别你的电脑系统与硬件配置，一路完成下载、安装、本地语音识别服务配置和启动校验，无需你懂命令行或在中途反复确认；全部就绪后还会带你完成首次使用引导。
 
 ```text
-请在当前设备上安装并验证岭南语音输入法（https://github.com/Xueheng-Li/lingnan-voice-input）。
+请在当前设备上全自动安装、配置并验证岭南语音输入法（https://github.com/Xueheng-Li/lingnan-voice-input）。
 
-1. 先只读检测系统与版本、CPU 架构和核心数、显卡型号与驱动、显存、内存和可用磁盘。Linux 另查发行版、包管理器和当前桌面协议（Wayland / X11）。核对可用的发行包与识别后端，简要告诉我检测结果。
+【执行原则】
+请全程自主一路执行到底，不要每做一步就停下来问我“是否继续”或让我二选一。你应自行完成系统识别、硬件检测、安装包下载与校验、运行环境搭建、本地语音识别服务配置、启动和可用性验证；遇到常规可自动处理的依赖缺失、环境变量或配置问题请直接修复。
+只有在遇到以下客观无法自动绕过的阻塞点时，才暂停并给我简明的操作指引，等我完成后继续往下执行：
+- 需要我手动授予系统权限（例如麦克风权限、macOS 辅助功能权限、Linux 的 AT-SPI 或 Wayland 全局快捷键与键盘授权）；
+- 需要管理员密码（如 Linux 安装 .deb 或 .rpm 包执行 sudo）；
+- 需要我提供额外密钥或外部地址（仅当我明确要求连接远端语音识别服务或启用可选的 AI 文字润色时）。
 
-2. 在改动环境前，根据检测结果只问一轮，已检测到的信息不用再问。
-   - 安装方式：直接下载官方 GitHub Releases 预编译安装包（默认推荐，无需安装 Xcode / Visual Studio / Rust 编译环境），还是从源码编译？
-   - 识别方式：使用你推荐的本机方案，还是连接已有服务？如用远端，请我给出 HTTPS 基础地址，Windows 或 Linux 另需模型名，Mac 需服务支持 Qwen3-ASR-1.7B，说明录音和已启用的热词会发往哪里。令牌由我在本机填写。
+【一、自动检测系统与硬件】
+静默检测并记录操作系统及版本、CPU 架构与核心数、显卡型号与驱动、显存、内存及可用磁盘空间；Linux 同时检测发行版、包管理器和桌面会话协议（Wayland 或 X11）。根据检测结果直接决定最优安装与识别方案，不中途询问。
 
-3. 默认下载同一版本的匹配安装包与 SHA256SUMS.txt，按完整文件名核对 SHA-256。不一致就停止。Mac 将 .dmg 中的应用拖入「应用程序」，Windows 将 .exe 存到固定目录，Debian / Ubuntu 用 apt 安装 .deb，Fedora / RHEL 用 dnf 安装 .rpm。仅在我明确选择编译或没有匹配包时，才按开发者说明构建客户端。
+【二、自动下载、校验并安装桌面客户端】
+1. 默认从仓库的 GitHub Releases 获取最新版中与当前系统及架构匹配的预编译安装包和同版本 SHA256SUMS.txt，按完整文件名核对 SHA-256。如果校验不一致，请停止安装并重新下载核对。
+2. 按系统完成安装：
+   - macOS（Apple Silicon，macOS 14.0+）：下载 Voice2Text-macos-arm64.dmg，挂载后将 Voice2Text.app 复制到 /Applications/Voice2Text.app。因为该应用采用 ad-hoc 签名，确认校验通过后如首次启动受阻，可协助执行 xattr -dr com.apple.quarantine /Applications/Voice2Text.app。
+   - Windows（Windows 10 / 11，x64 或 ARM64）：下载对应架构的 Voice2Text-windows-x86_64.exe 或 Voice2Text-windows-arm64.exe，保存到固定目录（例如 %LOCALAPPDATA%\Voice2Text\）。
+   - Linux（Debian / Ubuntu）：下载对应架构的 voice2text_*_amd64.deb 或 voice2text_*_arm64.deb，在仅含该安装包与校验文件的目录中执行 sudo apt install ./voice2text_*.deb。
+   - Linux（Fedora / RHEL）：下载对应架构的 voice2text-*.x86_64.rpm 或 voice2text-*.aarch64.rpm，在对应目录中执行 sudo dnf install ./voice2text-*.rpm。
+3. 仅当当前平台没有匹配的预编译安装包或系统库版本不兼容时，才自动按仓库 README.md 与 docs/windows-and-linux.md 从源码编译客户端。
 
-4. 本机识别请按同版本 services/local-asr/README.md 在该目录的 .venv 中配置并启动服务，监听 127.0.0.1:19527。Apple Silicon 用 MLX，Windows / Linux 的兼容独显经 PyTorch 验证后用 Transformers，否则用 CPU 和 sherpa-onnx，先下载解压 Qwen3-ASR 0.6B INT8。远端模式直接配置服务，不下载本地模型。
+【三、自动配置并启动本机语音识别服务】
+除非我已明确要求连接远端兼容 OpenAI 的语音识别服务，否则默认按同版本仓库中的 services/local-asr/README.md 自动完成本机离线服务部署，并监听 http://127.0.0.1:19527（如尚未拉取源码，请先克隆同版本仓库到固定目录；并将 ASR_JOBS_DIR 指向仓库外的私有目录）：
+- Apple Silicon Mac：使用 Python 3.11+ 环境安装 services/local-asr/requirements.txt 和 "mlx-audio[stt]"，通过 ./start.sh 或 uvicorn 启动 MLX 后端（默认加载 Qwen3-ASR-1.7B-8bit，服务模型名为 Qwen3-ASR-1.7B；如国内下载较慢，可先设置 HF_ENDPOINT=https://hf-mirror.com）。
+- Windows 或 Linux 且具备兼容 CUDA / ROCm 独立显卡（显存建议 6 GB 以上，且经 PyTorch 验证 torch.cuda.is_available() 为 True）：在 services/local-asr 创建 .venv（推荐 uv venv --python 3.13），安装 requirements-base.txt、匹配显卡的 PyTorch 以及 "transformers>=5.27.1,<6"，执行 uv run --no-project python server.py --backend transformers 启动（默认模型名为 Qwen3-ASR-1.7B）。
+- Windows 或 Linux 无兼容独立显卡（CPU 方案）：在 services/local-asr 创建 .venv，安装 requirements-base.txt 与 "sherpa-onnx>=2.0.4"，下载并解压 sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2 至用户主目录下的 .cache/lingnan/（保留顶层文件夹，或设置 SHERPA_ASR_MODEL），执行 uv run --no-project python server.py --backend sherpa 启动（默认模型名为 Qwen3-ASR-0.6B-int8）。如果当前架构不支持 sherpa-onnx，则自动改用 --backend cpu（faster-whisper，默认模型名 faster-whisper-tiny）。
+- 如果我明确提供了远端 HTTPS 转写服务地址，请跳过本地模型下载与部署，直接为客户端配置远端地址（访问令牌由我在本机设置窗口填写或通过环境变量配置，不要把明文密钥写入仓库文件）。
 
-5. 核对 /v1/models，Windows 与 Linux 按结果设置模型名，启动应用。Windows / Linux 另跑 --self-check 和 --list-devices。只用我同意发送的音频试转写。引导我授予麦克风、Mac 辅助功能或 Linux AT-SPI 权限，Wayland 分别确认快捷键与键盘授权。提醒我留意剪贴板。列出启动、试说和更新方法，区分实测结果与仍需我试用的项目。
+【四、自动联通配置、启动客户端与校验】
+1. 请求 http://127.0.0.1:19527/health 与 http://127.0.0.1:19527/v1/models（或远端 /v1/models），确认服务运行正常并读取返回的实际模型名。
+2. 对 Windows 和 Linux 客户端：将服务地址和实测得到的模型名写入默认配置文件（Windows 为 %APPDATA%\Voice2Text\config.json，Linux 为 ~/.config/Voice2Text/config.json 或 $XDG_CONFIG_HOME/Voice2Text/config.json），先运行 --self-check 与 --list-devices 校验音频管线与麦克风设备，再启动桌面客户端。如 Linux 缺少 libsndfile 或中文字体（如 fonts-noto-cjk），请一并安装。
+3. 对 macOS 客户端：启动 /Applications/Voice2Text.app，确认客户端能连通本地识别服务（默认地址为 http://127.0.0.1:19527，模型名固定为 Qwen3-ASR-1.7B）；如需菜单栏一键启停本地服务，请说明已就绪的 LINGNAN_ASR_DIR 与 LINGNAN_ASR_PYTHON 路径。
+4. 仅在必要权限尚未授予时，一步到位列出当前系统需要手动勾选的权限清单并引导我完成授权（麦克风权限；macOS 辅助功能权限及会议内录所需的屏幕录制权限；Linux 的 AT-SPI 辅助功能及 Wayland 下的全局快捷键与「授权自动上屏」键盘权限）。不要在未经我同意的情况下发送真实录音测试。
+
+【五、安装完成后的首次使用引导】
+当客户端与语音识别服务均已安装并校验通过后，请先简明汇总安装结果、启动方式和实测状态，然后用友好、通俗的语言一次性完成以下三项首次使用引导：
+
+1. 快捷键确认与切换询问：
+   明确告诉我当前系统的默认听写快捷键，并主动询问我是否需要换成其他按键，同时说明修改方式：
+   - macOS 默认：长按左 Option（⌥）键约 0.35 秒开始说话，松开结束，听写中可按 Esc 取消。如需更换，可点击顶部菜单栏图标进入「听写热键」，切换为长按左或右 Option、按住右 Option 说话（短按切换）、双击 Option、双击 Command、双击 Control、双击 Shift 或按下 Option+Command。
+   - Windows 与 Linux（X11）默认：按一次 Ctrl+Shift+R 开始说话，再按一次结束，听写中可按 Esc 取消。如需更换，可在托盘菜单进入「听写热键」点击「更改听写热键…」修改末尾字母并重启生效，或启动时使用 --key 参数临时指定。
+   - Linux（Wayland）：使用系统全局快捷键授权窗口绑定的按键，可在系统设置中修改。
+
+2. 完整介绍全部三种输入模式（均用上述同一快捷键触发，可在菜单栏或托盘的「转写模式」中随时切换，录音期间锁定）：
+   - 标准模式（Standard，默认）：说完停顿后整段转写并一次性插入（Silero VAD 默认停顿 0.8 秒，可在 0.6 / 0.8 / 1.2 秒间调整；能量法固定 1.8 秒）。准确度与稳定性最高，且支持开启可选的 AI 文字润色，适合日常成段表达。
+   - 实时模式（Realtime）：停顿 0.6 秒或累计说话约 3 秒就分段插入，插入后不回改，不叠加 AI 润色。响应最快但分段较碎，适合追求即时上屏和快速速记的场景。
+   - 混合近实时模式（Hybrid）：兼顾即时反馈与上下文准确度，不叠加 AI 润色。在 macOS 上（菜单标注为「混合近实时（推荐）」）会边说边在光标处显示暂定文字，每 1 至 2 秒用更长上下文自动校正，定稿后不再变动（VS Code、Slack 等不支持原地回改的编辑器会自动整段插入）；在 Windows 与 Linux 上按停顿 1.5 秒或累计说话约 9 秒切段，只插入定稿文本。
+
+3. 明确说明剪贴板自动兜底功能：
+   特别提醒我，三个平台默认均已开启「结束后复制全文到剪贴板」。每次语音听写结束后，完整的转写段落都会自动存入系统剪贴板；因此即使输入时焦点丢失、误切换到其他窗口，或者想把刚说的话再次粘贴到别处，随时直接粘贴（macOS 按 Command+V，Windows / Linux 按 Ctrl+V）就能找回完整段落，不怕内容丢失。如果因密码框或窗口切换未能自动上屏，也可以通过听写卡片或托盘「最近未插入的文字」直接复制。
 ```
 
 ---

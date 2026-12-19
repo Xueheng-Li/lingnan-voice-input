@@ -46,22 +46,59 @@ On Windows, open **Task Manager → Performance**. On Linux, use a Wayland or X1
 
 ## 🤖 One-Click Deployment with Your AI Agent (Recommended)
 
-Paste this prompt into Claude Code, Codex, Cursor or your preferred coding assistant.
+Copy and paste the prompt below directly into **WorkBuddy, Codex, Claude Code, Cursor**, or your preferred AI assistant. It will detect your operating system and hardware, download and install the desktop app, set up and verify the local speech recognition service end to end without pausing for confirmation at every step, and walk you through a first-use guide once everything is ready.
 
 ```text
-Install and verify Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input) on this device.
+Fully install, configure, and verify Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-voice-input) on this device.
 
-1. Start with read-only checks. Detect OS and version, CPU architecture and core count, GPU and drivers, VRAM, system memory and free disk space. On Linux also detect the distribution, package manager and current desktop session (Wayland or X11). Check package and backend availability and summarize your findings.
+[Execution Rules]
+Run end to end autonomously without stopping after each step to ask whether to continue or asking me to choose between routine options. Handle OS and hardware detection, package download and verification, Python environment setup, local ASR service deployment, client configuration, launch, and health checks on your own, and automatically resolve routine missing dependencies or configuration issues.
+Pause and give concise instructions only when you hit an objective blocker that cannot be automated:
+- System permissions that I must grant manually (microphone access, macOS Accessibility, Linux AT-SPI, or Wayland GlobalShortcuts and RemoteDesktop keyboard access);
+- Administrator password prompts (for example, sudo when installing .deb or .rpm packages on Linux);
+- External URLs or API keys (only if I explicitly ask to connect to a remote ASR endpoint or enable optional AI text polishing).
 
-2. Before changing anything, ask one short round of questions. Skip details you already detected.
-   - Installation: download the official prebuilt package from GitHub Releases (recommended default, no Xcode, Visual Studio or Rust toolchain needed), or build from source?
-   - Recognition: use the local option you recommend or an existing service? For remote recognition, ask for the HTTPS base URL and, on Windows or Linux, model ID. On Mac check support for Qwen3-ASR-1.7B. Explain where audio and enabled hotwords will go. Let me enter credentials locally.
+[1. Detect OS and Hardware Automatically]
+Silently detect the operating system and version, CPU architecture and core count, GPU model and driver, VRAM, system memory, and free disk space. On Linux, also detect the distribution, package manager, and desktop session type (Wayland or X11). Pick the optimal installation and recognition setup directly from the detected hardware without stopping to ask.
 
-3. By default, download the matching package and SHA256SUMS.txt from the same release. Verify SHA-256 by exact filename and stop on mismatch. Copy the Mac app from the DMG to Applications, save the Windows EXE in a permanent folder, or install the DEB with apt on Debian/Ubuntu or the RPM with dnf on Fedora/RHEL. Only build the client if I choose to or no matching package exists.
+[2. Download, Verify, and Install the Desktop Client]
+1. By default, download the latest matching prebuilt package and SHA256SUMS.txt from the same GitHub Release, and verify the SHA-256 digest by exact filename. Stop and re-download if the checksum does not match.
+2. Install according to the platform:
+   - macOS (Apple Silicon, macOS 14.0+): download Voice2Text-macos-arm64.dmg, mount it, and copy Voice2Text.app to /Applications/Voice2Text.app. Because the app is ad-hoc signed, after verifying the checksum assist with `xattr -dr com.apple.quarantine /Applications/Voice2Text.app` if first launch is blocked.
+   - Windows (Windows 10 / 11, x64 or ARM64): download Voice2Text-windows-x86_64.exe or Voice2Text-windows-arm64.exe and save it to a permanent folder (such as %LOCALAPPDATA%\Voice2Text\).
+   - Linux (Debian / Ubuntu): download voice2text_*_amd64.deb or voice2text_*_arm64.deb and run `sudo apt install ./voice2text_*.deb` in a folder containing only that package and the checksum file.
+   - Linux (Fedora / RHEL): download voice2text-*.x86_64.rpm or voice2text-*.aarch64.rpm and run `sudo dnf install ./voice2text-*.rpm` in that folder.
+3. Fall back to building from source (following README_EN.md and docs/windows-and-linux.md) only when no matching prebuilt package exists or system libraries are incompatible.
 
-4. For local recognition, follow services/local-asr/README.md at the same revision, use a .venv in that directory and bind to 127.0.0.1:19527. Use MLX on Apple Silicon. On Windows or Linux, use Transformers with a compatible dedicated GPU verified by PyTorch. For CPU, download and extract Qwen3-ASR 0.6B INT8 and run sherpa-onnx. For remote recognition, configure the endpoint and skip local models.
+[3. Set Up and Start the Local Speech Recognition Service]
+Unless I explicitly specify a remote OpenAI-compatible HTTPS transcription endpoint, deploy the local offline ASR service from services/local-asr/README.md at the matching revision and bind it to http://127.0.0.1:19527 (clone the matching revision to a permanent folder if needed, and point ASR_JOBS_DIR to a private folder outside the repository):
+- Apple Silicon Mac: install services/local-asr/requirements.txt and "mlx-audio[stt]" in a Python 3.11+ environment and start the MLX backend via ./start.sh or uvicorn (loads Qwen3-ASR-1.7B-8bit, reported model ID: Qwen3-ASR-1.7B; set HF_ENDPOINT=https://hf-mirror.com if Hugging Face downloads are slow).
+- Windows or Linux with a compatible CUDA or ROCm GPU (6 GB+ VRAM recommended, verified with `torch.cuda.is_available()` returning True): create a `.venv` in services/local-asr (recommended `uv venv --python 3.13`), install requirements-base.txt, the matching PyTorch build, and `"transformers>=5.27.1,<6"`, then start via `uv run --no-project python server.py --backend transformers` (default model ID: Qwen3-ASR-1.7B).
+- Windows or Linux without a compatible dedicated GPU (CPU mode): create a `.venv` in services/local-asr, install requirements-base.txt and `"sherpa-onnx>=2.0.4"`, download and extract sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2 into `~/.cache/lingnan/` (keeping its top-level folder, or set SHERPA_ASR_MODEL), and start via `uv run --no-project python server.py --backend sherpa` (default model ID: Qwen3-ASR-0.6B-int8). If sherpa-onnx is unavailable for this architecture, fall back automatically to `--backend cpu` (faster-whisper, default model ID: faster-whisper-tiny).
+- If I explicitly provide a remote HTTPS ASR base URL, skip local model downloads and configure the remote endpoint directly (let me enter any access token locally in Settings or via environment variables; never write plaintext secrets into repository files).
 
-5. Check /v1/models and set the model ID on Windows or Linux, then launch the app. On Windows and Linux also run --self-check and --list-devices. Only transcribe audio I approve. Guide me through microphone access, Mac Accessibility or Linux AT-SPI and the separate shortcut and keyboard permissions on Wayland. Explain clipboard behavior, startup, first dictation and updates. Distinguish verified results from steps I still need to try.
+[4. Configure, Launch, and Verify]
+1. Query http://127.0.0.1:19527/health and http://127.0.0.1:19527/v1/models (or the remote `/v1/models`) to confirm the service is healthy and read the reported model ID.
+2. On Windows and Linux: write the ASR base URL and verified model ID into the default config file (`%APPDATA%\Voice2Text\config.json` on Windows, or `~/.config/Voice2Text/config.json` / `$XDG_CONFIG_HOME/Voice2Text/config.json` on Linux), run `--self-check` and `--list-devices` to verify audio processing and microphones, install missing Linux runtime packages such as libsndfile or CJK fonts (`fonts-noto-cjk`) if needed, and launch the desktop app.
+3. On macOS: launch `/Applications/Voice2Text.app`, confirm connectivity to http://127.0.0.1:19527 (macOS always requests model ID `Qwen3-ASR-1.7B`), and note the ready `LINGNAN_ASR_DIR` and `LINGNAN_ASR_PYTHON` paths if menu-bar start/stop is desired.
+4. Only if required permissions are not yet granted, present one consolidated permission checklist for this OS and guide me through granting them (Microphone; macOS Accessibility, plus Screen Recording if capturing system audio in meetings; Linux AT-SPI, plus Wayland GlobalShortcuts and keyboard access via "授权自动上屏"). Never send live microphone audio without my approval.
+
+[5. First-Use Onboarding After Setup Completes]
+Once the desktop client and ASR service are installed and verified, briefly summarize what was installed, how to start/stop it, and what passed verification. Then deliver one clear, friendly onboarding guide covering all three items below:
+
+1. Default hotkey and offer to customize it:
+   State the default dictation shortcut for this OS, proactively ask whether I want to switch to another shortcut, and explain how to change it:
+   - macOS default: hold left Option (⌥) for about 0.35 seconds to speak and release to finish (press Esc to cancel). To switch, click the menu bar icon -> "听写热键" (Dictation Hotkey) and choose left/any Option long-press, right Option hold-to-talk (short press toggles), Option double-tap, Command double-tap, Control double-tap, Shift double-tap, or Option+Command.
+   - Windows and Linux (X11) default: press Ctrl+Shift+R once to start and again to stop (press Esc to cancel while recording). To change the trailing letter, open the tray menu -> "听写热键" -> "更改听写热键…" (save and restart), or pass `--key <LETTER>` at launch.
+   - Linux (Wayland): uses the shortcut assigned in the system GlobalShortcuts prompt, which can be changed in system settings.
+
+2. Explain all three input (transcription) modes (all triggered with the same hotkey above, switchable from the menu bar or tray under "转写模式" before a session starts and locked while recording):
+   - Standard mode (标准模式 / Standard, default): transcribes and inserts each full segment after a pause (Silero VAD defaults to 0.8 s, selectable among 0.6 / 0.8 / 1.2 s; energy fallback uses 1.8 s). Highest accuracy and stability, and the only mode that supports optional AI text polishing. Best for everyday complete sentences.
+   - Realtime mode (实时模式 / Realtime): inserts short finalized chunks after a 0.6 s pause or ~3 s of continuous speech without revising earlier text and without AI polishing. Fastest response, though segments are shorter; best for ultra-low-latency note-taking.
+   - Hybrid near-realtime mode (混合近实时模式 / Hybrid): balances speed and context accuracy without AI polishing. On macOS (labeled "混合近实时（推荐）" in the menu), it displays provisional text at the cursor as you speak and revises it every 1 to 2 seconds with wider context before locking finalized text (editors that do not support in-place revision, such as VS Code or Slack, fall back to full-segment insertion). On Windows and Linux, it commits finalized segments after a 1.5 s pause or ~9 s of speech without provisional edits.
+
+3. Highlight automatic clipboard backup:
+   Explicitly tell me that "结束后复制全文到剪贴板" (Copy Full Text to Clipboard on Stop) is enabled by default on all three platforms. After every dictation session finishes, the complete transcript is automatically saved to the system clipboard, so even if focus is lost, the cursor moves to another window, or I want to reuse the paragraph elsewhere, I can press Command+V (macOS) or Ctrl+V (Windows / Linux) at any time to paste and recover the full text. If automatic insertion is blocked (for example, in a password field or after switching windows), I can also copy from the dictation card or the tray menu's recent uninserted text list.
 ```
 
 ---
