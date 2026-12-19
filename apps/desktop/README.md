@@ -7,10 +7,11 @@
 - `app/` 负责听写流程、设置窗口、听写卡片和命令行。
 - `core/` 负责音频处理、切段、转写请求和口语清理。
 - `platform/` 负责麦克风、热键、托盘和文本输入。
+- `packaging/` 提供 Debian 打包脚本和 RPM 规格文件，供[发布工作流](../../.github/workflows/release.yml)使用。
 
 ## 运行
 
-[从源码构建](../../docs/windows-and-linux.md#从源码构建)后，在 `apps/desktop/target/release/` 目录执行以下命令。Windows 下请使用 `.\lingnan-voice-desktop.exe`。
+[从源码构建](../../docs/windows-and-linux.md#从源码构建)后，在 `apps/desktop/target/release/` 目录执行以下命令。Windows 下请使用 `.\lingnan-voice-desktop.exe`。使用发行包时，Windows 换成下载的文件名，Linux 直接运行 `lingnan-voice-desktop`。
 
 ```sh
 ./lingnan-voice-desktop

@@ -1,0 +1,336 @@
+name: Voice2Text Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the selected revision as a GitHub Release
+        type: boolean
+        default: false
+      tag:
+        description: Version tag (e.g. v0.1.0). Defaults to selected tag or v0.1.0 on branches
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - id: version
+        name: Validate the version for both package managers
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag=${INPUT_TAG:-v0.1.0}
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ -z $INPUT_TAG || $INPUT_TAG == "$GITHUB_REF_NAME" ]]
+            tag=$GITHUB_REF_NAME
+          fi
+          if [[ ! $tag =~ ^v[0-9]+(\.[0-9]+)*(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+            echo "Use a version such as v1.2.3 or v1.2.3-rc.1" >&2
+            exit 1
+          fi
+          # Both dpkg and RPM sort ~rc.1 before the final release.
+          version=${tag#v}
+          printf 'tag=%s\nversion=%s\n' "$tag" "${version//-/\~}" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and verify the ad-hoc signed app
+        working-directory: apps/macos
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project Voice2Text.xcodeproj -scheme Voice2Text -configuration Release \
+            -destination 'generic/platform=macOS' -derivedDataPath "$RUNNER_TEMP/build" \
+            ARCHS=arm64 CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+            CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES build
+          app="$RUNNER_TEMP/build/Build/Products/Release/Voice2Text.app"
+          lipo -verify_arch arm64 "$app/Contents/MacOS/Voice2Text"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -dv "$app" 2>&1 | grep -Fx 'Signature=adhoc'
+          model=SileroVAD16k.mlmodelc
+          test -s "$app/Contents/Resources/$model/weights/weight.bin"
+          diff -r "../../shared/vad/Resources/$model" "$app/Contents/Resources/$model"
+          stage="$RUNNER_TEMP/dmg"
+          mkdir "$stage"
+          ditto "$app" "$stage/Voice2Text.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Voice2Text -srcfolder "$stage" -format UDZO Voice2Text-macos-arm64.dmg
+          hdiutil verify Voice2Text-macos-arm64.dmg
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-macos-arm64
+          path: apps/macos/Voice2Text-macos-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  windows:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            host: x86_64-pc-windows-msvc
+            machine: Amd64
+            exe: Voice2Text-windows-x86_64.exe
+          - runner: windows-11-arm
+            host: aarch64-pc-windows-msvc
+            machine: Arm64
+            exe: Voice2Text-windows-arm64.exe
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build with native Rust
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          HOST_TRIPLE: ${{ matrix.host }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "stable-$HOST_TRIPLE" --profile minimal --no-self-update
+          export RUSTUP_TOOLCHAIN="stable-$HOST_TRIPLE"
+          rustc -vV | tr -d '\r' | grep -Fx "host: $HOST_TRIPLE"
+          cargo build --release --locked
+      - name: Check PE architecture, GUI subsystem and exit status
+        shell: pwsh
+        env:
+          EXE: ${{ matrix.exe }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          Copy-Item apps/desktop/target/release/lingnan-voice-desktop.exe $env:EXE
+          $path = (Resolve-Path $env:EXE).Path
+          Add-Type -AssemblyName System.Reflection.Metadata
+          $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($path))
+          try {
+            if ($pe.PEHeaders.CoffHeader.Machine.ToString() -ne $env:MACHINE) { throw 'Wrong architecture' }
+            if ($pe.PEHeaders.PEHeader.Subsystem -ne 'WindowsGui') { throw 'Expected GUI subsystem' }
+          } finally {
+            $pe.Dispose()
+          }
+          $proc = Start-Process $path -ArgumentList '--help' -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Help exited with $($proc.ExitCode)" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-${{ matrix.host }}
+          path: ${{ matrix.exe }}
+          if-no-files-found: error
+
+  deb:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: amd64
+            cpu: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            cpu: aarch64
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build, package and install on Ubuntu
+        working-directory: apps/desktop
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          CPU: ${{ matrix.cpu }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential dpkg-dev pkg-config libasound2-dev desktop-file-utils
+          rustup toolchain install stable --profile minimal --no-self-update
+          export RUSTUP_TOOLCHAIN=stable
+          rustc -vV | grep -Fx "host: $CPU-unknown-linux-gnu"
+          test "$(dpkg --print-architecture)" = "$ARCH"
+          cargo build --release --locked
+          bash packaging/deb.sh "$VERSION"
+          dpkg-deb -I ./voice2text_*.deb
+          dpkg-deb -c ./voice2text_*.deb
+          sudo apt-get install -y ./voice2text_*.deb
+          desktop-file-validate /usr/share/applications/lingnan-voice-input.desktop
+          cmp ../../LICENSE /usr/share/doc/voice2text/copyright
+          lingnan-voice-desktop --help
+          lingnan-voice-desktop --self-check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-deb-${{ matrix.arch }}
+          path: apps/desktop/voice2text_*.deb
+          if-no-files-found: error
+          compression-level: 0
+
+  rpm:
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    container: fedora:latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Install build tools
+        run: |
+          dnf install -y git-core tar gzip gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel rpm-build desktop-file-utils diffutils
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build, package and install on Fedora
+        working-directory: apps/desktop
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc -vV | grep -Fx "host: $ARCH-unknown-linux-gnu"
+          cargo build --release --locked
+          top="$RUNNER_TEMP/rpmbuild"
+          mkdir -p "$top/SOURCES"
+          cp target/release/lingnan-voice-desktop lingnan-voice-input.desktop ../../LICENSE "$top/SOURCES/"
+          rpmbuild -bb --define "_topdir $top" --define "package_version $VERSION" packaging/voice2text.spec
+          cp "$top/RPMS/$ARCH/voice2text-$VERSION-1.$ARCH.rpm" .
+          rpm -qip ./voice2text-*.rpm
+          rpm -qlp ./voice2text-*.rpm
+          dnf install -y ./voice2text-*.rpm
+          desktop-file-validate /usr/share/applications/lingnan-voice-input.desktop
+          cmp ../../LICENSE /usr/share/licenses/voice2text/LICENSE
+          lingnan-voice-desktop --help
+          lingnan-voice-desktop --self-check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: package-rpm-${{ matrix.arch }}
+          path: apps/desktop/voice2text-*.rpm
+          if-no-files-found: error
+          compression-level: 0
+
+  verify:
+    needs: [version, macos, windows, deb, rpm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: dist
+      - name: Verify all seven packages
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=(Voice2Text-macos-arm64.dmg Voice2Text-windows-{x86_64,arm64}.exe
+            "voice2text_${VERSION}_"{amd64,arm64}.deb "voice2text-$VERSION-1."{x86_64,aarch64}.rpm)
+          test "$(find . -mindepth 1 | wc -l)" -eq 7
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [version, verify]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: voice2text-release-${{ needs.version.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-assets
+          path: dist
+      - name: Publish the checked revision
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          # A manual branch run may create a tag, but never retarget one.
+          ref="refs/tags/$TAG"
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent; then
+            [[ $GITHUB_EVENT_NAME == workflow_dispatch && $GITHUB_REF_TYPE == branch ]]
+            gh api "repos/$GH_REPO/git/refs" -f ref="$ref" -f sha="$GITHUB_SHA" --silent
+          fi
+          commit=$(gh api "repos/$GH_REPO/commits/$ref" --jq .sha)
+          if [[ $commit != "$GITHUB_SHA" ]]; then
+            echo "The tag does not match the built revision." >&2
+            exit 1
+          fi
+          cat > notes.md <<'NOTES'
+          岭南语音输入法提供 Apple M 系列 Mac、Windows 11 和 Linux 桌面听写。请按系统与架构下载一个安装包，用同页的 `SHA256SUMS.txt` 核对。可在本机运行 Qwen3-ASR，也可以连接已有的转写服务。
+
+          Voice2Text brings desktop dictation to Apple Silicon Macs, Windows 11 and Linux. Download the package for your system, check it against `SHA256SUMS.txt`, then set up local Qwen3-ASR or connect to an existing service.
+
+          | 系统 / System | 安装 / Install |
+          | --- | --- |
+          | macOS | 打开 DMG，拖入「应用程序」 / Open the DMG and drag Voice2Text to Applications |
+          | Windows | 双击 EXE / Double-click the EXE |
+          | Debian / Ubuntu | `sudo apt install ./voice2text_*.deb` |
+          | Fedora / RHEL | `sudo dnf install ./voice2text-*.rpm` |
+
+          macOS 采用临时签名，未经公证。若首次打开受阻，确认来源并校验后可执行下方命令。
+          The Mac app is ad-hoc signed and unnotarized. If first launch is blocked, verify the source and checksum before running this command.
+
+          `xattr -dr com.apple.quarantine /Applications/Voice2Text.app`
+          NOTES
+          printf '\n[安装指南](%s/%s/blob/%s/README.md) · [Setup guide](%s/%s/blob/%s/README_EN.md)\n' \
+            "$GITHUB_SERVER_URL" "$GH_REPO" "$commit" "$GITHUB_SERVER_URL" "$GH_REPO" "$commit" >> notes.md
+          if gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body > changes.md; then
+            printf '\n## 更新记录 / Changes\n\n' >> notes.md
+            cat changes.md >> notes.md
+          fi
+          if gh release view "$TAG" >/dev/null; then
+            gh release upload "$TAG" dist/*.dmg dist/*.exe dist/*.deb dist/*.rpm --clobber
+            gh release upload "$TAG" dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes-file notes.md --draft=false
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "Voice2Text $TAG" --notes-file notes.md
+          fi
+          patterns=()
+          for asset in dist/*; do patterns+=(--pattern "${asset#dist/}"); done
+          gh release download "$TAG" --dir published "${patterns[@]}"
+          cmp dist/SHA256SUMS.txt published/SHA256SUMS.txt
+          (cd published && sha256sum -c SHA256SUMS.txt)

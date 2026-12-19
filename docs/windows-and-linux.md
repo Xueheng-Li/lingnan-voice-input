@@ -2,35 +2,50 @@
 
 Windows / Linux 客户端支持本机识别，也可以连接已有的语音识别服务。把光标放在输入框里，按一下快捷键开始说话，再按一次结束。这个客户端目前不含 Mac 版的会议录音、完整转写历史和 AI 润色。
 
+## 下载安装（推荐）
+
+打开 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases)，根据下表选一个安装包，和同版本的 `SHA256SUMS.txt` 一起存入空文件夹。安装包只含听写客户端，识别服务可在本机单独运行，也可用已有的服务。
+
+| 系统 | Intel / AMD 64 位（x64） | ARM64 |
+| --- | --- | --- |
+| Windows 11 | `Voice2Text-windows-x86_64.exe` | `Voice2Text-windows-arm64.exe` |
+| Debian / Ubuntu | `_amd64.deb` | `_arm64.deb` |
+| Fedora / RHEL | `.x86_64.rpm` | `.aarch64.rpm` |
+
+Windows 在「设置 → 系统 → 系统信息」查看系统类型。Linux 用 `uname -m` 查看架构，`x86_64` 对应 x64，`aarch64` 对应 ARM64。RPM 在 Fedora 构建，较早的发行版可能缺少所需版本的系统库。
+
+### Windows 11
+
+在下载目录打开 PowerShell，核对文件名和 SHA-256。显示 `True` 后双击 `.exe` 即可运行，无需解压。
+
+```powershell
+$file = Get-Item .\Voice2Text-windows-*.exe
+$hash = (Get-FileHash $file -Algorithm SHA256).Hash
+(Get-Content .\SHA256SUMS.txt) -contains "$hash  $($file.Name)"
+```
+
+### Linux
+
+在下载目录中校验已下载的包。看到对应文件名和 `OK` 后，再按发行版选一条安装命令。
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS.txt
+```
+
+- **Debian / Ubuntu**　`sudo apt install ./voice2text_*.deb`
+- **Fedora / RHEL**　`sudo dnf install ./voice2text-*.rpm`
+
+校验不符时请勿运行或安装。请重新下载同一版本的安装包与清单。
+
 ## 选择识别方式
 
 - **在本机识别**　按[本地 ASR 服务说明](../services/local-asr/README.md)在另一终端启动服务并保持运行。打开 `http://127.0.0.1:19527/v1/models`，记下 `data` 中的模型名。例如使用 sherpa-onnx 时会看到 `Qwen3-ASR-0.6B-int8`。
 - **连接已有服务**　准备兼容 OpenAI 语音转写接口的 HTTPS 基础地址、模型名和所需的访问令牌。无需安装 Python 或下载模型。局域网内另一台电脑的服务也需使用 HTTPS。
 
-## 从源码构建
-
-客户端支持 x64 和 ARM64。安装 Rust stable，并按系统准备编译环境。
-
-- **Windows**　在 Visual Studio Build Tools 中勾选「使用 C++ 的桌面开发」，安装对应架构的 MSVC 和 Windows SDK。
-- **Debian / Ubuntu**　执行 `sudo apt install build-essential pkg-config libasound2-dev`。
-- **Fedora**　执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`。
-
-从含 `apps/desktop` 的仓库根目录执行以下命令。
-
-```sh
-cd apps/desktop
-cargo build --workspace --release --locked
-cargo run --release --locked -- --self-check
-```
-
-编译产物在 `target/release/` 下。Windows 的文件名为 `lingnan-voice-desktop.exe`，Linux 为 `lingnan-voice-desktop`。
-
-Linux 运行时需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体。
-
 ## 启动与设置
 
-- **Windows**　双击 `target/release/lingnan-voice-desktop.exe`，右键单击通知区域的麦克风。找不到时先看「显示隐藏的图标」。
-- **Linux**　在 `apps/desktop` 下运行 `./target/release/lingnan-voice-desktop`。有图形界面、没有托盘和交互终端时，会打开「听写控制」窗口，关闭它会退出程序。
+- **Windows**　双击下载的 `.exe`，右键单击通知区域的麦克风。找不到时先看「显示隐藏的图标」。
+- **Linux**　在应用菜单中打开 Voice2Text，或运行 `lingnan-voice-desktop`。有图形界面、没有托盘和交互终端时，会打开「听写控制」窗口，关闭它会退出程序。
 
 如果设置过环境变量 `ASR_API_KEY`，即使访问令牌栏留空，客户端仍会优先使用该变量。更换主服务地址前，请先移除或更新该变量并重启客户端。
 
@@ -50,6 +65,10 @@ Linux 运行时需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontc
 
 **试说一句**　把光标放在普通文本框中，按一次快捷键，说「今天下午三点开会」，再按一次结束。先看输入框。如果出现听写卡片，请核对后再复制，只补缺少的部分。关闭卡片后，可从托盘「最近未插入的文字」找回最近 20 条，退出程序后清空。
 
+## 更新客户端
+
+退出常驻程序，下载新版并重新校验。Windows 用新文件替换旧文件，Linux 再执行对应的安装命令。原有配置与本地模型可以保留。
+
 ## 常见问题
 
 | 现象 | 做法 |
@@ -61,6 +80,24 @@ Linux 运行时需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontc
 | 剪贴板内容变了 | 检查全文复制开关。Linux 临时粘贴给系统 Firefox 或未能确认写入时，原内容可能无法恢复。 |
 | 看不到托盘、录音浮窗或中文 | 检查桌面是否支持托盘图标。纯 Wayland 环境可能没有录音浮窗，卡片位置由桌面决定。Windows 可安装简体中文补充字体，Debian / Ubuntu 可安装 `fonts-noto-cjk`，安装后重启客户端。 |
 
-**添加 Linux 桌面入口**　将可执行文件放入桌面会话的 `PATH`，或把 [lingnan-voice-input.desktop](../apps/desktop/lingnan-voice-input.desktop) 的 `Exec` 改为绝对路径。把桌面文件复制到 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`），保留原文件名。
+## 从源码构建
 
-**更新客户端**　退出常驻程序，更新仓库源码并按上述步骤重新构建，保留自己的配置和模型。
+安装 Rust stable，并按系统准备编译环境。
+
+- **Windows**　在 Visual Studio Build Tools 中勾选「使用 C++ 的桌面开发」，安装对应架构的 MSVC 和 Windows SDK。
+- **Debian / Ubuntu**　执行 `sudo apt install build-essential pkg-config libasound2-dev`。
+- **Fedora**　执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`。
+
+从含 `apps/desktop` 的仓库根目录执行以下命令。
+
+```sh
+cd apps/desktop
+cargo build --release --locked
+cargo run --release --locked -- --self-check
+```
+
+编译产物在 `target/release/` 下。Windows 的文件名为 `lingnan-voice-desktop.exe`，Linux 为 `lingnan-voice-desktop`。
+
+Linux 运行时需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体。
+
+**添加 Linux 桌面入口**　如需从应用菜单启动自行构建的程序，把 [lingnan-voice-input.desktop](../apps/desktop/lingnan-voice-input.desktop) 的 `Exec` 改为可执行文件的绝对路径。把桌面文件复制到 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`），保留原文件名。
