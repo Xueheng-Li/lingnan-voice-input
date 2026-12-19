@@ -2,44 +2,35 @@
 
 Windows / Linux 客户端支持本机识别，也可以连接已有的语音识别服务。把光标放在输入框里，按一下快捷键开始说话，再按一次结束。这个客户端目前不含 Mac 版的会议录音、完整转写历史和 AI 润色。
 
-## 1. 选择识别方式
-
-便携包只含客户端。使用本机识别或自行编译客户端时，请从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载同版本的 **Source code** 并解压。
+## 选择识别方式
 
 - **在本机识别**　按[本地 ASR 服务说明](../services/local-asr/README.md)在另一终端启动服务并保持运行。打开 `http://127.0.0.1:19527/v1/models`，记下 `data` 中的模型名。例如使用 sherpa-onnx 时会看到 `Qwen3-ASR-0.6B-int8`。
 - **连接已有服务**　准备兼容 OpenAI 语音转写接口的 HTTPS 基础地址、模型名和所需的访问令牌。无需安装 Python 或下载模型。局域网内另一台电脑的服务也需使用 HTTPS。
 
-## 2. 获取与校验客户端
+## 从源码构建
 
-客户端面向 x64 和 ARM64。如所选版本在 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 提供便携包，下载对应文件和同版本的 `SHA256SUMS.txt`。没有合适的包或系统不兼容时，可[从源码构建](#从源码构建)。
+客户端支持 x64 和 ARM64。安装 Rust stable，并按系统准备编译环境。
 
-| 系统 | x64 | ARM64 |
-| --- | --- | --- |
-| Windows 11 | `Voice2Text-windows-x86_64.zip` | `Voice2Text-windows-arm64.zip` |
-| Linux | `Voice2Text-linux-x86_64.tar.gz` | `Voice2Text-linux-arm64.tar.gz` |
+- **Windows**　在 Visual Studio Build Tools 中勾选「使用 C++ 的桌面开发」，安装对应架构的 MSVC 和 Windows SDK。
+- **Debian / Ubuntu**　执行 `sudo apt install build-essential pkg-config libasound2-dev`。
+- **Fedora**　执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`。
 
-在下载目录计算 SHA-256。以下以 x64 为例，ARM64 请替换文件名。
-
-**Windows PowerShell**
-
-```powershell
-Get-FileHash .\Voice2Text-windows-x86_64.zip -Algorithm SHA256
-```
-
-**Linux**
+从含 `apps/desktop` 的仓库根目录执行以下命令。
 
 ```sh
-sha256sum Voice2Text-linux-x86_64.tar.gz
+cd apps/desktop
+cargo build --workspace --release --locked
+cargo run --release --locked -- --self-check
 ```
 
-与清单中同名文件的校验值逐位比对，字母大小写均可。确认一致后再解压。使用便携包无需安装 Rust 或 MSVC。若不一致，请停止使用该文件，核对版本和下载来源。
+编译产物在 `target/release/` 下。Windows 的文件名为 `lingnan-voice-desktop.exe`，Linux 为 `lingnan-voice-desktop`。
 
-Linux 需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体。构建环境中的 glibc 版本为 x64 2.35、ARM64 2.39，供判断兼容性时参考。
+Linux 运行时需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体。
 
-## 3. 启动与设置
+## 启动与设置
 
-- **Windows**　双击 `Voice2Text.exe`，右键单击通知区域的麦克风。找不到时先看「显示隐藏的图标」。
-- **Linux**　在解压目录运行 `./lingnan-voice-desktop`。有图形界面、没有托盘和交互终端时，会打开「听写控制」窗口，关闭它会退出程序。
+- **Windows**　双击 `target/release/lingnan-voice-desktop.exe`，右键单击通知区域的麦克风。找不到时先看「显示隐藏的图标」。
+- **Linux**　在 `apps/desktop` 下运行 `./target/release/lingnan-voice-desktop`。有图形界面、没有托盘和交互终端时，会打开「听写控制」窗口，关闭它会退出程序。
 
 如果设置过环境变量 `ASR_API_KEY`，即使访问令牌栏留空，客户端仍会优先使用该变量。更换主服务地址前，请先移除或更新该变量并重启客户端。
 
@@ -47,7 +38,7 @@ Linux 需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和
 
 也可以用 `--settings` 单独打开图形设置。命令行与配置文件详见[客户端说明](../apps/desktop/README.md)。
 
-## 4. 权限与第一次听写
+## 权限与第一次听写
 
 **录音与热词**　允许客户端访问麦克风。录音和启用的热词会发给所选服务。热词默认开启，可在「编辑 ASR 热词库…」中关闭。编辑词条时每行一个，常用的放在前面。
 
@@ -70,25 +61,6 @@ Linux 需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和
 | 剪贴板内容变了 | 检查全文复制开关。Linux 临时粘贴给系统 Firefox 或未能确认写入时，原内容可能无法恢复。 |
 | 看不到托盘、录音浮窗或中文 | 检查桌面是否支持托盘图标。纯 Wayland 环境可能没有录音浮窗，卡片位置由桌面决定。Windows 可安装简体中文补充字体，Debian / Ubuntu 可安装 `fonts-noto-cjk`，安装后重启客户端。 |
 
-**添加 Linux 桌面入口**　将可执行文件放入桌面会话的 `PATH`，或把 [lingnan-voice-input.desktop](../apps/desktop/lingnan-voice-input.desktop) 的 `Exec` 改为绝对路径。把桌面文件复制到 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`），保留原文件名。解压时不会自动安装。
+**添加 Linux 桌面入口**　将可执行文件放入桌面会话的 `PATH`，或把 [lingnan-voice-input.desktop](../apps/desktop/lingnan-voice-input.desktop) 的 `Exec` 改为绝对路径。把桌面文件复制到 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`），保留原文件名。
 
-**更新客户端**　退出常驻程序，校验新版文件后替换，保留自己的配置和模型。
-
-## 从源码构建
-
-安装 Rust stable，并按系统准备编译环境。
-
-- **Windows**　在 Visual Studio Build Tools 中勾选「使用 C++ 的桌面开发」，安装对应架构的 MSVC 和 Windows SDK。
-- **Debian / Ubuntu**　执行 `sudo apt install build-essential pkg-config libasound2-dev`。
-- **Fedora**　执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`。
-
-从含 `apps/desktop` 的仓库根目录执行以下命令。自检通过后，最后一行启动客户端。
-
-```sh
-cd apps/desktop
-cargo build --workspace --release --locked
-cargo run --release --locked -- --self-check
-cargo run --release --locked
-```
-
-编译产物在 `target/release/` 下。Windows 的文件名为 `lingnan-voice-desktop.exe`，Linux 为 `lingnan-voice-desktop`。
+**更新客户端**　退出常驻程序，更新仓库源码并按上述步骤重新构建，保留自己的配置和模型。

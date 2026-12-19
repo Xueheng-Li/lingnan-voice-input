@@ -1,4 +1,4 @@
-# Voice2Text 桌面听写客户端（Windows / Linux）
+# Windows / Linux 客户端
 
 [安装与首次听写](../../docs/windows-and-linux.md) · [本地 ASR 服务](../../services/local-asr/README.md)
 
@@ -10,7 +10,7 @@
 
 ## 运行
 
-以下命令在 Linux 解压目录执行。Windows 便携包使用 `.\Voice2Text.exe`，源码构建默认生成 `lingnan-voice-desktop.exe`。
+[从源码构建](../../docs/windows-and-linux.md#从源码构建)后，在 `apps/desktop/target/release/` 目录执行以下命令。Windows 下请使用 `.\lingnan-voice-desktop.exe`。
 
 ```sh
 ./lingnan-voice-desktop
@@ -44,10 +44,10 @@
 双击程序无需终端。若要在 PowerShell 中使用交互按键并等待程序退出，请运行下列命令。等待离线检查结束时可将 `--terminal` 换成 `--self-check`。
 
 ```powershell
-Start-Process .\Voice2Text.exe -ArgumentList '--terminal' -NoNewWindow -Wait
+Start-Process .\lingnan-voice-desktop.exe -ArgumentList '--terminal' -NoNewWindow -Wait
 ```
 
-在 cmd 中可用 `start /wait "" Voice2Text.exe --terminal`。
+在 cmd 中可用 `start /wait "" lingnan-voice-desktop.exe --terminal`。
 
 ## 控制与取消
 
@@ -131,7 +131,7 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 
 ## 可选的 Silero VAD
 
-便携包不含 ONNX 模型和运行库。未加载 Silero 时按音量切段，标准模式静音 1.8 秒后切段。托盘显示实际方式和时长，子菜单保留首选项，下次听写时重试。
+使用 Silero VAD 需另行准备 ONNX 模型和运行库。未加载 Silero 时按音量切段，标准模式静音 1.8 秒后切段。托盘显示实际方式和时长，子菜单保留首选项，下次听写时重试。
 
 使用 [silero-vad 6.2.3](https://pypi.org/project/silero-vad/6.2.3/) wheel 中的 `silero_vad/data/silero_vad.onnx`（SHA-256 为 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3`）及匹配架构的 ONNX Runtime 1.23。分发模型时附带 [MIT 声明](../../shared/vad/LICENSE-silero-vad.txt)。
 

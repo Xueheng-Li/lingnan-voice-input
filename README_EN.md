@@ -18,6 +18,8 @@ Choose a mode that suits your device. We recommend **local offline MLX recogniti
 
 > Note: Memory and disk figures marked as *estimated* or *recommended* below are based on model size and typical workload headroom rather than benchmarked hard minimums on low-spec hardware.
 
+This repository does not currently ship prebuilt installers. Build the client from source once on your machine using the AI agent prompt below or the manual setup instructions.
+
 ### macOS
 
 | Dimension | Local Offline MLX ASR (Recommended) | Remote ASR Endpoint |
@@ -28,7 +30,7 @@ Choose a mode that suits your device. We recommend **local offline MLX recogniti
 | **Free Disk Space (Runtime)** | **Minimum**: ~4 GB+ (*estimated*, including ~2.3 GB model weights and Python packages)<br>**Recommended**: 10 GB+ (*estimated*, leaving headroom for caches and meeting recordings) | **Minimum**: ~500 MB+ (*estimated*; client app + ~1.2 MB bundled Silero VAD)<br>**Recommended**: 2 GB+ (*estimated*, for local meeting recordings and transcripts) |
 | **Runtime Software** | Python 3.11+ and `mlx-audio[stt]` (~2.3 GB model downloaded on first run) | No Python required; only a reachable OpenAI-compatible ASR endpoint |
 
-- **macOS app** — Build from source once on your Mac. You won’t need Xcode for everyday use. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
+- **macOS app** — You won’t need Xcode for everyday use. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
 - **Mobile Note (Optional)**: The iOS app requires **iOS 17.0+** and the Apple Watch companion requires **watchOS 10.0+**. Because mobile devices do not run local LLM/ASR inference on device, they connect to a LAN Mac running the MLX service or a self-hosted HTTPS ASR server. Deploying to a physical device requires Xcode signing on a Mac (simulator builds also require the matching iOS / watchOS Simulator Runtimes in Xcode).
 
 ### Windows & Linux
@@ -41,7 +43,7 @@ Choose a mode that suits your device. We recommend **local offline MLX recogniti
 | **Free Disk Space (Runtime)** | 15 GB+ | 4 GB+ | 500 MB+ |
 | **Runtime Software** | Python, PyTorch and Transformers (Qwen3-ASR 1.7B) | Python and sherpa-onnx (Qwen3-ASR 0.6B INT8) | OpenAI-compatible HTTPS transcription endpoint. No Python required. |
 
-- **Windows & Linux desktop client** — Supports x64 and ARM64. If your release offers a matching portable package, download it and verify it before extracting it. You can also build from source. See the [installation guide (in Chinese)](docs/windows-and-linux.md). The hardware and storage recommendations are estimates. For local recognition, check that the [local ASR service](services/local-asr/README.md) dependencies support your OS and architecture.
+- **Windows & Linux desktop client** — Supports x64 and ARM64. Install stable Rust and the system build tools listed in the [source build guide (in Chinese)](docs/windows-and-linux.md#从源码构建). The hardware and storage recommendations are estimates. For local recognition, check that the [local ASR service](services/local-asr/README.md) dependencies support your OS and architecture.
 
 ---
 
@@ -60,7 +62,7 @@ Before installing dependencies or changing my system, ask me one concise set of 
    - Option C (Windows / Linux): run Qwen3-ASR 0.6B INT8 on a CPU or Qwen3-ASR-1.7B on a compatible GPU.
 3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
-For Windows or Linux, follow docs/windows-and-linux.md and skip the Apple steps. Verify a matching package against SHA256SUMS.txt from the same release before extracting it. Stop on a checksum mismatch. If no compatible package is available, reuse or obtain the matching source and build the client. For local ASR, follow services/local-asr/README.md. For remote ASR, tell me where audio and hotwords will go and let me enter the token in settings or set ASR_API_KEY.
+For Windows or Linux, skip the Apple steps. Reuse the existing checkout or clone the repository. Follow docs/windows-and-linux.md to install build tools, build the client locally and launch it. For local ASR, follow services/local-asr/README.md. For remote ASR, tell me where audio and hotwords will go and let me enter the token in settings or set ASR_API_KEY.
 
 Report --self-check, --list-devices and service checks separately. Only transcribe a WAV I approve for this service. Explain microphone access, Linux accessibility, both Wayland permissions and the default clipboard behavior. Tell me how to launch, update and try the app. Flag any shortcut or text insertion behavior you could not verify.
 
@@ -209,7 +211,7 @@ Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingn
 
 ### Windows / Linux Desktop Dictation
 
-Follow the [setup guide (in Chinese)](docs/windows-and-linux.md) to download or build the Windows & Linux desktop client. Portable packages include the client only. Start the [local ASR service](services/local-asr/README.md) separately or open **ASR 服务地址设置…** in the tray and enter your HTTPS base URL and model ID. The selected service receives your audio and any enabled hotwords.
+Follow the [setup guide (in Chinese)](docs/windows-and-linux.md) to build the Windows & Linux desktop client from source. Start the [local ASR service](services/local-asr/README.md) separately or open **ASR 服务地址设置…** in the tray and enter your HTTPS base URL and model ID. The selected service receives your audio and any enabled hotwords.
 
 Allow microphone access, place the cursor in a text field and press `Ctrl+Shift+R` to start and stop dictation. Automatic insertion on Linux requires accessibility support (AT-SPI). On Wayland, grant global shortcut and keyboard access separately. Use the shortcut assigned by your desktop.
 
