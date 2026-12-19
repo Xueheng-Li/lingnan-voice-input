@@ -68,8 +68,18 @@ Install and verify Lingnan Voice Input (https://github.com/Xueheng-Li/lingnan-vo
 
 ## ✨ Key Features
 
-- **macOS Menu Bar Dictation (`apps/macos`)**: Hold Left `Option` (0.35s) to speak and release to insert text at the cursor, or cancel anytime with `Esc`. Includes Standard, Realtime, and Hybrid near-realtime provisional typing modes, caret-tracking indicator, floating level capsule, Secure Input / target-switch protection, rule-based local disfluency removal, custom hotword biasing, and dual-stream meeting recording via `ScreenCaptureKit`.
-- **Windows & Linux Dictation (`apps/desktop`)** — Press `Ctrl+Shift+R` to start dictating and press it again to stop. The client tries to insert the text at the cursor. If it can’t confirm insertion, review the dictation card before copying. Edit hotwords or turn on filler and stutter removal from the tray.
+### Desktop Dictation (`apps/macos`, `apps/desktop`)
+
+- **Global hotkeys** — On macOS, hold left `Option` for 0.35 seconds to start and release to stop, or choose another gesture. On Windows and Linux, press `Ctrl+Shift+R` to start and again to stop. You can cancel recording at any time on all three platforms.
+- **Local voice activity detection** — Natural pauses split speech into segments. macOS includes Silero VAD 6.2.3 for CoreML. Windows and Linux use audio levels unless you load a local Silero ONNX model. With Silero, you can adjust the silence threshold in Standard mode.
+- **Three transcription modes** — Choose Standard, Realtime, or Hybrid for near-real-time dictation. In Hybrid mode, macOS can show provisional text at the cursor as you speak. Windows and Linux insert only finalized text.
+- **Menu bar and system tray** — A floating capsule at the bottom of the screen shows recording and transcription status. On macOS, an additional indicator can follow the cursor using Accessibility APIs.
+- **Safe insertion and review** — Password fields and app switches can block insertion. If insertion is uncertain, review and copy the text from the dictation card. All three platforms can automatically copy the full transcript when you finish. Windows and Linux also check for a locked screen and can store remote service tokens in the system credential store.
+- **Local speech cleanup and hotwords** — Local rules from `DisfluencyFilter` remove fillers and repeated syllables. Add names and technical terms in the hotword editor. The client sends them via `prompt` and, when configured, `context`.
+- **Meeting recording and AI summaries (macOS)** — macOS 15+ captures system audio and microphone input together via `ScreenCaptureKit`. macOS 14 automatically mixes the two streams. Export meeting notes or use an optional LLM to polish transcripts and generate structured summaries.
+
+### Mobile Apps, Shared Models, and Local Services
+
 - **iOS, Custom Keyboard & Apple Watch (`apps/ios`)**: 5-tab SwiftUI app (Dictation, Todos, Meetings, Voice Memos, Settings, plus Thought Diary), a system-wide custom voice keyboard extension backed by App Group + Darwin Notification IPC, crash-recoverable meeting recording, and an Apple Watch companion app with chunked `WatchConnectivity` transfer.
 - **Shared CoreML Silero VAD (`shared/vad`)**: Precompiled FLOAT32 CoreML Silero VAD 6.2.3 model and streaming Swift segmentation pipeline shared between macOS and iOS with zero runtime downloads.
 - **Local MLX ASR & Optional Diarization (`services/`)**: FastAPI + `mlx-audio` Qwen3-ASR server (`:19527`) with runaway-decode protection and hotword context injection, plus an optional transcribe-then-align speaker diarization service (`:19528`). The same [local ASR service](services/local-asr/README.md) can run on a CPU or compatible GPU on Windows and Linux.
