@@ -108,9 +108,18 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 
 默认配置路径为 Windows 的 `%APPDATA%\Voice2Text\config.json` 或 Linux 的 `$XDG_CONFIG_HOME/Voice2Text/config.json`（默认 `~/.config/Voice2Text/config.json`）。客户端不读取仓库根目录的 `.env.example`。
 
-若使用默认本机地址，客户端启动时会复用 `127.0.0.1:19527` 上已运行的服务。若服务未运行，客户端会查找已安装的 `services/local-asr` 并在后台静默启动。退出时只清理客户端自行启动的服务进程。
+只有常驻客户端在启动时检查本地识别服务。主地址为 `http://127.0.0.1:19527` 时检查 IPv4 回环，设为 `http://localhost:19527` 时还会检查 IPv6 回环 `[::1]`。端口已有服务时直接复用，未被占用时才尝试在后台启动 `server.py`。退出时只停止客户端自己启动的服务。
 
-客户端会在默认目录查找服务。要指定位置，可在「ASR 服务地址设置…」的「本地 ASR 服务目录（可选）」中填写绝对路径，或设置 `config.json` 的 `localAsrDir` 或环境变量 `LINGNAN_LOCAL_ASR_DIR`。
+要指定位置，请在「ASR 服务地址设置…」的「本地 ASR 服务目录（可选）」填写含有 `server.py` 的可信目录的绝对路径，保存后重启客户端。该设置对应 `config.json` 的 `localAsrDir`。非空的环境变量 `LINGNAN_LOCAL_ASR_DIR` 优先于此设置。Linux 也支持以 `~/` 开头的路径。指定位置无效时会提示错误并停止查找。
+
+两项都留空时，客户端按下表查找用户安装目录。只有从本仓库 `apps/desktop/target/debug` 运行的调试构建才会再尝试同一源码树的 `services/local-asr`。发布版不会在下载目录或其上级目录中搜索脚本。
+
+| 平台 | 用户安装目录 | 日志和任务的默认父目录 |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\LingnanVoiceInput\local-asr` | `%LOCALAPPDATA%\LingnanVoiceInput` |
+| Linux | `$XDG_DATA_HOME/Voice2Text/local-asr`，默认 `~/.local/share/Voice2Text/local-asr` | `$XDG_STATE_HOME/lingnan-voice-input`，默认 `~/.local/state/lingnan-voice-input` |
+
+自动发现会跳过重定向的服务目录和脚本。Linux 还会检查所有者与写权限，若目录或脚本可由组内其他用户写入，请先检查安装位置与权限。启动日志为表中父目录下的 `local-asr.log`，任务默认保存在其 `jobs` 子目录。非空的 `ASR_JOBS_DIR` 可覆盖任务目录。
 
 以下是首次测试远端时关闭热词的示例。请替换地址和模型名，保存为 `client.json` 后再用 `--config client.json` 启动。独立设置窗口可通过 `--settings --config client.json` 新建文件。
 

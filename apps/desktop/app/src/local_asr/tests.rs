@@ -29,23 +29,30 @@ fn only_default_local_http_endpoints() {
 
 #[test]
 fn directory_precedence_and_search_bound() -> io::Result<()> {
-    // Give this test its own environment, without modifying the parallel runner.
+    // Run with isolated variables and CWD, including a valid relative decoy.
     let Some(root) = env::var_os("VOICE2TEXT_ASR_TEST_ROOT").map(PathBuf::from) else {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
-        let result = Command::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "local_asr::tests::directory_precedence_and_search_bound",
-            ])
-            .env("VOICE2TEXT_ASR_TEST_ROOT", root)
-            .env("HOME", root)
-            .env("LOCALAPPDATA", root)
-            .env("XDG_DATA_HOME", root)
-            .env("XDG_STATE_HOME", root)
-            .env("LINGNAN_LOCAL_ASR_DIR", root.join("override"))
-            .status()?;
-        assert!(result.success());
+        for override_dir in [
+            root.join("override"),
+            PathBuf::from("custom"),
+            PathBuf::new(),
+        ] {
+            let result = Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "local_asr::tests::directory_precedence_and_search_bound",
+                ])
+                .current_dir(root)
+                .env("VOICE2TEXT_ASR_TEST_ROOT", root)
+                .env("HOME", root)
+                .env("LOCALAPPDATA", root)
+                .env("XDG_DATA_HOME", root)
+                .env("XDG_STATE_HOME", root)
+                .env("LINGNAN_LOCAL_ASR_DIR", override_dir)
+                .status()?;
+            assert!(result.success());
+        }
         return Ok(());
     };
     #[cfg(windows)]
@@ -53,34 +60,69 @@ fn directory_precedence_and_search_bound() -> io::Result<()> {
     #[cfg(unix)]
     let (data, state) = ("Voice2Text", "lingnan-voice-input");
     assert_eq!(state_dir(), Some(root.join(state)));
-    let bin = root.join("repo/apps/desktop/target/debug/bin");
+    let bin = root.join("Downloads/repo/apps/desktop/target/debug");
     let exe = bin.join("voice");
-    #[cfg(windows)]
-    let configured = root.join("custom");
-    #[cfg(unix)]
-    let configured = PathBuf::from("~/custom");
-    let resolve = || resolve_local_asr_dir(configured.to_str(), Some(&exe));
-    let candidates = [
-        root.join("override"),
-        root.join("custom"),
-        root.join(data).join("local-asr"),
-        bin.join("services/local-asr"),
+    let standard = root.join(data).join("local-asr");
+    let custom = root.join("custom");
+    let override_dir = root.join("override");
+    for dir in [
+        override_dir.clone(),
+        custom.clone(),
+        standard.clone(),
         bin.join("local-asr"),
-        root.join("repo/services/local-asr"),
-    ];
-    for dir in &candidates {
-        fs::create_dir_all(dir)?;
+        bin.join("services/local-asr"),
+        root.join("Downloads/repo/services/local-asr"),
+        root.join("Downloads/services/local-asr"),
+    ] {
+        fs::create_dir_all(&dir)?;
         fs::write(dir.join("server.py"), "")?;
     }
-    // The sixth parent must not be considered.
-    let outside = root.join("services/local-asr");
-    fs::create_dir_all(&outside)?;
-    fs::write(outside.join("server.py"), "")?;
-    for dir in candidates {
-        assert_eq!(resolve().as_ref(), Some(&dir));
-        fs::remove_file(dir.join("server.py"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [root.clone(), root.join(data), standard.clone()] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::set_permissions(
+            standard.join("server.py"),
+            fs::Permissions::from_mode(0o600),
+        )?;
     }
-    assert_eq!(resolve(), None);
+    #[cfg(windows)]
+    let configured = custom.to_str();
+    #[cfg(unix)]
+    let configured = Some("~/custom");
+    let resolve = |config| resolve_local_asr_dir(config, Some(&exe));
+    if let Some(path) = local_asr_override(None) {
+        if path.is_absolute() {
+            assert_eq!(resolve(configured), Some(override_dir.clone()));
+            fs::remove_file(override_dir.join("server.py"))?;
+        }
+        // An invalid override must not fall back to a valid config or install.
+        assert_eq!(resolve(configured), None);
+        return Ok(());
+    }
+    assert_eq!(resolve(configured), Some(custom.clone()));
+    assert_eq!(resolve(Some("custom")), None);
+    fs::remove_file(custom.join("server.py"))?;
+    assert_eq!(resolve(configured), None);
+    assert_eq!(resolve(Some("  ")), Some(standard.clone()));
+    fs::remove_file(standard.join("server.py"))?;
+    assert_eq!(resolve(None), None);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let entry = standard.join("server.py");
+        symlink(bin.join("local-asr/server.py"), &entry)?;
+        assert_eq!(resolve(None), None);
+        fs::remove_file(&entry)?;
+        fs::write(&entry, "")?;
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o666))?;
+        assert_eq!(resolve(None), None);
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&standard, fs::Permissions::from_mode(0o777))?;
+        assert_eq!(resolve(None), None);
+    }
     Ok(())
 }
 
@@ -101,15 +143,33 @@ fn missing_service_directory_leaves_status_untouched() -> io::Result<()> {
 
 #[test]
 fn existing_listener_is_probed_and_left_alone() -> io::Result<()> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    check_existing_listener(TcpListener::bind(("127.0.0.1", 0))?, "127.0.0.1")
+}
+
+#[test]
+fn localhost_reuses_both_address_families() -> io::Result<()> {
+    check_existing_listener(TcpListener::bind(("127.0.0.1", 0))?, "localhost")?;
+    match TcpListener::bind(("::1", 0)) {
+        Ok(listener) => check_existing_listener(listener, "localhost"),
+        Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn check_existing_listener(listener: TcpListener, host: &str) -> io::Result<()> {
     let addr = listener.local_addr()?;
     let (tx, status) = watch::channel(IDLE.to_owned());
     let located = Arc::new(AtomicBool::new(false));
     let flag = located.clone();
-    let service = Service::spawn(format!("http://{addr}"), tx, Duration::ZERO, move || {
-        flag.store(true, Ordering::Relaxed);
-        None
-    })?;
+    let service = Service::spawn(
+        format!("http://{host}:{}", addr.port()),
+        tx,
+        Duration::ZERO,
+        move || {
+            flag.store(true, Ordering::Relaxed);
+            None
+        },
+    )?;
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut stream = loop {

@@ -21,3 +21,6 @@ tokio.workspace = true
 reqwest = {version="0.12",default-features=false,features=["native-tls"]}
 [target.'cfg(not(windows))'.dependencies]
 reqwest = {version="0.12",default-features=false,features=["rustls-tls"]}
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["process"] }

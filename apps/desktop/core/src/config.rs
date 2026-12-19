@@ -93,25 +93,31 @@ impl Default for Config {
     }
 }
 
-/// Search explicit overrides, the per-user install and finally a packaged
-/// or source checkout relative to the binary. Never search the working directory implicitly.
-pub fn resolve_local_asr_dir(configured: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
-    let override_dir = env::var_os("LINGNAN_LOCAL_ASR_DIR")
+/// A non-empty override is authoritative even when it is unusable.
+pub fn local_asr_override(configured: Option<&str>) -> Option<PathBuf> {
+    env::var_os("LINGNAN_LOCAL_ASR_DIR")
         .filter(|s| !s.to_string_lossy().trim().is_empty())
-        .map(PathBuf::from);
-    let configured = configured
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    #[cfg(unix)]
-    let configured = configured.and_then(|path| match path.strip_prefix("~") {
-        Ok(rest) => env::home_dir().map(|home| home.join(rest)),
-        Err(_) => Some(path),
-    });
+        .map(PathBuf::from)
+        .or_else(|| {
+            configured
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+}
+
+pub fn resolve_local_asr_dir(configured: Option<&str>, exe_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = local_asr_override(configured) {
+        #[cfg(unix)]
+        let path = match path.strip_prefix("~") {
+            Ok(rest) => env::home_dir()?.join(rest),
+            Err(_) => path,
+        };
+        return (path.is_absolute() && path.join("server.py").is_file()).then_some(path);
+    }
     #[cfg(windows)]
     let standard = env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
         .map(|root| root.join("LingnanVoiceInput/local-asr"));
     #[cfg(unix)]
     let standard = env::var_os("XDG_DATA_HOME")
@@ -119,25 +125,84 @@ pub fn resolve_local_asr_dir(configured: Option<&str>, exe_path: Option<&Path>) 
         .filter(|p| p.is_absolute())
         .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
         .map(|root| root.join("Voice2Text/local-asr"));
-    let bin = exe_path
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty());
-    [
-        override_dir,
-        configured,
-        standard,
-        bin.map(|p| p.join("services/local-asr")),
-        bin.map(|p| p.join("local-asr")),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        bin.into_iter()
-            .flat_map(|p| p.ancestors().skip(1).take(5))
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.join("services/local-asr")),
-    )
-    .find(|p| p.join("server.py").is_file())
+    standard
+        .filter(|dir| trusted_install(dir))
+        .or_else(|| development_service(exe_path?).filter(|dir| trusted_install(dir)))
+}
+
+// A portable binary in Downloads must never discover adjacent/ancestor scripts.
+// Only debug builds in this checkout's own Cargo output can use its sources.
+fn development_service(exe: &Path) -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        let desktop = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .canonicalize()
+            .ok()?;
+        let root = desktop.parent()?.parent()?;
+        if !desktop.ends_with("apps/desktop")
+            || exe.parent()?.canonicalize().ok()? != desktop.join("target/debug")
+            || std::fs::read(desktop.join("Cargo.toml")).ok()? != include_bytes!("../../Cargo.toml")
+        {
+            return None;
+        }
+        Some(root.join("services/local-asr"))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+fn trusted_install(dir: &Path) -> bool {
+    if !dir.is_absolute() || !dir.join("server.py").is_file() {
+        return false;
+    }
+    // No redirected project tree, entry point or venv directory. Unix venv
+    // interpreters are commonly symlinks to a system or uv-managed Python.
+    #[cfg(windows)]
+    let python = dir.join(".venv/Scripts/python.exe");
+    #[cfg(unix)]
+    let python = dir.join(".venv/bin/python");
+    let server = dir.join("server.py");
+    if !server.ancestors().all(trusted_component) {
+        return false;
+    }
+    for part in python.ancestors().skip(1).take(2) {
+        if part.try_exists().unwrap_or(true) && !trusted_component(part) {
+            return false;
+        }
+    }
+    if !python.try_exists().unwrap_or(true) {
+        return true;
+    }
+    #[cfg(unix)]
+    let Ok(python) = python.canonicalize() else {
+        return false;
+    };
+    python.ancestors().all(trusted_component)
+}
+
+fn trusted_component(path: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = meta.uid() == 0;
+        let sticky_parent = root && meta.is_dir() && meta.mode() & 0o1000 != 0;
+        !meta.is_symlink()
+            && (root || meta.uid() == rustix::process::geteuid().as_raw())
+            && (meta.mode() & 0o022 == 0 || sticky_parent)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
 }
 
 pub fn flatten(raw: &str) -> String {

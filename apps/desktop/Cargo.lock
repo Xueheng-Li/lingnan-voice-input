@@ -2061,6 +2061,7 @@ dependencies = [
  "libloading 0.9.1",
  "ort",
  "reqwest",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",

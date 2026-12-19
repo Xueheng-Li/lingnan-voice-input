@@ -2,7 +2,7 @@
 //! An existing listener never gives us ownership of a process.
 use lingnan_core::{
     asr::Asr,
-    config::{Config, resolve_local_asr_dir},
+    config::{Config, local_asr_override, resolve_local_asr_dir},
 };
 use std::{
     env, fs, io,
@@ -48,9 +48,23 @@ pub fn start(config: &Config, status: watch::Sender<String>) -> Option<Service> 
         return None;
     }
     let configured = config.local_asr_dir.clone();
-    Service::spawn(BASE.into(), status, Duration::from_secs(300), move || {
+    let address = config
+        .asr_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let feedback = status.clone();
+    Service::spawn(address, status, Duration::from_secs(300), move || {
         let exe = env::current_exe().ok();
-        resolve_local_asr_dir(configured.as_deref(), exe.as_deref()).map(|dir| (dir, state_dir()))
+        let dir = resolve_local_asr_dir(configured.as_deref(), exe.as_deref());
+        if dir.is_none() && local_asr_override(configured.as_deref()).is_some() {
+            transition(
+                &feedback,
+                IDLE,
+                "本地 ASR 目录无效，请检查绝对路径和 server.py",
+            );
+        }
+        dir.map(|dir| (dir, state_dir()))
     })
     .ok()
 }
@@ -102,7 +116,8 @@ impl Service {
                 else {
                     return;
                 };
-                let Ok(api) = Asr::new(&url, None) else {
+                let ipv4 = url.replace("://localhost:", "://127.0.0.1:");
+                let Ok(api) = Asr::new(&ipv4, None) else {
                     return;
                 };
                 let probe = |limit| runtime.block_on(api.models_status(limit));
@@ -115,6 +130,14 @@ impl Service {
                 };
                 if !matches!(probe(initial), Err(e) if e.is_connect() && !e.is_timeout()) {
                     return;
+                }
+                if ipv4 != url {
+                    // server.py binds IPv4. A separately managed localhost
+                    // service may instead be listening on IPv6 only.
+                    let Ok(v6) = Asr::new(&url.replace("://localhost:", "://[::1]:"), None) else { return };
+                    if !matches!(runtime.block_on(v6.models_status(initial)), Err(e) if e.is_connect() && !e.is_timeout()) {
+                        return;
+                    }
                 }
                 let Some((dir, state)) = locate() else { return };
                 if rx.try_recv().is_ok() {
@@ -215,11 +238,24 @@ fn launch(dir: &Path, state: &Path, log: &fs::File) -> io::Result<Process> {
         }
     };
     #[cfg(windows)]
-    let candidates = [
-        dir.join(".venv/Scripts/python.exe"),
-        "python".into(),
-        "py".into(),
-    ];
+    let candidates = {
+        // Do not let the Windows executable search choose a python.exe
+        // adjacent to a portable client in Downloads.
+        let path = env::var_os("PATH").unwrap_or_default();
+        let find = |name: &str| {
+            env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(name))
+                .find(|p| p.is_file())
+        };
+        [
+            Some(dir.join(".venv/Scripts/python.exe")),
+            find("python.exe"),
+            find("py.exe"),
+        ]
+        .into_iter()
+        .flatten()
+    };
     #[cfg(unix)]
     let candidates = [dir.join(".venv/bin/python"), "python3".into()];
     for program in candidates {
@@ -230,7 +266,7 @@ fn launch(dir: &Path, state: &Path, log: &fs::File) -> io::Result<Process> {
             // Attach the launcher to its job before it can create grandchildren.
             use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
             command.creation_flags(0x08000000 | CREATE_SUSPENDED); // CREATE_NO_WINDOW
-            if program == Path::new("py") {
+            if program.ends_with("py.exe") {
                 command.arg("-3");
             }
         }
@@ -261,6 +297,8 @@ struct Process(Child, #[cfg(windows)] job::Job);
 
 impl Process {
     fn spawn(command: &mut Command) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        lingnan_platform::linux::kill_on_parent_exit(command);
         #[cfg(windows)]
         let job = job::Job::new()?;
         let process = Self(
@@ -301,14 +339,7 @@ mod job {
         os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::Child,
     };
-    use windows_sys::Win32::{Foundation::HANDLE, Security::SECURITY_ATTRIBUTES};
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateJobObjectW(attrs: *const SECURITY_ATTRIBUTES, name: *const u16) -> HANDLE;
-        fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> i32;
-        fn TerminateJobObject(job: HANDLE, code: u32) -> i32;
-    }
+    use windows_sys::Win32::System::JobObjects::*;
 
     pub struct Job(OwnedHandle);
     impl Job {
@@ -319,7 +350,21 @@ mod job {
                 if handle.is_null() {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(Self(OwnedHandle::from_raw_handle(handle)))
+                let job = Self(OwnedHandle::from_raw_handle(handle));
+                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                // Configure the private, non-inheritable job before spawning
+                // any child. This also covers exit paths that skip Rust Drop.
+                if SetInformationJobObject(
+                    handle,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    size_of_val(&limits) as u32,
+                ) == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(job)
             }
         }
         pub fn assign(&self, child: &Child) -> io::Result<()> {
