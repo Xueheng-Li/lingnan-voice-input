@@ -147,8 +147,12 @@ fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> 
         && target_pipe(transfer.pid, &fd)
         && write_pipe(&fd, text.as_bytes(), &|| valid() && transfer.serving()).is_ok()
     {
-        // Arm before closing the descriptor (the target may wait for EOF).
+        let handoff = transfer.monitor.get().and_then(|monitor| monitor.begin());
         transfer.complete(Reader::Target);
+        drop(fd);
+        if let Some(handoff) = handoff {
+            handoff.finish();
+        }
     }
 }
 

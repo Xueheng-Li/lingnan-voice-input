@@ -12,7 +12,7 @@ use tokio::{runtime::Handle, time::timeout};
 use zbus::{
     Connection, MatchRule, MessageStream, Proxy,
     connection::Builder,
-    message::Type,
+    message::{Sequence, Type},
     zvariant::{OwnedObjectPath, OwnedValue},
 };
 
@@ -182,11 +182,94 @@ pub(super) fn snapshot() -> Result<(usize, u32), Reason> {
     Ok((generation, pid))
 }
 
-// A scoped signal match avoids reading unrelated applications' text.
-pub(super) struct Receipt(mpsc::Receiver<()>);
+// A PID identifies the application, not the purpose of a conversion.
+// Bracket the first handoff (pipe EOF or SelectionNotify) with replies from the
+// same widget on the same bus connection as TextChanged. A completed prefetch
+// cannot lend its identity to an independent edit on a later event-loop turn.
+#[derive(Default)]
+struct Evidence<S> {
+    reads: u8,
+    handoff: Option<(S, S)>,
+    previous: Option<S>,
+    last: Option<S>,
+}
+
+impl<S: Ord + Copy> Evidence<S> {
+    fn first_read(&mut self) -> bool {
+        // A second conversion makes the first one a possible prefetch.
+        self.reads = self.reads.saturating_add(1);
+        self.reads == 1
+    }
+    fn insert(&mut self, at: S) {
+        self.previous = self.last.replace(at);
+    }
+    fn confirmed(&self) -> bool {
+        // TextChanged is ordered on a single stream. An independent edit
+        // before the first read is harmless, but two matches after it aren't.
+        matches!((self.reads, self.handoff, self.last), (1, Some((start, end)), Some(at))
+            if start < at && at < end && self.previous.is_none_or(|prev| prev < start))
+    }
+}
+
+pub(super) struct Monitor {
+    connection: Connection,
+    node: Node,
+    evidence: Mutex<Evidence<Sequence>>,
+}
+impl Monitor {
+    fn marker(&self) -> Option<Sequence> {
+        let c = self.connection.clone();
+        let n = self.node.clone();
+        query(async move {
+            let reply = access(&c, &n, "GetState").await?;
+            let flags: Vec<u32> = reply.body().deserialize()?;
+            ensure!(
+                flags.first().is_some_and(|f| f & FOCUSED != 0),
+                "焦点已变化"
+            );
+            Ok(reply.recv_position())
+        })
+        .ok()
+    }
+    pub fn begin(&self) -> Option<Handoff<'_>> {
+        if !self.evidence.lock().unwrap().first_read() {
+            return None;
+        }
+        Some(Handoff(self, self.marker()?))
+    }
+}
+pub(super) struct Handoff<'a>(&'a Monitor, Sequence);
+impl Handoff<'_> {
+    pub fn finish(self) {
+        if let Some(end) = self.0.marker() {
+            self.0.evidence.lock().unwrap().handoff = Some((self.1, end));
+        }
+    }
+}
+
+pub(super) struct Receipt {
+    generation: usize,
+    transfer: Transfer,
+    listener: tokio::task::JoinHandle<()>,
+}
+impl Drop for Receipt {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}
 impl Receipt {
     pub fn confirmed(&self) -> bool {
-        self.0.recv_timeout(Duration::from_millis(1100)).is_ok()
+        // An immediate independent edit inside a prefetch callback can
+        // look exactly like paste. Keep the draft available for the entire
+        // original read window, even when the first match looks convincing.
+        std::thread::sleep(self.transfer.remaining());
+        !self.listener.is_finished()
+            && CURRENT.lock().unwrap().generation == self.generation
+            && self
+                .transfer
+                .monitor
+                .get()
+                .is_some_and(|m| m.evidence.lock().unwrap().confirmed())
     }
 }
 fn inserted(message: &zbus::Message, expected: &str) -> bool {
@@ -224,22 +307,35 @@ pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<R
             .member("TextChanged")?
             .build();
         let mut events = MessageStream::for_match_rule(rule, &c, Some(16)).await?;
-        let (tx, rx) = mpsc::channel();
-        tokio::spawn(async move {
-            let _ = timeout(Duration::from_secs(4), async {
-                while let Some(Ok(event)) = events.next().await {
-                    if CURRENT.lock().unwrap().generation != generation {
-                        break;
-                    }
-                    if transfer.target_read() && inserted(&event, &expected) {
-                        let _ = tx.send(());
-                        break;
-                    }
-                }
+        transfer
+            .monitor
+            .set(Monitor {
+                connection: c,
+                node,
+                evidence: Mutex::default(),
             })
-            .await;
+            .map_err(|_| anyhow::anyhow!("重复监听"))?;
+        let monitor = transfer.monitor.clone();
+        let listener = tokio::spawn(async move {
+            let monitor = monitor.get().unwrap();
+            while let Some(Ok(event)) = events.next().await {
+                if CURRENT.lock().unwrap().generation != generation {
+                    break;
+                }
+                if inserted(&event, &expected) {
+                    monitor
+                        .evidence
+                        .lock()
+                        .unwrap()
+                        .insert(event.recv_position());
+                }
+            }
         });
-        Ok(Receipt(rx))
+        Ok(Receipt {
+            generation,
+            transfer,
+            listener,
+        })
     })
 }
 
@@ -387,6 +483,32 @@ pub(super) fn start() {
         });
     });
 }
+#[test]
+fn prefetch_cannot_authorize_a_later_matching_edit() {
+    let mut peek = Evidence::default();
+    assert!(peek.first_read());
+    peek.handoff = Some((10, 20));
+    peek.insert(30);
+    assert!(!peek.confirmed());
+
+    let mut paste = Evidence::default();
+    paste.insert(5); // Independent key before the conversion.
+    assert!(paste.first_read());
+    paste.insert(15);
+    assert!(!paste.confirmed()); // Still waiting for the widget's reply.
+    paste.handoff = Some((10, 20));
+    assert!(paste.confirmed());
+    paste.insert(30); // A second insertion, e.g. from cached clipboard data.
+    assert!(!paste.confirmed());
+
+    let mut repeated = Evidence::default();
+    assert!(repeated.first_read());
+    repeated.handoff = Some((10, 20));
+    repeated.insert(15);
+    assert!(!repeated.first_read());
+    assert!(!repeated.confirmed());
+}
+
 #[test]
 fn privacy_requires_positive_fresh_evidence() {
     let mut f = Focus::default();

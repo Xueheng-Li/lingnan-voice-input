@@ -35,6 +35,7 @@ struct Conversion {
 #[derive(Clone)]
 pub(super) struct Transfer {
     pub pid: u32,
+    pub monitor: Arc<std::sync::OnceLock<focus::Monitor>>,
     started: Arc<std::sync::OnceLock<Instant>>,
     conversion: Arc<Conversion>,
 }
@@ -42,6 +43,7 @@ impl Transfer {
     pub fn new(pid: u32) -> Self {
         Self {
             pid,
+            monitor: Arc::default(),
             started: Arc::default(),
             conversion: Arc::default(),
         }
@@ -53,10 +55,13 @@ impl Transfer {
     pub fn started(&self) -> bool {
         self.started.get().is_some()
     }
-    pub fn serving(&self) -> bool {
+    pub fn remaining(&self) -> Duration {
         self.started
             .get()
-            .is_some_and(|t| t.elapsed() < READ_WINDOW)
+            .map_or(Duration::ZERO, |t| READ_WINDOW.saturating_sub(t.elapsed()))
+    }
+    pub fn serving(&self) -> bool {
+        !self.remaining().is_zero()
     }
     pub fn complete(&self, reader: Reader) {
         self.conversion.reader.lock().unwrap().get_or_insert(reader);
@@ -66,7 +71,7 @@ impl Transfer {
         *self.conversion.reader.lock().unwrap() == Some(Reader::Target)
     }
     fn wait_for_reader(&self) -> Option<Reader> {
-        let left = READ_WINDOW.saturating_sub(self.started.get()?.elapsed());
+        let left = self.remaining();
         let state = self.conversion.reader.lock().unwrap();
         let (reader, _) = self
             .conversion
@@ -122,7 +127,7 @@ fn delivery(
     portal: bool,
 ) -> Result<(), Reason> {
     result?;
-    // AT-SPI accepts only a matching event after a direct conversion.
+    // AT-SPI requires an unambiguous insertion during a direct handoff.
     // No event interface is required for a bounded Wayland paste attempt.
     let receipt = confirmed() && transfer.target_read();
     if !portal {
@@ -519,6 +524,7 @@ impl Selection {
         } else {
             r.property
         };
+        let mut handoff = None;
         let string = Atom::from(AtomEnum::STRING);
         let formats = [a.UTF8_STRING, a.UTF8, a.PLAIN, a.TEXT, string, a.HINT];
         if r.target == a.TARGETS {
@@ -547,7 +553,9 @@ impl Selection {
                         offer.text.as_bytes(),
                     )?
                     .check()?;
-                // Only arm after the server placed the bytes on the requestor.
+                if reader == Reader::Target {
+                    handoff = offer.transfer.monitor.get().and_then(focus::Monitor::begin);
+                }
                 offer.transfer.complete(reader);
             } else {
                 p = 0;
@@ -582,6 +590,9 @@ impl Selection {
             },
         )?;
         self.c.flush()?;
+        if let Some(handoff) = handoff {
+            handoff.finish();
+        }
         Ok(())
     }
 }

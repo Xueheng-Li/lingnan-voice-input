@@ -217,7 +217,7 @@ fn portal_password_delayed_paste_and_recovery() -> Result<()> {
             r#"
 import sys,gi
 gi.require_version("Gtk","3.0")
-from gi.repository import Gtk,GLib
+from gi.repository import Gtk,Gdk,GLib
 win=Gtk.Window()
 box=Gtk.Box()
 secret=Gtk.Entry(visibility=False)
@@ -237,6 +237,11 @@ def paste():
 def typed():
     normal.set_text("NEW")
     normal.set_position(-1)
+def peek(immediate):
+    val=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text()
+    print("prefetched" if val=="NEW" else "error")
+    if immediate:
+        typed()
 def command(*args):
     cmd=sys.stdin.readline().strip()
     if not cmd:
@@ -247,15 +252,14 @@ def command(*args):
         normal.grab_focus()
         return True
     normal.set_text("")
-    if cmd=="unread":
-        GLib.timeout_add(1300,paste)
-    else:
-        if cmd=="same":
-            GLib.timeout_add(100,typed)
-        GLib.timeout_add(10 if cmd=="fast" else 500,paste)
+    if cmd in ("peek","overlap","inline","expired"):
+        GLib.timeout_add(20,peek,cmd=="inline")
+    if cmd in ("same","overlap","expired"):
+        GLib.timeout_add(100,typed)
+    GLib.timeout_add(1300 if cmd in ("unread","expired") else 10 if cmd=="fast" else 500,paste)
     return True
 GLib.timeout_add(800,ready)
-GLib.timeout_add(45000,Gtk.main_quit)
+GLib.timeout_add(60000,Gtk.main_quit)
 GLib.io_add_watch(sys.stdin,GLib.IO_IN,command)
 Gtk.main()
 "#,
@@ -275,13 +279,21 @@ Gtk.main()
     lock_and_unlock()?;
     let mut clip = arboard::Clipboard::new()?;
     for i in 0..5 {
-        for mode in ["slow", "observer", "same", "unread", "fast"] {
+        for mode in [
+            "slow", "observer", "same", "peek", "overlap", "inline", "expired", "unread", "fast",
+        ] {
+            // Exercise the two extra boundary cases once, keeping the full
+            // five-round replay within the isolated display's 60 s timeout.
+            if i != 0 && matches!(mode, "inline" | "expired") {
+                continue;
+            }
             let target = focus::portal_snapshot().unwrap();
             assert_eq!(focus::snapshot(), Ok(target));
             clip.set_text("OLD")?;
             std::thread::sleep(Duration::from_millis(120));
             let transfer = clipboard::Transfer::new(target.1);
             let receipt = focus::arm(target.0, "NEW", transfer.clone()).unwrap();
+            let start = Instant::now();
             let result = clipboard::transaction(
                 &transfer,
                 "NEW",
@@ -304,9 +316,26 @@ Gtk.main()
                 },
             );
             assert!(transfer.started(), "GTK {i} {mode} rejected {result:?}");
+            let elapsed = start.elapsed();
+            let prefetched = matches!(mode, "peek" | "overlap" | "inline" | "expired");
+            if prefetched {
+                assert_eq!(lines.next().unwrap()?, "prefetched");
+            }
             let got = lines.next().unwrap()?;
-            eprintln!("GTK {i} {mode} {result:?} received={got}");
-            if mode == "unread" {
+            eprintln!("GTK {i} {mode} {result:?} received={got} elapsed={elapsed:?}");
+            if prefetched {
+                assert!(elapsed >= Duration::from_millis(500));
+                assert_eq!(
+                    got,
+                    if matches!(mode, "overlap" | "inline") {
+                        "NEWNEW"
+                    } else {
+                        "NEW"
+                    }
+                );
+                assert_eq!(result, Err(Reason::Unverified));
+                assert!(!clip.get_text().is_ok_and(|s| s == "OLD" || s == "NEW"));
+            } else if mode == "unread" {
                 assert_eq!(got, "empty");
                 assert_eq!(result, Err(Reason::Partial));
                 assert!(!clip.get_text().is_ok_and(|s| s == "OLD" || s == "NEW"));
