@@ -574,6 +574,8 @@ async fn run(args: Args) -> Result<()> {
                     tokio::select! {r=run=>r,_=tokio::signal::ctrl_c()=>{fence.cancel(id);break}};
                 fence.commit(id);
                 tray.send_modify(|s| {
+                    // A temporary switch to standard mode applies to this session only.
+                    s.mode = config.transcription_mode;
                     s.input = None;
                     s.icon = Default::default();
                     s.backup = None;

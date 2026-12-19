@@ -18,6 +18,7 @@ use icon::Icon;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Change {
+    Mode(Mode),
     Engine(Engine),
     Silence(u16),
     Clean(bool),
@@ -27,6 +28,7 @@ pub enum Change {
 impl Change {
     pub fn apply(self, c: &mut Config) {
         match self {
+            Self::Mode(v) => c.transcription_mode = v,
             Self::Engine(v) => c.segmentation_engine = v,
             Self::Silence(ms) => c.vad_silence_seconds = f64::from(ms) / 1000.,
             Self::Clean(v) => c.remove_disfluencies = v,
@@ -115,6 +117,14 @@ fn seconds(ms: u16) -> String {
     format!("{:.1} 秒", f64::from(ms) / 1000.)
 }
 
+fn mode_name(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Standard => "标准",
+        Mode::Realtime => "实时",
+        Mode::Hybrid => "混合近实时",
+    }
+}
+
 impl State {
     pub(crate) fn menu(
         &self,
@@ -195,6 +205,27 @@ impl State {
             Mode::Realtime => REALTIME_MS,
             Mode::Hybrid => HYBRID_MS,
         };
+        let mut modes = vec![];
+        for mode in [Mode::Standard, Mode::Realtime, Mode::Hybrid] {
+            let selected = self.mode == mode;
+            modes.push(check(
+                mode_name(mode),
+                Configure(Change::Mode(mode)),
+                selected,
+                !active,
+            ));
+            if selected {
+                let hint = match mode {
+                    Mode::Standard => format!("停顿 {} 后整段转写。", seconds(pause)),
+                    Mode::Realtime => format!("停顿 {} 或说满约 3 秒时分段转写。", seconds(pause)),
+                    Mode::Hybrid => {
+                        format!("停顿 {} 或说满约 9 秒时切段，只插入定稿。", seconds(pause))
+                    }
+                };
+                modes.push(Info(format!("   {hint}")));
+            }
+        }
+        rows.push(group(format!("转写模式：{}", mode_name(self.mode)), modes));
         let mut engines = vec![];
         if fallback {
             engines.extend([
@@ -244,7 +275,7 @@ impl State {
                 if fallback {
                     "勾选时长仅在标准模式使用 Silero VAD 时生效。"
                 } else if silero {
-                    "标准模式下说完后静音多久切成一段；实时、混合模式沿用各自的时长。"
+                    "此设置仅用于标准模式。实时和混合近实时各有固定的静音时长。"
                 } else {
                     "仅在切段方式为 Silero VAD 时可用。"
                 }
@@ -368,6 +399,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "去除语气词和口吃",
+                "标准",
                 "Silero VAD",
                 "0.8 秒",
                 "结束后复制全文到剪贴板",
@@ -383,6 +415,52 @@ mod tests {
                 .any(|r| matches!(r, ("最近未插入的文字（2）", None, true, Event::Review)))
         );
     }
+    #[test]
+    fn transcription_mode_is_single_select_and_locked_during_dictation() {
+        let mut config = Config::default();
+        let mut state = State::new(&config, None);
+        let choices = [
+            (Mode::Standard, "标准", "0.8 秒"),
+            (Mode::Realtime, "实时", "0.6 秒"),
+            (Mode::Hybrid, "混合近实时", "1.5 秒"),
+        ];
+        for (mode, name, pause) in choices {
+            Change::Mode(mode).apply(&mut config);
+            state.refresh(&config);
+            for active in [false, true] {
+                let menu = state.menu("", None, active, false);
+                let suffix = if active {
+                    "（当前会话不可切换）"
+                } else {
+                    ""
+                };
+                let title = format!("转写模式：{name}{suffix}");
+                let rows = menu
+                    .iter()
+                    .find_map(|row| match row {
+                        Row::Sub(label, rows) if label == &title => Some(rows),
+                        _ => None,
+                    })
+                    .unwrap();
+                let options = actions(rows);
+                assert_eq!(options.len(), choices.len());
+                for ((label, checked, enabled, event), (expected, text, _)) in
+                    options.into_iter().zip(choices)
+                {
+                    assert_eq!(
+                        (label, checked, enabled),
+                        (text, Some(mode == expected), !active)
+                    );
+                    assert!(matches!(event, Event::Configure(Change::Mode(m)) if m == expected));
+                }
+                assert!(
+                    rows.iter()
+                        .any(|row| matches!(row, Row::Info(hint) if hint.contains(pause)))
+                );
+            }
+        }
+    }
+
     #[test]
     fn unavailable_controls_keep_explicit_copy_and_report_actual_keys() {
         let mut s = State::new(&Config::default(), None);

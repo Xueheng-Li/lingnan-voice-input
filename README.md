@@ -57,8 +57,8 @@ Mac 版默认以本机 Apple Silicon 离线推理为主，同时兼容任意 Ope
 macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
 1. 克隆仓库到合适目录（例如 ~/lingnan-voice-input），并检查系统版本、Xcode 命令行工具与 xcodegen。
 2. 如我选择了本地 MLX ASR 服务：
-   - 在 services/local-asr/ 创建或复用 Python 3.11+ 虚拟环境 .venv，安装 requirements.txt；
-   - 在此目录运行 PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh 启动服务，等待模型加载完成并实测 curl http://127.0.0.1:19527/v1/models 返回 HTTP 200；
+   - 准备 Python 3.11+ 环境，在 services/local-asr/ 安装 requirements.txt 与 "mlx-audio[stt]"；
+   - 运行 ./start.sh 拉起服务，等待模型加载完成并实测 curl http://127.0.0.1:19527/v1/models 返回 HTTP 200；
    - 记下实际使用的 Python 路径与服务目录，写入 ~/.config/lingnan-voice-input/env 或在启动说明中配置好 LINGNAN_ASR_PYTHON 与 LINGNAN_ASR_DIR。
 3. 如我提供了自定义 ASR 地址、Bearer Token 或 LLM 配置：
    - 依据根目录 .env.example 生成 ~/.config/lingnan-voice-input/env（绝不把真实密钥提交到 Git），并用 defaults 或启动提示引导填入 ASR 地址与令牌。
@@ -70,7 +70,7 @@ macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖�
    - 默认在可用 iOS 模拟器上完成构建验证；若我要求真机安装，先帮我把 com.example.lingnanvoice 占位符替换为我指定的反向域名并提醒我在 Xcode 中选择我的 Apple Developer Team。
 6. 最终自动验收（逐项实测并把结果汇报给我）：
    - 验证 ASR 服务 /v1/models 接口返回 HTTP 200 与有效模型名；
-   - 在 services/local-asr 的虚拟环境中安装 requirements-test.txt，再运行 python -m pytest tests/ -v -m "not slow"；
+   - 在 services/local-asr 中安装 requirements-test.txt 所列的测试依赖，再运行 python -m pytest tests/ -v -m "not slow"；
    - 确认 macOS 应用（及所选 iOS 目标）编译退出码为 0 且二进制产物存在；
    - 若已安装到 /Applications/Voice2Text.app，帮我启动应用并列出需要手动授予的系统权限（系统设置 > 隐私与安全 > 辅助功能 / 麦克风，录制系统声音时还需屏幕录制）。
 ```
@@ -206,7 +206,7 @@ Windows 和 Linux 用户请参阅[桌面听写指南](docs/windows-and-linux.md)
 ### 前置要求
 
 - **macOS 客户端**：macOS 14.0+、Xcode 16+、[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
-- **本地 MLX ASR 服务**：Apple Silicon Mac（M1 及以上，建议 16 GB 以上内存）、Python 3.11+ 和 uv
+- **本地 MLX ASR 服务**：Apple Silicon Mac（M1 及以上，建议 16 GB 以上内存）、Python 3.11+
 - **iOS / watchOS 客户端**：iOS 17.0+ / watchOS 10.0+、Xcode 16+
 
 ### 第一步：启动本地 Qwen3-ASR 服务
@@ -217,13 +217,14 @@ Windows 和 Linux 用户请参阅[桌面听写指南](docs/windows-and-linux.md)
 git clone https://github.com/Xueheng-Li/lingnan-voice-input.git
 cd lingnan-voice-input/services/local-asr
 
-test -d .venv || uv venv --python 3.13
-uv pip install -r requirements.txt
+pip install -r requirements.txt
+pip install "mlx-audio[stt]"
 
 # 首次运行会自动下载 mlx-community/Qwen3-ASR-1.7B-8bit（约 2.3 GB）
-PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh
+# 如在国内网络环境下访问 HuggingFace 较慢，可先执行：export HF_ENDPOINT=https://hf-mirror.com
+./start.sh
 
-# 等待模型加载完成后，验证服务已就绪
+# 验证服务已就绪
 curl http://127.0.0.1:19527/v1/models
 ```
 
@@ -299,9 +300,8 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 # 本地 ASR 服务离线测试（无需 GPU 或模型权重）
 (
   cd services/local-asr
-  test -d .venv || uv venv --python 3.13
-  uv pip install -r requirements-test.txt
-  uv run --no-project --offline python -m pytest tests/ -v -m "not slow"
+  python -m pip install -r requirements-test.txt
+  python -m pytest tests/ -v -m "not slow"
 )
 
 # 说话人识别服务单元测试

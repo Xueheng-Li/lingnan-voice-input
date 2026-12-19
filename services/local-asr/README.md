@@ -17,11 +17,7 @@
 
 ## 启动前准备
 
-以下命令均在源码的 `services/local-asr` 目录执行。安装 uv 后，在此目录创建一次虚拟环境。已有可用的 `.venv` 时直接复用。Windows 推荐 Python 3.13。请先确认系统和架构有相应的原生依赖，尤其是 ARM64 上的 PyTorch、sherpa-onnx 和 CTranslate2。
-
-```sh
-uv venv --python 3.13
-```
+以下命令均在源码的 `services/local-asr` 目录执行。
 
 服务启动时会准备异步任务目录。任务中可能包含录音、热词和转写。建议在启动服务的终端中指定仓库外的私有目录，避开同步盘和共享目录。已有目录请先检查权限。
 
@@ -41,19 +37,39 @@ $env:ASR_JOBS_DIR = Join-Path $env:LOCALAPPDATA 'LingnanVoiceInput\jobs'
 
 ### 1. Apple Silicon Mac 上使用 MLX
 
-需要 Apple Silicon Mac（M1 及以上，建议 16 GB 以上统一内存）和 Python 3.11+。在后台启动服务，默认监听 `127.0.0.1:19527`。
+需要 Apple Silicon Mac（M1 及以上，建议 16 GB 以上统一内存）和 Python 3.11+。
 
 ```bash
-uv pip install -r requirements.txt
-ASR_BACKEND=mlx PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh
+pip install -r requirements.txt
+pip install "mlx-audio[stt]"
 ```
 
-可在 `server.log` 查看模型加载进度，用 `./stop.sh` 停止服务。若希望在前台查看日志，也可直接执行 `uv run --no-project python server.py --backend mlx`。
-
-同一局域网的 iPhone 需要访问这台 Mac 时，可在可信网络中改用下列启动命令。Windows 与 Linux 客户端连接另一台电脑时需使用 HTTPS。
+使用脚本在后台启动服务，默认监听 `127.0.0.1:19527`。可在 `server.log` 查看模型加载进度，用 `./stop.sh` 停止服务。
 
 ```bash
-LOCAL_ASR_HOST=0.0.0.0 ASR_BACKEND=mlx PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh
+./start.sh
+```
+
+也可以在前台运行，便于直接查看日志。
+
+```bash
+uvicorn server:app --host 127.0.0.1 --port 19527
+```
+
+若需要从同一局域网下的 iPhone 访问此服务，启动时设置 `LOCAL_ASR_HOST=0.0.0.0`。请仅在可信网络中使用。
+
+```bash
+LOCAL_ASR_HOST=0.0.0.0 ./start.sh
+```
+
+Windows 与 Linux 客户端连接另一台电脑时需使用 HTTPS。
+
+### Windows 与 Linux 的 Python 环境
+
+以下三种方案使用 uv。在 `services/local-asr` 中创建一次虚拟环境，已有可用的 `.venv` 时直接复用。Windows 推荐 Python 3.13。请先确认系统和架构有相应的原生依赖，尤其是 ARM64 上的 PyTorch、sherpa-onnx 和 CTranslate2。
+
+```sh
+uv venv --python 3.13
 ```
 
 ### 2. 在 CPU 上使用 sherpa-onnx
@@ -141,7 +157,14 @@ curl http://127.0.0.1:19527/health
 
 ## 离线测试
 
-在本目录的虚拟环境中安装测试依赖。测试无需 GPU 或真实模型权重。
+在本目录安装测试依赖。测试无需 GPU 或真实模型权重。
+
+```sh
+python -m pip install -r requirements-test.txt
+python -m pytest tests/ -v -m "not slow"
+```
+
+使用 uv 的环境可改用以下命令。
 
 ```sh
 uv pip install -r requirements-test.txt

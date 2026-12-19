@@ -6,15 +6,17 @@ Voice2Text 在 Windows 11 和 Linux 上提供桌面听写。把光标放在输�
 
 1. Choose a transcription service. Start the [local ASR server](../services/local-asr/README.md) separately or use an existing HTTPS endpoint. Portable packages include the client only.
 2. If [Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) has a matching package, compare its SHA-256 with the same release’s `SHA256SUMS.txt` before extracting. Otherwise [build from source](#从源码构建). Open `Voice2Text.exe` on Windows or run `./lingnan-voice-desktop` on Linux.
-3. Open **ASR 服务地址设置…** (service settings) from the tray. Enter the base URL and expand **听写** (dictation) to set **模型名** (model ID). Your service receives audio and enabled hotwords. To turn hotwords off, open **编辑 ASR 热词库…**.
+3. Open **ASR 服务地址设置…** (service settings) from the tray. If you set `ASR_API_KEY`, it takes precedence even with a blank token field. Remove or update it and restart the client before switching services. Enter the base URL and expand **听写** (dictation) to set **模型名** (model ID). Your service receives audio and enabled hotwords. To turn hotwords off, open **编辑 ASR 热词库…**.
 4. Allow microphone access. Linux needs AT-SPI for insertion. On Wayland, confirm your system shortcut and choose **授权自动上屏** to grant keyboard access separately. Full-text copying is on by default. Linux may also replace the clipboard during insertion.
 5. Press `Ctrl+Shift+R` (or the assigned shortcut) to start and stop. If a card appears, check the text field first. Some words may already be there.
 
+For a source build or local ASR, download **Source code** from the same release. Run the client build steps from the extracted repository root (the first command is `cd apps/desktop`) and the local server commands from `services/local-asr`.
+
 ## 1. 选择识别方式
 
-便携包只含客户端。两种方式选一种即可。
+便携包只含客户端。使用本机识别或自行编译客户端时，请从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载同版本的 **Source code** 并解压。
 
-- **在本机识别**　获取同版本源码，按[本地 ASR 服务说明](../services/local-asr/README.md)在另一终端启动服务并保持运行。打开 `http://127.0.0.1:19527/v1/models`，记下 `data` 中的模型名。例如使用 sherpa-onnx 时会看到 `Qwen3-ASR-0.6B-int8`。
+- **在本机识别**　按[本地 ASR 服务说明](../services/local-asr/README.md)在另一终端启动服务并保持运行。打开 `http://127.0.0.1:19527/v1/models`，记下 `data` 中的模型名。例如使用 sherpa-onnx 时会看到 `Qwen3-ASR-0.6B-int8`。
 - **连接已有服务**　准备兼容 OpenAI 语音转写接口的 HTTPS 基础地址、模型名和所需的访问令牌。无需安装 Python 或下载模型。局域网内另一台电脑的服务也需使用 HTTPS。
 
 ## 2. 获取与校验客户端
@@ -49,7 +51,9 @@ Linux 需要 ALSA、X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和
 - **Windows**　双击 `Voice2Text.exe`，右键单击通知区域的麦克风。找不到时先看「显示隐藏的图标」。
 - **Linux**　在解压目录运行 `./lingnan-voice-desktop`。有图形界面、没有托盘和交互终端时，会打开「听写控制」窗口，关闭它会退出程序。
 
-打开「ASR 服务地址设置…」。本机默认地址是 `http://127.0.0.1:19527`。远端请填基础地址，客户端会自动拼接接口路径。展开「听写」，在「模型名」中填写服务提供的名称，点「保存」。如需令牌，可在同一窗口填写并保存到系统凭据库。设置过 `ASR_API_KEY` 时，环境变量优先，更换地址后请核对令牌并重启。
+如果设置过环境变量 `ASR_API_KEY`，即使访问令牌栏留空，客户端仍会优先使用该变量。更换主服务地址前，请先移除或更新该变量并重启客户端。
+
+打开「ASR 服务地址设置…」。本机默认地址是 `http://127.0.0.1:19527`。远端请填基础地址，客户端会自动拼接接口路径。展开「听写」，在「模型名」中填写服务提供的名称，点「保存」。如需令牌，可在同一窗口填写并保存到系统凭据库。
 
 也可以用 `--settings` 单独打开图形设置。命令行与配置文件详见[客户端说明](../apps/desktop/README.md)。
 

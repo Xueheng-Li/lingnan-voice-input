@@ -57,6 +57,18 @@ Wayland 使用系统授权的切换键，已有绑定请在系统设置中修改
 
 在交互终端中，空格切换听写，`Esc` 取消，`q` 退出。支持按下和释放事件的 Linux 增强终端还可双击 F8 开始、单击停止，或按住 F9 说话、松开结束。短按 F9 可锁定录音，再按一次结束。
 
+## 转写模式
+
+在托盘的「转写模式」中选择分段节奏。默认使用「标准」。从启动麦克风到本次听写结束，模式暂时锁定。
+
+| 模式 | 何时分段转写 |
+| --- | --- |
+| 标准 | 说完后按「静音时长」切段。能量法固定为 1.8 秒 |
+| 实时 | 停顿 0.6 秒或累计说话约 3 秒 |
+| 混合近实时 | 停顿 1.5 秒或累计说话约 9 秒 |
+
+Windows 与 Linux 客户端只插入各段定稿。混合近实时模式不会在输入框中显示或回改临时文字。
+
 ## 卡片与复制
 
 Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇总显示。部分内容可能已经写入，请等文字显示完整后再核对。「全部复制」包含卡片内各段全文。鼠标悬停可暂停 20 秒倒计时。托盘「最近未插入的文字」在内存中保留最近 20 条，退出后清空。
@@ -86,7 +98,7 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 | --- | --- | --- |
 | `hotkey` / `terminalGestures` | `R` / `true` | 组合键末尾字母、Linux 增强终端手势 |
 | `preferredInputDeviceUID` | `null` | 默认设备，或指定 `--list-devices` 左列的标识 |
-| `transcriptionMode` | `standard` | `realtime` 和 `hybrid` 调整切段时序 |
+| `transcriptionMode` | `standard` | [转写模式](#转写模式)可选标准、实时（`realtime`）、混合近实时（`hybrid`） |
 | `segmentationEngine` / `vadSilenceSeconds` | `silero` / `0.8` | 也可选 `energy`。标准模式 Silero 静音时长可选 0.6、0.8、1.2 秒 |
 | `hotwordEnabled` / `hotwordRawText` | `true` / 内置词库 | 发送热词、词库内容。空字符串表示清空 |
 | `removeDisfluencies` | `true` | 去除语气词和口吃 |
@@ -103,7 +115,11 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 
 ## 服务与凭据
 
-`--endpoint` 覆盖主地址。仅 `localhost`、`127.0.0.1` 和 `[::1]` 可以使用 HTTP，其他地址需使用 HTTPS。客户端不跟随重定向。主服务优先使用 `ASR_API_KEY`，否则读取 Windows 凭据管理器或 Linux Secret Service 中与保存地址绑定的令牌。更换地址时请先核对环境令牌的归属并重启，命令行覆盖地址也会使用该令牌。凭据失效时可从「ASR 服务地址设置…」重新填写或恢复默认。
+`--endpoint` 覆盖主地址。仅 `localhost`、`127.0.0.1` 和 `[::1]` 可以使用 HTTP，其他地址需使用 HTTPS。客户端不跟随重定向。
+
+主服务优先使用环境变量 `ASR_API_KEY`，包括用 `--endpoint` 指定的地址。清空访问令牌栏并保存只会移除已存凭据，环境变量仍然生效。更换地址前，请移除或更新该变量并重启客户端。
+
+未设置 `ASR_API_KEY` 时，客户端从 Windows 凭据管理器或 Linux Secret Service 读取与保存地址绑定的令牌。没有为该地址保存令牌时，请求不带 `Authorization`。凭据失效时可从「ASR 服务地址设置…」重新填写或恢复默认。
 
 热词开启且词库非空时，默认向上述三个本机地址发送 `context` 和 `prompt`，向其他地址只发送 `prompt`。服务明确支持扩展时可将对应的热词字段选项设为 `true`，设为 `false` 则只发 `prompt`。
 

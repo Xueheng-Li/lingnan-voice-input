@@ -409,7 +409,7 @@ impl Editor {
         });
         ui.weak("访问令牌保存在系统凭据库，仅用于保存时的地址。");
         if std::env::var_os("ASR_API_KEY").is_some() {
-            ui.weak("当前优先使用 ASR_API_KEY。更换地址后请核对令牌并重启。");
+            ui.weak("留空仍优先使用 ASR_API_KEY。更换地址前，请移除或更新该变量并重启。");
         }
         if self
             .tray
@@ -709,6 +709,17 @@ fn tray_and_both_editors_preserve_unrelated_changes() {
     configure(file.clone(), Change::Clean(false), &tray).unwrap();
     assert!(updates.has_changed().unwrap());
     updates.borrow_and_update();
+    configure(
+        file.clone(),
+        Change::Mode(lingnan_core::config::Mode::Hybrid),
+        &tray,
+    )
+    .unwrap();
+    assert!(updates.has_changed().unwrap());
+    assert_eq!(
+        updates.borrow_and_update().mode,
+        lingnan_core::config::Mode::Hybrid
+    );
     words.save().unwrap();
     settings.save().unwrap();
     assert!(updates.has_changed().unwrap());
@@ -716,6 +727,8 @@ fn tray_and_both_editors_preserve_unrelated_changes() {
     assert_eq!(saved.hotword_raw_text, "测试热词");
     assert_eq!(saved.asr_base_url, "https://asr.example.com");
     assert!(!saved.remove_disfluencies);
+    assert_eq!(saved.transcription_mode, lingnan_core::config::Mode::Hybrid);
+    assert_eq!(updates.borrow().mode, saved.transcription_mode);
     settings.config.vad_silence_seconds = 0.6;
     configure(file.clone(), Change::Silence(1200), &tray).unwrap();
     assert!(settings.save().is_err());

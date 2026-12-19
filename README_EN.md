@@ -55,8 +55,8 @@ Report --self-check, --list-devices and service checks separately. Only transcri
 On macOS, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
 1. Clone the repository (for example to ~/lingnan-voice-input) and verify macOS, Xcode CLI tools, and xcodegen.
 2. If I chose local MLX ASR:
-   - In services/local-asr, create or reuse a Python 3.11+ .venv and install requirements.txt;
-   - Start the service with PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh, wait for model load, and verify curl http://127.0.0.1:19527/v1/models returns HTTP 200;
+   - Prepare a Python 3.11+ environment, install services/local-asr/requirements.txt and "mlx-audio[stt]";
+   - Start the service with ./start.sh, wait for model load, and verify curl http://127.0.0.1:19527/v1/models returns HTTP 200;
    - Record the Python path and service directory for LINGNAN_ASR_PYTHON and LINGNAN_ASR_DIR.
 3. If I provided a custom ASR URL, Bearer Token, or LLM credentials:
    - Create ~/.config/lingnan-voice-input/env from .env.example (never commit real secrets to Git).
@@ -67,7 +67,7 @@ On macOS, execute all steps automatically and handle missing prerequisites (Home
    - Run xcodegen generate and verify an iOS Simulator build; for physical devices, help replace com.example.lingnanvoice with my own bundle ID prefix and remind me to select my Apple Developer Team in Xcode.
 6. Run final automated verification and report results:
    - Confirm ASR /v1/models responds with HTTP 200 and a valid model ID;
-   - In the services/local-asr virtual environment, install requirements-test.txt and run python -m pytest tests/ -v -m "not slow".
+   - In services/local-asr, install the test dependencies from requirements-test.txt and run python -m pytest tests/ -v -m "not slow".
    - Confirm macOS (and selected iOS) builds exit with code 0;
    - Launch the macOS app if installed and list the exact macOS permissions I need to toggle manually (Privacy & Security > Accessibility and Microphone, plus Screen Recording for system audio).
 ```
@@ -149,17 +149,14 @@ For Windows or Linux, see the [desktop setup guide](docs/windows-and-linux.md). 
 
 ### 1. Start the Local MLX ASR Service (Apple Silicon)
 
-Install uv first. The service requires Python 3.11 or later.
-
 ```bash
 git clone https://github.com/Xueheng-Li/lingnan-voice-input.git
 cd lingnan-voice-input/services/local-asr
 
-test -d .venv || uv venv --python 3.13
-uv pip install -r requirements.txt
-PYTHON_BIN="$PWD/.venv/bin/python" ./start.sh
+pip install -r requirements.txt
+pip install "mlx-audio[stt]"
+./start.sh
 
-# Wait for the model to load before checking the service.
 curl http://127.0.0.1:19527/v1/models
 ```
 
