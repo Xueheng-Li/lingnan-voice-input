@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Voice2Text
+Exec=lingnan-voice-desktop
+Terminal=false
+Categories=AudioVideo;Audio;

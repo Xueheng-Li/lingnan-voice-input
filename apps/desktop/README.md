@@ -4,7 +4,9 @@
 
 ## 运行
 
-使用 Rust stable。在 Debian / Ubuntu 安装 `build-essential pkg-config libasound2-dev`，Fedora 安装 `gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`，Windows 使用本机 MSVC 工具链与 Windows SDK。以下命令在 `apps/desktop` 执行。
+从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载对应架构（x64 / ARM64）的 Windows `.zip` 或 Linux `.tar.gz`，按 `SHA256SUMS.txt` 校验后解压，运行 `Voice2Text.exe` 或 `./lingnan-voice-desktop`，无需安装 Rust 或 MSVC。Linux 包的 glibc 构建基线为 x64 2.35、ARM64 2.39，运行需 ALSA，图形依赖见下文。
+
+暂无对应便携包、glibc 不兼容或希望从源码构建时，使用 Rust stable。在 Debian / Ubuntu 安装 `build-essential pkg-config libasound2-dev`，Fedora 安装 `gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`，Windows 使用本机 MSVC 工具链与 Windows SDK。以下命令在 `apps/desktop` 执行。
 
 Windows 原生构建需要 SDK 中的 `rc.exe`。交叉链接 MSVC 需要 LLVM 的 `llvm-rc`，GNU LLVM 使用 `llvm-rc` 和 `llvm-cvtres`，传统 GNU 使用目标架构的 MinGW windres。Windows 原生测试检查最终 EXE 的七幅图标、图标组及产品版本资源。
 
@@ -22,7 +24,7 @@ cargo run --locked -- --config /path/to/config.json
 ```
 
 - Windows 双击可执行文件即可启动 Voice2Text，任务栏通知区域的麦克风可能位于「显示隐藏的图标」内。右键打开「ASR 服务地址设置…」或「编辑 ASR 热词库…」，关闭窗口仍在后台运行。同一 Windows 会话只启动一个常驻实例，重复双击时提示已有实例。独立设置窗、文件处理、检查和定时录音可单独运行。
-- Windows 默认文件名是 `lingnan-voice-desktop.exe`，可重命名为 `Voice2Text.exe`。无参启动和独立图形入口（包括附加 `--config`）不主动附加父控制台。命令行检查、文件等参数尝试连接父控制台，保留文件、管道和 NUL 重定向。交互式 cmd 使用 `start /wait "" lingnan-voice-desktop.exe --terminal`，PowerShell 使用 `Start-Process .\lingnan-voice-desktop.exe -ArgumentList '--terminal' -NoNewWindow -Wait`。等待离线检查结束时可把 `--terminal` 换成 `--self-check`。
+- Windows 源码构建的默认文件名是 `lingnan-voice-desktop.exe`，可重命名为 `Voice2Text.exe`。无参启动和独立图形入口（包括附加 `--config`）不主动附加父控制台。命令行检查、文件等参数尝试连接父控制台，保留文件、管道和 NUL 重定向。以下示例请按实际文件名替换。交互式 cmd 使用 `start /wait "" lingnan-voice-desktop.exe --terminal`，PowerShell 使用 `Start-Process .\lingnan-voice-desktop.exe -ArgumentList '--terminal' -NoNewWindow -Wait`。等待离线检查结束时可把 `--terminal` 换成 `--self-check`。
 - `--gui-demo` 约 16 秒，离线展示准备麦克风、模拟电平、识别、完成、右下角示例卡片、取消、空结果和失败。仅点击「复制」会改动剪贴板。录屏前请用示例卡片检查位置和字体，真实听写时卡片会显示私密正文。示例不会写入最近记录。
 - `--settings` 与 `--hotwords` 可单独使用，也可从托盘进入。每行一个词条，编辑或删除相应行后点「保存」。重新读取配置时经核心去重并按端点能力发送 `context` / `prompt`。后端模型名对应客户端请求的 model，实际推理引擎由服务进程选择。命令行指定的地址优先。保存后的地址、模型、分段方式、口语清理、热词等从下次会话开始生效。更改热键或增强终端手势后重启客户端。设置了 `ASR_API_KEY` 时更换基础地址也需要重启，以免将现有令牌意外发给其他服务。
 - 图形界面使用 winit、egui 和 softbuffer 软件绘制，动态加载 Linux 显示库。构建与常规测试不依赖 GPU、桌面会话、GTK 或 WebView。Linux 图形运行需要桌面常用的 X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体，例如 Debian 的 `fonts-noto-cjk`。Windows 选用系统微软雅黑或宋体。纯英文 Windows 请先安装简体中文补充字体。
@@ -62,7 +64,7 @@ cargo run --locked -- --config /path/to/config.json
 
 ## Wayland 快捷键与桌面入口
 
-宿主安装请将可启动的桌面入口命名为 `lingnan-voice-input.desktop`，放入 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`）或系统应用目录。保留已有启动脚本时，`Exec` 可继续指向该脚本。[Portal Registry](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html) 要求 AppID 与桌面文件去掉 `.desktop` 后的名称匹配。Debian 13 的 xdg-desktop-portal 1.20.3 接受 `lingnan-voice-input`，无需改成反向域名。ashpd 0.12 的 AppID 校验要求分段名称，因此客户端通过同一条 zbus 连接直接调用 `Registry.Register`。
+将 `lingnan-voice-desktop` 放入桌面会话的 `PATH`，或将 `Exec` 改为可执行文件的绝对路径。将 [lingnan-voice-input.desktop](lingnan-voice-input.desktop) 放入 `$XDG_DATA_HOME/applications/`（默认 `~/.local/share/applications/`）或系统应用目录。保留已有启动脚本时，`Exec` 可继续指向该脚本。[Portal Registry](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.host.portal.Registry.html) 要求 AppID 与桌面文件去掉 `.desktop` 后的名称匹配。Debian 13 的 xdg-desktop-portal 1.20.3 接受 `lingnan-voice-input`，无需改成反向域名。ashpd 0.12 的 AppID 校验要求分段名称，因此客户端通过同一条 zbus 连接直接调用 `Registry.Register`。
 
 GlobalShortcuts 和 RemoteDesktop 共享注册。注册、创建会话、后续请求与信号绑定到同一个 D-Bus 服务实例。服务更换后重新注册，正常会话使用随机令牌。老版本缺少 Registry 或找不到桌面入口时仍尝试授权。为兼容 [KDE 6.3.5 的空 AppID 回退规则](https://github.com/KDE/xdg-desktop-portal-kde/blob/v6.3.5/src/session.h#L186-L189)，仅在这类回退路径中将热键会话令牌固定为 `lingnan_voice_input`。启动时优先复用系统已保存的 `toggle`，仅在缺失时用配置的组合键申请绑定。要更改已有绑定，请在系统设置中修改。旧版生成的 `token_ashpd_*` 项不会自动删除，清理前请核对所属应用。
 

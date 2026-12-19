@@ -27,7 +27,7 @@ First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have
 - **Running vs. Building from Source**: This repository does not currently ship prebuilt binaries, so first-time setup requires building from source once on your Mac; Xcode is not needed during daily use afterward. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
 - **Mobile Note (Optional)**: The iOS app requires **iOS 17.0+** and the Apple Watch companion requires **watchOS 10.0+**. Because mobile devices do not run local LLM/ASR inference on device, they connect to a LAN Mac running the MLX service or a self-hosted HTTPS ASR server. Deploying to a physical device requires Xcode signing on a Mac (simulator builds also require the matching iOS / watchOS Simulator Runtimes in Xcode).
 
-**Windows 11 and Linux (Debian / Ubuntu, Fedora)** both target AMD64 and ARM64 for the [desktop dictation client](#windows--linux-desktop-dictation), built locally from source. Memory figures are estimates. Check native inference package availability on ARM64 first.
+**Windows 11 and Linux (Debian / Ubuntu, Fedora)** both target AMD64 and ARM64 for the [desktop dictation client](#windows--linux-desktop-dictation), available as a portable download or a local source build. Memory figures are estimates. Check native inference package availability on ARM64 first.
 
 | Deployment | Suggested hardware | ASR model |
 | --- | --- | --- |
@@ -54,7 +54,7 @@ Before installing dependencies or changing my system, ask me one concise set of 
    - Option C (Windows / Linux): local Qwen3-ASR-1.7B on a CUDA / ROCm GPU or Qwen3-ASR 0.6B INT8 on CPU.
 3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
-Once I reply, follow only the steps for my platform. On Windows / Linux, reuse the current checkout if it contains apps/desktop. Otherwise, clone the repository. Follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
+Once I reply, follow only the steps for my platform. On Windows / Linux, first download the client for my OS and architecture from this project’s GitHub Releases. Verify its SHA-256 against SHA256SUMS.txt from the same release before extracting it. If no matching package is available or glibc is incompatible, automatically build apps/desktop from source. If you need the source, reuse the current checkout if it contains apps/desktop. Otherwise, clone the repository. Follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, then set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only). Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app.
 On Linux, detect the distribution (apt on Debian/Ubuntu, dnf on Fedora) and desktop protocol (XDG_SESSION_TYPE / WAYLAND_DISPLAY), then during final verification list only the system portal permissions I need to grant manually on Wayland (GlobalShortcuts and RemoteDesktop) or use native X11 auto-paste on X11.
 
 On macOS, execute all steps automatically and handle missing prerequisites (Homebrew, xcodegen, Python 3.11+, ffmpeg):
@@ -194,7 +194,9 @@ Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingn
 
 ### Windows / Linux Desktop Dictation
 
-Install stable Rust. On Windows, use Visual Studio Build Tools with Desktop development with C++, MSVC for your architecture and the Windows SDK. On Debian / Ubuntu run `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`. On Fedora run `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`.
+Download the Windows `.zip` or Linux `.tar.gz` for your architecture (`x86_64` for x64, `arm64` for ARM64) from [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases). Verify it against `SHA256SUMS.txt` before extracting it. No Rust or MSVC installation is needed. Linux builds use glibc 2.35 on x64 and 2.39 on ARM64. They require ALSA at runtime. The GUI also needs X11 or Wayland client libraries, libxkbcommon, fontconfig and Chinese fonts.
+
+If no matching package is available, glibc is incompatible or you prefer to build locally, install stable Rust. On Windows, use Visual Studio Build Tools with Desktop development with C++, MSVC for your architecture and the Windows SDK. On Debian / Ubuntu run `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`. On Fedora run `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`.
 
 Start at the repository root. For local ASR, install uv and set `ASR_JOBS_DIR` outside the repository as described in the [service guide](services/local-asr/README.md). For this CPU example, extract the [model archive](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2) under `.cache/lingnan/` in your home directory, keeping its top-level folder.
 
@@ -206,7 +208,7 @@ uv pip install "sherpa-onnx>=2.0.4"
 uv run --no-project python server.py --backend sherpa
 ```
 
-For a discrete GPU, skip the last two lines and install a CUDA / ROCm build of PyTorch matching your driver in the same environment. Check that `torch.cuda.is_available()` returns true, then run `uv pip install "transformers>=5.27.1,<6"` and `uv run --no-project python server.py --backend transformers`. Once `http://127.0.0.1:19527/v1/models` returns a model ID, open a second terminal at the repository root to build the client.
+For a discrete GPU, skip the last two lines and install a CUDA / ROCm build of PyTorch matching your driver in the same environment. Check that `torch.cuda.is_available()` returns true, then run `uv pip install "transformers>=5.27.1,<6"` and `uv run --no-project python server.py --backend transformers`. Once `http://127.0.0.1:19527/v1/models` returns a model ID, run the extracted `Voice2Text.exe` or `./lingnan-voice-desktop`. To build from source, open a second terminal at the repository root and run the following commands.
 
 ```sh
 cd apps/desktop
@@ -216,7 +218,7 @@ cargo run --locked -- --list-devices
 cargo run --locked
 ```
 
-For remote ASR, skip the local service and replace the last line with `cargo run --locked -- --config client.json`. Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and save the token in the system credential store through the service settings. `ASR_API_KEY` takes precedence. Audio and any enabled hotword prompts go to that service.
+For remote ASR, skip the local service and start the client with `--config client.json` (from source, use `cargo run --locked -- --config client.json`). Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and save the token in the system credential store through the service settings. `ASR_API_KEY` takes precedence. Audio and any enabled hotword prompts go to that service.
 
 Set `SHERPA_ASR_MODEL` for a different model directory. For faster-whisper, install `faster-whisper>=1.2.1` and use `--backend cpu` with `CPU_ASR_MODEL` (default `tiny`). Check `/v1/models` for the loaded model ID.
 

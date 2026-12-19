@@ -27,7 +27,7 @@
 - **运行与从源码构建的区别**：本仓库目前不提供预编译安装包，因此首次安装需要在本机从源码构建一次，编译完成后日常运行不再依赖 Xcode。**从源码构建**还需安装 Xcode 16+ 与 XcodeGen（`brew install xcodegen`），并额外预留约 15 GB 至 30 GB 可用磁盘空间（估算，用于 Xcode 本体及构建缓存）。
 - **移动端简注（可选）**：iOS 客户端要求 **iOS 17.0+**，Apple Watch 伴侣应用要求 **watchOS 10.0+**。移动端不在手机本地运行大模型识别，因此需连接同一局域网下运行本机 MLX 服务的 Mac，或者连接自建 HTTPS ASR 服务；真机安装需通过 Mac 上的 Xcode 签名（在 Xcode 中编译模拟器还需安装对应的 iOS / watchOS Simulator Runtime）。
 
-**Windows 11 与 Linux（Debian / Ubuntu、Fedora）** 的[桌面听写客户端](#windows--linux-桌面听写)均面向 AMD64 / ARM64，采用本机源码构建。以下为选型建议，内存为估算值，ARM64 请先确认推理库是否提供对应架构的依赖包。
+**Windows 11 与 Linux（Debian / Ubuntu、Fedora）** 的[桌面听写客户端](#windows--linux-桌面听写)均面向 AMD64 / ARM64，可用预编译便携包或在本机从源码构建。以下为选型建议，内存为估算值，ARM64 请先确认推理库是否提供对应架构的依赖包。
 
 | 运行方式 | 建议配置 | 识别模型 |
 | --- | --- | --- |
@@ -56,7 +56,7 @@
    - 选项 C（Windows / Linux）：本机独显运行 Qwen3-ASR-1.7B（CUDA / ROCm），或用 CPU 运行 Qwen3-ASR 0.6B INT8。
 3. Mac 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
 
-收到答复后，只执行所选平台的步骤。Windows / Linux 下，若当前目录已是含 apps/desktop 的本地检出，请直接复用，否则克隆仓库。按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY），从源码构建 apps/desktop。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。不要改用预编译安装包。
+收到答复后，只执行所选平台的步骤。Windows / Linux 下，优先从本项目 GitHub Releases 下载对应系统和架构的客户端，按同一版本的 SHA256SUMS.txt 校验 SHA-256，通过后再解压。若暂无对应便携包或 glibc 不兼容，自动从源码构建 apps/desktop。需要源码时，若当前目录含 apps/desktop 则直接复用，否则克隆仓库。按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY）。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。
 Linux 下自动识别发行版（Debian/Ubuntu 用 apt，Fedora 用 dnf）和桌面协议（XDG_SESSION_TYPE / WAYLAND_DISPLAY），验收时在 Wayland 下列出我唯一需要亲手点的系统 Portal 授权（GlobalShortcuts / RemoteDesktop），在 X11 下直接使用 X11 自动上屏。
 
 macOS 请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
@@ -277,7 +277,9 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 
 ### Windows / Linux 桌面听写
 
-安装 Rust stable。Windows 使用 Visual Studio Build Tools 的“使用 C++ 的桌面开发”、对应架构的 MSVC 与 Windows SDK。Debian / Ubuntu 执行 `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`，Fedora 执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`。
+从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载对应架构（x64 对应 `x86_64`，ARM64 对应 `arm64`）的 Windows `.zip` 或 Linux `.tar.gz`，按 `SHA256SUMS.txt` 校验后解压，无需安装 Rust 或 MSVC。Linux 包的 glibc 构建基线为 x64 2.35、ARM64 2.39，运行需 ALSA，图形界面还需 X11 或 Wayland 客户端库、libxkbcommon、fontconfig 和中文字体。
+
+暂无对应便携包、glibc 不兼容或希望自行编译时，安装 Rust stable。Windows 使用 Visual Studio Build Tools 的“使用 C++ 的桌面开发”、对应架构的 MSVC 与 Windows SDK。Debian / Ubuntu 执行 `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`，Fedora 执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`。
 
 从仓库根目录开始。本机识别需安装 uv，按[本地 ASR 服务说明](services/local-asr/README.md)将 `ASR_JOBS_DIR` 设在仓库外。以下以 CPU 为例。先将[模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)解压到用户主目录的 `.cache/lingnan/`，保留模型文件夹。
 
@@ -289,7 +291,7 @@ uv pip install "sherpa-onnx>=2.0.4"
 uv run --no-project python server.py --backend sherpa
 ```
 
-独显用户跳过最后两行，在同一环境安装匹配驱动的 CUDA / ROCm 版 PyTorch。确认 `torch.cuda.is_available()` 为真后，执行 `uv pip install "transformers>=5.27.1,<6"` 和 `uv run --no-project python server.py --backend transformers`。确认 `http://127.0.0.1:19527/v1/models` 返回模型名后，另开终端从仓库根目录构建客户端。
+独显用户跳过最后两行，在同一环境安装匹配驱动的 CUDA / ROCm 版 PyTorch。确认 `torch.cuda.is_available()` 为真后，执行 `uv pip install "transformers>=5.27.1,<6"` 和 `uv run --no-project python server.py --backend transformers`。确认 `http://127.0.0.1:19527/v1/models` 返回模型名后，运行解压后的 `Voice2Text.exe` 或 `./lingnan-voice-desktop`。如从源码构建，另开终端从仓库根目录执行以下命令。
 
 ```sh
 cd apps/desktop
@@ -299,7 +301,7 @@ cargo run --locked -- --list-devices
 cargo run --locked
 ```
 
-直连远端可跳过本地服务，将最后一行改为 `cargo run --locked -- --config client.json`，按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌可在「服务地址」中保存到系统凭据库，环境变量 `ASR_API_KEY` 优先。音频和启用的热词将发往该服务。
+直连远端可跳过本地服务，启动客户端时加上 `--config client.json`（源码运行用 `cargo run --locked -- --config client.json`），按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌可在「服务地址」中保存到系统凭据库，环境变量 `ASR_API_KEY` 优先。音频和启用的热词将发往该服务。
 
 可用 `SHERPA_ASR_MODEL` 指定其他解压目录。兼容路径安装 `faster-whisper>=1.2.1`，使用 `--backend cpu` 和 `CPU_ASR_MODEL`（默认 `tiny`）。`/v1/models` 可查看已加载的模型名。
 
