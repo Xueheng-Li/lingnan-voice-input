@@ -299,11 +299,22 @@ fn drag_and_copy_read_only_body() {
     let end = body.right_center() + vec2(5., 0.);
     frame(vec![Event::PointerMoved(start), button(start, true)]);
     frame(vec![Event::PointerMoved(end)]);
-    frame(vec![button(end, false)]);
-    let copied = frame(vec![Event::Copy]);
+    let mut released = frame(vec![button(end, false)]).platform_output;
+    assert!(
+        released
+            .commands
+            .iter()
+            .any(|c| matches!(c, OutputCommand::TextSelectionSettled(s) if s == text))
+    );
+    super::native::filter_card_output(&mut released);
+    assert!(!released.commands.iter().any(|c| matches!(
+        c,
+        OutputCommand::TextSelectionSettled(_) | OutputCommand::CopyText(_)
+    )));
+    let mut copied = frame(vec![Event::Copy]).platform_output;
+    super::native::filter_card_output(&mut copied);
     assert!(
         copied
-            .platform_output
             .commands
             .iter()
             .any(|c| matches!(c, OutputCommand::CopyText(s) if s == text))

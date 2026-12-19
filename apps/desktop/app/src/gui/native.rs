@@ -13,6 +13,14 @@ use winit::{
     window::{Window, WindowLevel},
 };
 
+// egui-winit publishes settled selections to PRIMARY. Keep card highlights
+// local while preserving the user's explicit CopyText command.
+pub(super) fn filter_card_output(output: &mut egui::PlatformOutput) {
+    output
+        .commands
+        .retain(|cmd| !matches!(cmd, egui::OutputCommand::TextSelectionSettled(_)));
+}
+
 pub struct Panel {
     pub missing_font: bool,
     pub repaint_at: Option<Instant>,
@@ -225,6 +233,9 @@ impl Panel {
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .and_then(|v| Instant::now().checked_add(v.repaint_delay));
+        if self.overlay == Some(true) {
+            filter_card_output(&mut output.platform_output);
+        }
         self.input
             .handle_platform_output(&self.window, output.platform_output);
         let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);

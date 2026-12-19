@@ -163,14 +163,38 @@ fn settings_idle_waits_for_events() -> Result<()> {
 #[test]
 #[ignore = "requires Xvfb and X11 runtime libraries"]
 fn overlay_focus_and_copy() -> Result<()> {
-    check_overlay(1.)?;
-    check_overlay(1.5)
+    // Run the clipboard reader in its own process so arboard sees only
+    // the private X server, without changing the test runner's environment.
+    if let Ok(display) = std::env::var("LINGNAN_OVERLAY_XVFB") {
+        assert_eq!(std::env::var("DISPLAY")?, display);
+        assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+        return check_overlay(&display, std::env::var("WINIT_X11_SCALE_FACTOR")?.parse()?);
+    }
+    for scale in ["1", "1.5"] {
+        let (_server, display) = isolated_display()?;
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "overlay_focus_and_copy",
+                "--nocapture",
+            ])
+            .env("DISPLAY", &display)
+            .env("LINGNAN_OVERLAY_XVFB", &display)
+            .env("WINIT_X11_SCALE_FACTOR", scale)
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/missing")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("XDG_SESSION_TYPE")
+            .status()?;
+        assert!(status.success(), "overlay test failed at {scale}x");
+    }
+    Ok(())
 }
 
-fn check_overlay(scale: f64) -> Result<()> {
+fn check_overlay(display: &str, scale: f64) -> Result<()> {
     let px = |n: i16| (f64::from(n) * scale).round() as i16;
-    let (_server, display) = isolated_display()?;
-    let (x, screen) = x11rb::connect(Some(&display))?;
+    let (x, screen) = x11rb::connect(Some(display))?;
     let root = x.setup().roots[screen].root;
     let sentinel = x.generate_id()?;
     x.create_window(
@@ -191,25 +215,46 @@ fn check_overlay(scale: f64) -> Result<()> {
     x.set_input_focus(InputFocus::PARENT, sentinel, 0u32)?
         .check()?;
     let clipboard = x.intern_atom(false, b"CLIPBOARD")?.reply()?.atom;
+    // SAFETY: None passes no borrowed display handle.
+    let mut reader = unsafe { egui_winit::clipboard::Clipboard::new(None) };
+    reader.set_primary_text("old primary".into());
+    reader.set_text("old clipboard".into());
+    let primary = Atom::from(AtomEnum::PRIMARY);
+    // arboard flushes ownership requests on a separate X connection.
+    let wait_for_owner = |selection, previous| -> Result<Window> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = x.get_selection_owner(selection)?.reply()?.owner;
+            if current != 0 && current != previous {
+                return Ok(current);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "selection {selection} was not claimed"
+            );
+            sleep(Duration::from_millis(20));
+        }
+    };
+    let owner = wait_for_owner(clipboard, 0)?;
+    let primary_owner = wait_for_owner(primary, 0)?;
     let mut demo = Process(
         Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
-            .env("DISPLAY", &display)
-            .env("WINIT_X11_SCALE_FACTOR", scale.to_string())
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env_remove("XDG_SESSION_TYPE")
             .arg("--gui-demo")
             .spawn()?,
     );
     let start = Instant::now();
     let mut recording = false;
-    let (cx, cy) = 'card: loop {
+    let (left, top, bottom) = 'card: loop {
         assert!(
             start.elapsed() < Duration::from_secs(20) && demo.0.try_wait()?.is_none(),
             "card missing"
         );
         assert_eq!(x.get_input_focus()?.reply()?.focus, sentinel);
-        assert_eq!(x.get_selection_owner(clipboard)?.reply()?.owner, 0);
+        assert_eq!(x.get_selection_owner(clipboard)?.reply()?.owner, owner);
+        assert_eq!(
+            x.get_selection_owner(primary)?.reply()?.owner,
+            primary_owner
+        );
         for id in x.query_tree(root)?.reply()?.children {
             let Ok(attr) = x.get_window_attributes(id)?.reply() else {
                 continue;
@@ -239,28 +284,55 @@ fn check_overlay(scale: f64) -> Result<()> {
                 && g.height as i16 != px(210)
                 && g.y + g.height as i16 == bottom
             {
-                break 'card (g.x + px(90), bottom - px(37));
+                break 'card (g.x, g.y, bottom);
             }
         }
         sleep(Duration::from_millis(100));
     };
     assert!(recording);
+    // The demo card is Secure. Drag across its first line and check that
+    // highlighting really happened, without publishing either selection.
+    let body = || -> Result<_> {
+        Ok(x.get_image(
+            ImageFormat::Z_PIXMAP,
+            root,
+            left + px(45),
+            top + px(80),
+            px(120) as u16,
+            px(10) as u16,
+            u32::MAX,
+        )?
+        .reply()?
+        .data)
+    };
+    let pointer = |kind, key, x_pos, y_pos| -> Result<()> {
+        xtest::fake_input(&x, kind, key, 0, root, x_pos, y_pos, 0)?.check()?;
+        sleep(Duration::from_millis(120));
+        Ok(())
+    };
+    let y = top + px(85);
+    pointer(MOTION_NOTIFY_EVENT, 0, left + px(24), y)?;
+    let before = body()?;
+    pointer(BUTTON_PRESS_EVENT, 1, left + px(24), y)?;
+    pointer(MOTION_NOTIFY_EVENT, 0, left + px(220), y)?;
+    pointer(BUTTON_RELEASE_EVENT, 1, left + px(220), y)?;
+    assert!(body()? != before, "no selection highlight");
+    assert_eq!(reader.get_primary_text().as_deref(), Some("old primary"));
+    assert_eq!(reader.get().as_deref(), Some("old clipboard"));
+    assert_eq!(x.get_input_focus()?.reply()?.focus, sentinel);
     for (kind, key) in [
         (MOTION_NOTIFY_EVENT, 0),
         (BUTTON_PRESS_EVENT, 1),
         (BUTTON_RELEASE_EVENT, 1),
     ] {
-        xtest::fake_input(&x, kind, key, 0, root, cx, cy, 0)?.check()?;
-        sleep(Duration::from_millis(120));
+        pointer(kind, key, left + px(90), bottom - px(37))?;
     }
-    let clicked = Instant::now();
-    while x.get_selection_owner(clipboard)?.reply()?.owner == 0 {
-        assert!(
-            clicked.elapsed() < Duration::from_secs(2),
-            "copy did not claim clipboard"
-        );
-        sleep(Duration::from_millis(30));
-    }
+    wait_for_owner(clipboard, owner)?;
+    assert_eq!(reader.get_primary_text().as_deref(), Some("old primary"));
+    assert_eq!(
+        reader.get().as_deref(),
+        Some("岭南语音输入，今天我们一起测试专有名词和长句听写。")
+    );
     assert_eq!(x.get_input_focus()?.reply()?.focus, sentinel);
     Ok(())
 }
