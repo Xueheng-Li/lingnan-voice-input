@@ -248,6 +248,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import os, sys
 assert sys.argv == ['server.py']
 assert all(key not in os.environ for key in ('ASR_API_KEY', 'ASR_FALLBACK_API_KEY', 'LLM_API_KEY'))
+if os.name == 'nt':
+    import ctypes
+    get_console = ctypes.windll.kernel32.GetConsoleWindow
+    get_console.restype = ctypes.c_void_p
+    hwnd = get_console()
+    assert not hwnd or not ctypes.windll.user32.IsWindowVisible(ctypes.c_void_p(hwnd))
 print(os.getpid())
 print(os.environ['ASR_JOBS_DIR'], file=sys.stderr)
 class Handler(BaseHTTPRequestHandler):
@@ -270,7 +276,8 @@ HTTPServer(('127.0.0.1', PORT), Handler).serve_forever()
         .map(std::path::absolute)
         .transpose()?
         .unwrap_or_else(|| root.join("state/jobs"));
-    assert!(output.contains(jobs.to_string_lossy().as_ref()));
+    // Windows accepts both separators, including in joined path components.
+    assert!(output.lines().any(|line| Path::new(line) == jobs));
     drop(service);
     assert!(TcpStream::connect(addr).is_err());
     #[cfg(target_os = "linux")]

@@ -389,4 +389,28 @@ mod job {
             }
         }
     }
+
+    #[test]
+    fn private_job_kills_children_on_last_handle_close() -> io::Result<()> {
+        let job = Job::new()?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        // SAFETY: job is live and limits is the exact buffer for this info class.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_mut(&mut limits).cast(),
+                size_of_val(&limits) as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        assert_ne!(
+            limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0
+        );
+        Ok(())
+    }
 }

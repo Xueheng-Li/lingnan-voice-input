@@ -144,7 +144,8 @@ jobs:
         run: cargo build --workspace --locked
       - name: Test desktop
         working-directory: apps/desktop
-        run: cargo test --workspace --locked
+        # The minimal Fedora image has no system python3 for the local ASR mock.
+        run: PATH="$GITHUB_WORKSPACE/services/local-asr/.venv/bin:$PATH" cargo test --workspace --locked
       - name: Lint desktop
         working-directory: apps/desktop
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
