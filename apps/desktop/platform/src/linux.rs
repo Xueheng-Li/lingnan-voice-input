@@ -28,12 +28,8 @@ impl Desktop for Native {
         if wayland()
             && let window @ 1.. = remote::epoch()
         {
-            // A portal target can be behind a proxy or have no accessible PID.
-            return Ok(Target {
-                pid: 0,
-                window,
-                focus: focus::portal_snapshot()?,
-            });
+            let (focus, pid) = focus::portal_snapshot()?;
+            return Ok(Target { pid, window, focus });
         }
         let (generation, pid) = focus::snapshot()?;
         // Wayland has no global window handle. Bind to the grant generation
@@ -72,7 +68,7 @@ impl Desktop for Native {
             let current = || valid() && self.target() == b && valid();
             let transfer = clipboard::Transfer::new(target.pid);
             let receipt = if wayland() {
-                None
+                focus::arm(target.focus, text, transfer.clone()).ok()
             } else {
                 Some(focus::arm(target.focus, text, transfer.clone())?)
             };
@@ -94,7 +90,7 @@ impl Desktop for Native {
                     }
                 },
             );
-            dispatched = result.is_ok() || result == Err(Reason::Partial);
+            dispatched = transfer.started();
             check(b, self.target())?;
             result.map(|()| target)
         })();

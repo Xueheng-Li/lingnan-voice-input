@@ -432,7 +432,11 @@ impl Editor {
                 TextEdit::singleline(&mut self.token)
                     .password(true)
                     .desired_width(350.)
-                    .hint_text("留空使用默认令牌"),
+                    .hint_text(if self.token_unavailable {
+                        "凭据不可用，请重填或恢复默认"
+                    } else {
+                        "留空保存会移除已存令牌"
+                    }),
             );
         });
         ui.weak("ASR 访问令牌（Bearer）保存在系统凭据库。环境变量 ASR_API_KEY 优先。");

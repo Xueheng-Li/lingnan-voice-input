@@ -154,3 +154,235 @@ Gtk.main()
     assert_eq!(Native.target(), Err(Reason::Unknown));
     Ok(())
 }
+
+// Add and remove a locked screen saver on the private session bus. Exercise
+// the production monitor's owner-change invalidation and resubscription.
+fn lock_and_unlock() -> Result<()> {
+    struct Locked;
+    #[zbus::interface(name = "org.gnome.ScreenSaver")]
+    impl Locked {
+        fn get_active(&self) -> bool {
+            true
+        }
+    }
+    let before = focus::portal_snapshot().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let server = zbus::connection::Builder::session()?
+            .name("org.gnome.ScreenSaver")?
+            .serve_at("/org/gnome/ScreenSaver", Locked)?
+            .build()
+            .await?;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while focus::portal_snapshot() != Err(Reason::Secure) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        assert_eq!(focus::snapshot(), Err(Reason::Secure));
+        server.release_name("org.gnome.ScreenSaver").await?;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if let Ok(after) = focus::portal_snapshot()
+                    && focus::snapshot() == Ok(after)
+                {
+                    assert_ne!(after.0, before.0);
+                    assert_eq!(after.1, before.1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        eprintln!("private screen saver locked and released, prior focus invalidated");
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "requires private KWin, GTK 3 PyGObject and a private accessibility bus"]
+fn portal_password_delayed_paste_and_recovery() -> Result<()> {
+    if !matches!(
+        std::env::var("WAYLAND_DISPLAY").as_deref(),
+        Ok("voice2text-gtk-test" | "voice2text-gtk-xwayland-test")
+    ) {
+        return Ok(());
+    }
+    let mut gtk = Command::new(std::env::var("VOICE2TEXT_GTK_PYTHON")?)
+        .args([
+            "-u",
+            "-c",
+            r#"
+import sys,gi
+gi.require_version("Gtk","3.0")
+from gi.repository import Gtk,GLib
+win=Gtk.Window()
+box=Gtk.Box()
+secret=Gtk.Entry(visibility=False)
+normal=Gtk.Entry()
+box.add(secret)
+box.add(normal)
+win.add(box)
+win.show_all()
+secret.grab_focus()
+def ready():
+    print("password" if secret.has_focus() else "error")
+def report():
+    print(normal.get_text() or "empty")
+def paste():
+    normal.paste_clipboard()
+    GLib.timeout_add(135, report)
+def typed():
+    normal.set_text("NEW")
+    normal.set_position(-1)
+def command(*args):
+    cmd=sys.stdin.readline().strip()
+    if not cmd:
+        Gtk.main_quit()
+        return False
+    if cmd=="switch":
+        print("private" if not secret.get_text() else "error")
+        normal.grab_focus()
+        return True
+    normal.set_text("")
+    if cmd=="unread":
+        GLib.timeout_add(1300,paste)
+    else:
+        if cmd=="same":
+            GLib.timeout_add(100,typed)
+        GLib.timeout_add(10 if cmd=="fast" else 500,paste)
+    return True
+GLib.timeout_add(800,ready)
+GLib.timeout_add(45000,Gtk.main_quit)
+GLib.io_add_watch(sys.stdin,GLib.IO_IN,command)
+Gtk.main()
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut lines = BufReader::new(gtk.stdout.take().unwrap()).lines();
+    let input = gtk.stdin.as_mut().unwrap();
+    assert_eq!(lines.next().unwrap()?, "password");
+    focus::start();
+    std::thread::sleep(Duration::from_millis(1300));
+    assert_eq!(focus::portal_snapshot(), Err(Reason::Secure));
+    writeln!(input, "switch")?;
+    assert_eq!(lines.next().unwrap()?, "private");
+    std::thread::sleep(Duration::from_millis(200));
+    lock_and_unlock()?;
+    let mut clip = arboard::Clipboard::new()?;
+    for i in 0..5 {
+        for mode in ["slow", "observer", "same", "unread", "fast"] {
+            let target = focus::portal_snapshot().unwrap();
+            assert_eq!(focus::snapshot(), Ok(target));
+            clip.set_text("OLD")?;
+            std::thread::sleep(Duration::from_millis(120));
+            let transfer = clipboard::Transfer::new(target.1);
+            let receipt = focus::arm(target.0, "NEW", transfer.clone()).unwrap();
+            let result = clipboard::transaction(
+                &transfer,
+                "NEW",
+                &|| focus::portal_snapshot() == Ok(target),
+                || receipt.confirmed(),
+                |guard| {
+                    assert!(guard());
+                    transfer.begin();
+                    writeln!(input, "{mode}").unwrap();
+                    if matches!(mode, "observer" | "unread") {
+                        // This process is unrelated to the focused GTK process.
+                        if std::env::var_os("DISPLAY").is_some() {
+                            clipboard::x_observer_denied().unwrap();
+                        } else {
+                            assert!(!clip.get_text().is_ok_and(|s| s == "NEW"));
+                        }
+                        assert!(!transfer.target_read());
+                    }
+                    Ok(())
+                },
+            );
+            assert!(transfer.started(), "GTK {i} {mode} rejected {result:?}");
+            let got = lines.next().unwrap()?;
+            eprintln!("GTK {i} {mode} {result:?} received={got}");
+            if mode == "unread" {
+                assert_eq!(got, "empty");
+                assert_eq!(result, Err(Reason::Partial));
+                assert!(!clip.get_text().is_ok_and(|s| s == "OLD" || s == "NEW"));
+            } else {
+                assert_eq!(got, if mode == "same" { "NEWNEW" } else { "NEW" });
+                assert_eq!(result, Ok(()));
+                assert_eq!(clip.get_text()?, "OLD");
+            }
+        }
+    }
+    writeln!(input)?;
+    ensure!(gtk.wait()?.success(), "GTK 退出异常");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires focused Kate or Firefox on nested KWin inside private Xvfb"]
+fn isolated_editor_readback() -> Result<()> {
+    assert_eq!(
+        std::env::var("WAYLAND_DISPLAY").unwrap(),
+        "voice2text-editor-test"
+    );
+    assert!(std::env::var_os("DISPLAY").is_none());
+    // Only inject into the dedicated nested compositor, never the desktop.
+    let (c, _) = x11rb::connect(Some(&std::env::var("VOICE2TEXT_TEST_XVFB")?))?;
+    let xid = u32::from_str_radix(
+        std::env::var("VOICE2TEXT_TEST_KWIN_XID")?.trim_start_matches("0x"),
+        16,
+    )?;
+    c.set_input_focus(InputFocus::PARENT, xid, 0u32)?.check()?;
+    let ctrl = code(&c, 0xffe3)?;
+    let hotkey = |sym: u8| -> Result<()> {
+        let k = code(&c, sym.into())?;
+        for (kind, b) in [
+            (KEY_PRESS_EVENT, ctrl),
+            (KEY_PRESS_EVENT, k),
+            (KEY_RELEASE_EVENT, k),
+            (KEY_RELEASE_EVENT, ctrl),
+        ] {
+            xtest::fake_input(&c, kind, b, 0, 0, 0, 0, 0)?.check()?;
+        }
+        Ok(())
+    };
+    let app = std::env::var("VOICE2TEXT_TEST_EDITOR")?;
+    let mut clip = arboard::Clipboard::new()?;
+    focus::start();
+    std::thread::sleep(Duration::from_millis(1200));
+    for i in 0..5 {
+        let f = focus::portal_snapshot().unwrap();
+        let strict = focus::snapshot().map(|_| ());
+        let text = format!("审校A{i}终");
+        clip.set_text("OLD")?;
+        let tr = clipboard::Transfer::new(f.1);
+        let receipt = focus::arm(f.0, &text, tr.clone()).ok();
+        let can_confirm = receipt.is_some();
+        let r = clipboard::transaction(
+            &tr,
+            &text,
+            &|| focus::portal_snapshot() == Ok(f),
+            || receipt.is_some_and(|r| r.confirmed()),
+            |guard| {
+                assert!(guard());
+                tr.begin();
+                hotkey(b'v').unwrap();
+                Ok(())
+            },
+        );
+        let stable = focus::portal_snapshot() == Ok(f);
+        hotkey(b'a')?;
+        std::thread::sleep(Duration::from_millis(80));
+        hotkey(b'c')?;
+        std::thread::sleep(Duration::from_millis(175));
+        let exact = clip.get_text().is_ok_and(|s| s == text);
+        eprintln!("REAL {app} {i} strict={strict:?} stable={stable} result={r:?} exact={exact}");
+        assert!(exact && stable && tr.target_read());
+        assert!((can_confirm && r.is_ok()) || r == Err(Reason::Unverified));
+    }
+    Ok(())
+}

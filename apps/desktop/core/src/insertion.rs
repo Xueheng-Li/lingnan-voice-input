@@ -14,6 +14,7 @@ pub enum Reason {
     Elevated,
     Unsupported,
     Partial,
+    Unverified,
     Incomplete,
     Late,
 }
@@ -27,6 +28,7 @@ impl Reason {
             Self::Unsupported => "请手动粘贴",
             Self::Late => "已超过自动粘贴时限，请手动复制",
             Self::Incomplete => "转写不完整，仅供手动核对",
+            Self::Unverified => "目标已读取文字，尚未确认插入，请先核对",
             Self::Partial => "可能已输入部分文字，请核对后手动补齐",
         }
     }
@@ -52,7 +54,8 @@ pub struct Attempt {
 }
 impl Attempt {
     pub fn unconfirmed(&self) -> bool {
-        (self.dispatched && self.result.is_err()) || self.result == Err(Reason::Partial)
+        (self.dispatched && self.result.is_err())
+            || matches!(self.result, Err(Reason::Partial | Reason::Unverified))
     }
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

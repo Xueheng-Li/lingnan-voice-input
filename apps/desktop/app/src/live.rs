@@ -75,7 +75,7 @@ impl Ui {
                 .collect();
             execute!(stderr, Clear(ClearType::All), MoveTo(0, 0))?;
             eprintln!(
-                "【未插入的文字 {}/{}】 {}\r",
+                "【听写卡片 {}/{}】 {}\r",
                 index + 1,
                 self.cards.batch.len(),
                 item.message()
@@ -130,8 +130,13 @@ impl Ui {
         if !text.is_empty() {
             if self.clipboard.write(&text).is_ok() {
                 self.cards.copied(0);
-                self.status.send_replace("已复制最近未插入的文字".into());
-                eprintln!("已复制最近未插入的文字\r")
+                let label = if self.cards.batch.iter().any(|c| c.possible_prefix) {
+                    "已复制听写全文，请核对已输入部分，避免重复粘贴"
+                } else {
+                    "已复制最近未插入的文字"
+                };
+                self.status.send_replace(label.into());
+                eprintln!("{label}\r")
             } else {
                 self.status.send_replace("剪贴板不可用".into());
                 eprintln!("剪贴板不可用\r")
@@ -324,7 +329,12 @@ impl SessionCard {
         target.is_ok_and(|t| self.pending_focus == Some(t.focus))
     }
     fn observe_attempt(&mut self, target: Bound, attempt: &Attempt) {
-        if cfg!(target_os = "linux") && attempt.unconfirmed() {
+        // A verified target conversion has finished reading this selection.
+        // Later segments can proceed, but auto-copy and Enter remain vetoed.
+        if cfg!(target_os = "linux")
+            && attempt.unconfirmed()
+            && attempt.result != Err(Reason::Unverified)
+        {
             self.pending_focus = target.ok().map(|t| t.focus);
         }
     }
@@ -969,6 +979,24 @@ mod tests {
     use lingnan_platform::desktop::{Events, channel};
     #[cfg(target_os = "linux")]
     #[test]
+    fn target_read_without_receipt_does_not_claim_success_or_block_new_segments() {
+        let mut session = SessionCard::default();
+        let mut transcript = Transcript::default();
+        let attempt = Attempt {
+            result: Err(Reason::Unverified),
+            dispatched: true,
+        };
+        session.observe_attempt(Ok(SAFE), &attempt);
+        let card = transcript.record_attempt("目标已读取", attempt);
+        session.record("目标已读取", card.as_ref());
+        assert!(!session.blocked(Ok(SAFE)));
+        assert!(transcript.uncertain() && transcript.clipboard(true, false).is_none());
+        assert_eq!(transcript.inserted, 0);
+        assert!(!finish_status(&transcript, false, false, false).contains("已插入"));
+        assert!(session.finish(1).unwrap().possible_prefix);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
     fn unconfirmed_paste_is_scoped_to_session_and_focus() {
         let mut session = SessionCard::default();
         let mut transcript = Transcript::default();
@@ -1179,7 +1207,7 @@ mod tests {
             ..Default::default()
         }
         .snapshot(false, false);
-        for reason in [Reason::Partial, Reason::Changed] {
+        for reason in [Reason::Partial, Reason::Unverified, Reason::Changed] {
             let (tx, _rx, fence) = channel();
             tx.emit(Event::Toggle);
             let mut transcript = Transcript::default();

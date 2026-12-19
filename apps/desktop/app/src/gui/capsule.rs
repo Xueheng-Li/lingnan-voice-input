@@ -169,12 +169,13 @@ impl Capsule {
                 p.circle_filled(pos2(18., y), 4. + 0.6 * (time * 4.).sin(), dot);
             }
             let env = [0.40, 0.58, 0.76, 0.90, 1., 0.90, 0.76, 0.58, 0.40];
-            for (i, e) in env.iter().enumerate() {
+            let bars = if warm { &env[..3] } else { &env[..] };
+            for (i, e) in bars.iter().enumerate() {
                 let wobble = 0.90 + 0.10 * (time * 12. + i as f32).sin();
                 let h = 3. + 16. * self.level.powf(0.7) * e * wobble;
                 p.rect_filled(
                     Rect::from_center_size(
-                        pos2(31. + i as f32 * if warm { 4. } else { 5. }, y),
+                        pos2(if warm { 42. } else { 31. } + i as f32 * 5., y),
                         vec2(3., h),
                     ),
                     2,

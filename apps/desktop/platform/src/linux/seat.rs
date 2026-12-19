@@ -1,6 +1,6 @@
 //! Monitor one seat independently of the temporary data source, including
 //! replacements with exactly the same MIME list and contents.
-use super::clipboard::Transfer;
+use super::clipboard::{Reader, Transfer};
 use anyhow::{Context, Result, ensure};
 use std::{
     os::fd::OwnedFd,
@@ -23,6 +23,16 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_offer_v1::ZwlrDataControlOfferV1 as WlrOffer,
     zwlr_data_control_source_v1 as wlr_source,
 };
+
+pub(super) fn compositor() -> Result<u32> {
+    let connection = Connection::connect_to_env()?;
+    Ok(
+        rustix::net::sockopt::socket_peercred(connection.backend().poll_fd())?
+            .pid
+            .as_raw_nonzero()
+            .get() as u32,
+    )
+}
 
 #[derive(Default)]
 struct State {
@@ -74,7 +84,44 @@ const TEXT: &[&str] = &[
 ];
 const HINT: &str = "x-kde-passwordManagerHint";
 
-// Compositors and clipboard bridges can proxy the receiving descriptor.
+// Data-control supplies a descriptor, not the reader's identity. Match only
+// the receiving end of this pipe in the bound process. A proxy, inaccessible
+// /proc, or a different client's clipboard manager cannot provide a receipt.
+fn target_pipe(pid: u32, fd: &OwnedFd) -> bool {
+    use rustix::fs::OFlags;
+    use std::{fs, os::unix::fs::MetadataExt};
+    let Ok(pipe) = rustix::fs::fstat(fd) else {
+        return false;
+    };
+    if !rustix::fs::FileType::from_raw_mode(pipe.st_mode).is_fifo() {
+        return false;
+    }
+    let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for f in fds.flatten() {
+        if let Ok(meta) = fs::metadata(f.path())
+            && meta.dev() == pipe.st_dev
+            && meta.ino() == pipe.st_ino
+            && let Ok(info) = fs::read_to_string(format!(
+                "/proc/{pid}/fdinfo/{}",
+                f.file_name().to_string_lossy()
+            ))
+            && info.lines().any(|line| {
+                line.strip_prefix("flags:")
+                    .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+                    .is_some_and(|flags| {
+                        let flags = OFlags::from_bits_retain(flags);
+                        !flags.contains(OFlags::PATH) && flags & OFlags::ACCMODE == OFlags::RDONLY
+                    })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 struct Payload {
     transfer: Transfer,
     marker: String,
@@ -96,9 +143,12 @@ impl Payload {
 }
 
 fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> bool) {
-    if transfer.started() && write_pipe(&fd, text.as_bytes(), valid).is_ok() {
+    if transfer.serving()
+        && target_pipe(transfer.pid, &fd)
+        && write_pipe(&fd, text.as_bytes(), &|| valid() && transfer.serving()).is_ok()
+    {
         // Arm before closing the descriptor (the target may wait for EOF).
-        transfer.complete();
+        transfer.complete(Reader::Target);
     }
 }
 
@@ -276,9 +326,15 @@ fn reject_missing_or_ambiguous_seats() {
 }
 
 #[test]
-fn proxy_body_transfer_requires_dispatch_and_valid_focus() -> Result<()> {
+fn target_body_transfer_requires_dispatch_and_valid_focus() -> Result<()> {
     use std::io::Read;
-    let transfer = Transfer::new(u32::MAX);
+    let unrelated = Transfer::new(u32::MAX);
+    unrelated.begin();
+    let (mut reader, writer) = std::io::pipe()?;
+    serve_body(writer.into(), &unrelated, "1", &|| true);
+    assert_eq!(reader.read(&mut [0])?, 0);
+    assert!(!unrelated.target_read());
+    let transfer = Transfer::new(std::process::id());
     let payload = Payload {
         transfer: transfer.clone(),
         marker: "marker".into(),
@@ -296,16 +352,16 @@ fn proxy_body_transfer_requires_dispatch_and_valid_focus() -> Result<()> {
     };
     assert!(read(TEXT[0], true)?.is_empty());
     transfer.begin();
-    assert!(!transfer.sent());
+    assert!(!transfer.target_read());
     assert_eq!(read(HINT, true)?, b"secret");
     assert_eq!(read("marker", true)?, [1]);
     let (reader, writer) = std::io::pipe()?;
     drop(reader);
     serve_body(writer.into(), &transfer, "1", &|| true);
     assert!(read(TEXT[0], false)?.is_empty());
-    assert!(!transfer.sent());
+    assert!(!transfer.target_read());
     assert_eq!(read(TEXT[0], true)?, b"1");
-    assert!(transfer.sent());
-    assert!(!Transfer::new(transfer.pid).sent());
+    assert!(transfer.target_read());
+    assert!(!Transfer::new(transfer.pid).target_read());
     Ok(())
 }

@@ -16,49 +16,64 @@ use wl_clipboard_rs::{
     paste::{self, ClipboardType::Regular, Seat::Specific},
 };
 use x11rb::wrapper::ConnectionExt as _;
+const READ_WINDOW: Duration = Duration::from_millis(1100);
 const LIMIT: usize = 16 * 1024 * 1024;
 // One per paste. Never reuse evidence from a previous selection, even for
-// identical text. Only native X11 binds a reader PID.
+// identical text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Reader {
+    Target,
+    Bridge,
+}
+
+#[derive(Default)]
+struct Conversion {
+    reader: std::sync::Mutex<Option<Reader>>,
+    ready: std::sync::Condvar,
+}
+
 #[derive(Clone)]
 pub(super) struct Transfer {
     pub pid: u32,
-    started: Arc<AtomicBool>,
-    sent: Arc<AtomicBool>,
+    started: Arc<std::sync::OnceLock<Instant>>,
+    conversion: Arc<Conversion>,
 }
 impl Transfer {
     pub fn new(pid: u32) -> Self {
         Self {
             pid,
             started: Arc::default(),
-            sent: Arc::default(),
+            conversion: Arc::default(),
         }
     }
     // Only requests observed from the V keydown onwards count.
     pub fn begin(&self) {
-        self.started.store(true, Ordering::Release);
+        self.started.get_or_init(Instant::now);
     }
     pub fn started(&self) -> bool {
-        self.started.load(Ordering::Acquire)
+        self.started.get().is_some()
     }
-    pub fn complete(&self) {
-        self.sent.store(true, Ordering::Release);
+    pub fn serving(&self) -> bool {
+        self.started
+            .get()
+            .is_some_and(|t| t.elapsed() < READ_WINDOW)
     }
-    pub fn sent(&self) -> bool {
-        self.sent.load(Ordering::Acquire)
+    pub fn complete(&self, reader: Reader) {
+        self.conversion.reader.lock().unwrap().get_or_insert(reader);
+        self.conversion.ready.notify_one();
     }
-}
-// Matching AT-SPI events are accepted only after the transfer. Require
-// both proofs here too, even if an acknowledgement callback is replaced.
-fn delivered(
-    transfer: &Transfer,
-    result: Result<(), Reason>,
-    confirmed: impl FnOnce() -> bool,
-) -> Result<(), Reason> {
-    result?;
-    if confirmed() && transfer.sent() {
-        Ok(())
-    } else {
-        Err(Reason::Partial)
+    pub fn target_read(&self) -> bool {
+        *self.conversion.reader.lock().unwrap() == Some(Reader::Target)
+    }
+    fn wait_for_reader(&self) -> Option<Reader> {
+        let left = READ_WINDOW.saturating_sub(self.started.get()?.elapsed());
+        let state = self.conversion.reader.lock().unwrap();
+        let (reader, _) = self
+            .conversion
+            .ready
+            .wait_timeout_while(state, left, |r| r.is_none())
+            .unwrap();
+        *reader
     }
 }
 
@@ -80,7 +95,6 @@ fn client_pid(c: &RustConnection, client: Window) -> Option<u32> {
         .flatten()
 }
 
-#[cfg(test)]
 pub(super) fn focused_client(pid: u32) -> Option<Window> {
     let (c, _) = x11rb::connect(None).ok()?;
     let focus = c.get_input_focus().ok()?.reply().ok()?.focus;
@@ -95,19 +109,32 @@ impl Drop for StopServing<'_> {
     }
 }
 
-// A successful write to any reader (including a compositor bridge) is
-// enough on Wayland. No reader means no text left the process at all.
-fn portal_delivery(transfer: &Transfer, result: Result<(), Reason>) -> Result<(), Reason> {
-    if transfer.started() {
-        thread::sleep(Duration::from_millis(350));
-    }
-    eprintln!(
-        "[Wayland] paste_started={} clipboard_sent={}",
-        transfer.started(),
-        transfer.sent()
-    );
+// Only confirmed consumption or a transaction that never dispatched may
+// replace the temporary selection with the user's old (possibly private) data.
+fn may_restore(transfer: &Transfer, result: Result<(), Reason>) -> bool {
+    result.is_ok() || (!transfer.started() && result != Err(Reason::Partial))
+}
+
+fn delivery(
+    transfer: &Transfer,
+    result: Result<(), Reason>,
+    confirmed: impl FnOnce() -> bool,
+    portal: bool,
+) -> Result<(), Reason> {
     result?;
-    transfer.sent().then_some(()).ok_or(Reason::Partial)
+    // AT-SPI accepts only a matching event after a direct conversion.
+    // No event interface is required for a bounded Wayland paste attempt.
+    let receipt = confirmed() && transfer.target_read();
+    if !portal {
+        return receipt.then_some(()).ok_or(Reason::Partial);
+    }
+    let reader = transfer.wait_for_reader();
+    eprintln!("[Wayland] clipboard_reader={reader:?} receipt={receipt}");
+    match reader {
+        Some(Reader::Target) if receipt => Ok(()),
+        Some(Reader::Target) => Err(Reason::Unverified),
+        Some(Reader::Bridge) | None => Err(Reason::Partial),
+    }
 }
 
 pub(super) fn transaction(
@@ -123,10 +150,26 @@ pub(super) fn transaction(
         return Err(Reason::Changed);
     }
     let portal = wayland();
-    if portal && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)? {
-        return wayland_transaction(seat, transfer, text, valid, send);
+    if transfer.pid == 0 {
+        return Err(Reason::Unknown);
     }
-    // GNOME without data-control can bridge a temporary XWayland selection.
+    // XWayland hides the X requestor behind the compositor's Wayland
+    // pipe. Serve a focused X client directly, checking XRes on every read.
+    let x_focus = portal.then(|| focused_client(transfer.pid)).flatten();
+    if portal
+        && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)?
+        && x_focus.is_none()
+    {
+        return wayland_transaction(seat, transfer, text, valid, confirmed, send);
+    }
+    // Without data-control only the actual compositor may bridge for a
+    // native Wayland target. Even then its read is never a target receipt.
+    let bridge = if portal && x_focus.is_none() {
+        Some(seat::compositor().map_err(|_| Reason::Unsupported)?)
+    } else {
+        None
+    };
+    let valid = || valid() && x_focus.is_none_or(|w| focused_client(transfer.pid) == Some(w));
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
         return Err(Reason::Changed);
@@ -137,7 +180,7 @@ pub(super) fn transaction(
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
         let offer = Offer {
-            portal,
+            bridge,
             text,
             transfer,
             done: &done,
@@ -146,18 +189,14 @@ pub(super) fn transaction(
         let x_ref = &x;
         let worker = scope.spawn(move || x_ref.serve(Some(&offer)));
         let stop = StopServing(&done);
-        let result = if portal {
-            portal_delivery(transfer, send(&current))
-        } else {
-            delivered(transfer, send(&current), confirmed)
-        };
+        let result = delivery(transfer, send(&current), confirmed, portal);
         drop(stop);
         let _ = worker.join();
         result
     });
     // Never leave an unconfirmed draft globally readable. Drop ownership
     // instead of substituting the old clipboard under a delayed paste.
-    if (portal || result != Err(Reason::Partial)) && x.owns() && !x.saved.is_empty() {
+    if may_restore(transfer, result) && x.owns() && !x.saved.is_empty() {
         thread::spawn(move || {
             let _ = x.serve(None);
         });
@@ -237,6 +276,7 @@ fn wayland_transaction(
     transfer: &Transfer,
     text: &str,
     valid: &(dyn Fn() -> bool + Sync),
+    confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
     let mimes = types(&seat.name).map_err(|_| Reason::Unsupported)?;
@@ -275,9 +315,9 @@ fn wayland_transaction(
             }
         });
         let _stop = StopServing(&done);
-        portal_delivery(transfer, send(&|| ours() && valid()))
+        delivery(transfer, send(&|| ours() && valid()), confirmed, true)
     });
-    if ours() {
+    if may_restore(transfer, result) && ours() {
         let restored = if saved.is_empty() {
             copy::clear(copy::ClipboardType::Regular, scope)
         } else {
@@ -298,19 +338,27 @@ x11rb::atom_manager! {
     }
 }
 struct Offer<'a> {
-    portal: bool,
+    bridge: Option<u32>,
     transfer: &'a Transfer,
     text: &'a str,
     done: &'a AtomicBool,
     valid: &'a (dyn Fn() -> bool + Sync),
 }
 impl Offer<'_> {
-    fn allows(&self, pid: impl FnOnce() -> Option<u32>) -> bool {
-        self.transfer.started()
-            && (self.portal || pid() == Some(self.transfer.pid))
-            && !self.done.load(Ordering::Acquire)
-            && (self.valid)()
-            && !self.done.load(Ordering::Acquire)
+    fn reader(&self, pid: impl FnOnce() -> Option<u32>) -> Option<Reader> {
+        if !self.transfer.serving() || self.done.load(Ordering::Acquire) {
+            return None;
+        }
+        let pid = pid()?;
+        let reader = if pid == self.transfer.pid {
+            Reader::Target
+        } else if Some(pid) == self.bridge {
+            Reader::Bridge
+        } else {
+            return None;
+        };
+        ((self.valid)() && self.transfer.serving() && !self.done.load(Ordering::Acquire))
+            .then_some(reader)
     }
 }
 struct Selection {
@@ -321,7 +369,7 @@ struct Selection {
     saved: Vec<(Atom, GetPropertyReply)>,
 }
 impl Selection {
-    fn snapshot() -> Result<Self> {
+    fn open() -> Result<Self> {
         let (c, screen) = x11rb::connect(None)?;
         let atoms = Atoms::new(&c)?.reply()?;
         let window = c.generate_id()?;
@@ -340,19 +388,29 @@ impl Selection {
         )?
         .check()?;
         let previous = c.get_selection_owner(atoms.CLIPBOARD)?.reply()?.owner;
-        let mut x = Self {
+        Ok(Self {
             c,
             window,
             atoms,
             previous,
             saved: vec![],
-        };
-        if previous != 0 {
+        })
+    }
+    fn snapshot() -> Result<Self> {
+        let mut x = Self::open()?;
+        let atoms = x.atoms;
+        if x.previous != 0 {
             let deadline = Instant::now() + Duration::from_millis(550);
             let list = x.get(atoms.TARGETS, deadline)?;
             ensure!(list.value.len() <= 256, "剪贴板格式过多");
             let mut budget = LIMIT;
+            // KWin sometimes advertises an unreadable legacy STRING alias.
+            // Only tolerate that if UTF8_STRING was actually saved.
+            let mut missing_string = false;
             for target in list.value32().context("未知格式")? {
+                if x.saved.iter().any(|(a, _)| *a == target) {
+                    continue;
+                }
                 if [
                     atoms.TARGETS,
                     atoms.SAVE_TARGETS,
@@ -367,6 +425,10 @@ impl Selection {
                 // Some X11 clients advertise UTF8_STRING aliases but only
                 // implement conversion to the canonical target.
                 let data = match x.get(target, deadline) {
+                    Err(_) if target == Atom::from(AtomEnum::STRING) && wayland() => {
+                        missing_string = true;
+                        continue;
+                    }
                     Err(_) if [atoms.UTF8, atoms.UPPER].contains(&target) => {
                         x.get(atoms.UTF8_STRING, deadline)?
                     }
@@ -376,7 +438,11 @@ impl Selection {
                 budget -= data.value.len();
                 x.saved.push((target, data));
             }
-            ensure!(!x.saved.is_empty(), "无法读取剪贴板");
+            ensure!(
+                !x.saved.is_empty()
+                    && (!missing_string || x.saved.iter().any(|(a, _)| *a == atoms.UTF8_STRING)),
+                "无法读取剪贴板"
+            );
         }
         Ok(x)
     }
@@ -471,7 +537,7 @@ impl Selection {
                 self.c
                     .change_property8(PropMode::REPLACE, r.requestor, p, r.target, b"secret")?
                     .check()?;
-            } else if offer.allows(|| client_pid(&self.c, r.requestor)) {
+            } else if let Some(reader) = offer.reader(|| client_pid(&self.c, r.requestor)) {
                 self.c
                     .change_property8(
                         PropMode::REPLACE,
@@ -482,7 +548,7 @@ impl Selection {
                     )?
                     .check()?;
                 // Only arm after the server placed the bytes on the requestor.
-                offer.transfer.complete();
+                offer.transfer.complete(reader);
             } else {
                 p = 0;
             }
@@ -518,6 +584,20 @@ impl Selection {
         self.c.flush()?;
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn x_observer_denied() -> Result<()> {
+    let x = Selection::open()?;
+    ensure!(
+        x.get(
+            x.atoms.UTF8_STRING,
+            Instant::now() + Duration::from_millis(250)
+        )
+        .is_err(),
+        "非目标读取成功"
+    );
+    Ok(())
 }
 
 #[test]
@@ -558,13 +638,13 @@ fn isolated_wayland_selection() -> Result<()> {
             &transfer,
             "临时文字",
             &|| true,
-            || panic!("portal must not wait for AT-SPI"),
+            || transfer.target_read(),
             |valid| {
                 assert!(valid());
                 transfer.begin();
-                assert!(!transfer.sent());
+                assert!(!transfer.target_read());
                 assert_eq!(clip.get_text().unwrap(), "临时文字");
-                assert!(transfer.sent());
+                assert!(transfer.target_read());
                 if change {
                     clip.set_text("用户复制").unwrap();
                 }
@@ -586,13 +666,13 @@ fn isolated_wayland_selection() -> Result<()> {
         |valid| {
             assert!(valid());
             unrelated.begin();
-            assert_eq!(clip.get_text().unwrap(), "未确认");
+            assert!(!clip.get_text().is_ok_and(|s| s == "未确认"));
             Ok(())
         },
     );
-    assert_eq!(result, Ok(()));
-    assert!(unrelated.sent());
-    assert_eq!(clip.get_text()?, "用户复制");
+    assert_eq!(result, Err(Reason::Partial));
+    assert!(!unrelated.target_read());
+    assert!(!clip.get_text().is_ok_and(|s| s == "用户复制"));
     Ok(())
 }
 
@@ -637,8 +717,6 @@ fn isolated_xwayland_selection() -> Result<()> {
             Instant::now() + Duration::from_secs(1),
         )
     };
-    // KWin translates an EOF from the Wayland source into an empty X
-    // property instead of refusing the X conversion.
     let result = transaction(
         &transfer,
         "拒绝",
@@ -654,7 +732,7 @@ fn isolated_xwayland_selection() -> Result<()> {
         },
     );
     assert_eq!(result, Err(Reason::Partial));
-    assert!(!transfer.sent());
+    assert!(!transfer.target_read());
     assert!(!read().is_ok_and(|data| !data.value.is_empty()));
     for _ in 0..3 {
         let transfer = Transfer::new(pid);
@@ -662,7 +740,7 @@ fn isolated_xwayland_selection() -> Result<()> {
             &transfer,
             "正文",
             &|| true,
-            || transfer.sent(),
+            || transfer.target_read(),
             |valid| {
                 assert!(valid());
                 // Stand in for portal V keydown and an X application's hidden
@@ -680,6 +758,25 @@ fn isolated_xwayland_selection() -> Result<()> {
         );
         assert_eq!(result, Ok(()));
     }
+    let transfer = Transfer::new(pid);
+    let result = transaction(
+        &transfer,
+        "正文",
+        &|| true,
+        || transfer.target_read(),
+        |guard| {
+            assert!(guard());
+            transfer.begin();
+            assert_eq!(read().unwrap().value, "正文".as_bytes());
+            c.set_selection_owner(window, reader.atoms.CLIPBOARD, 0u32)
+                .unwrap()
+                .check()
+                .unwrap();
+            Ok(())
+        },
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(reader.owner()?, window);
     Ok(())
 }
 
@@ -689,39 +786,48 @@ fn temporary_body_requires_current_dispatch_reader_and_focus() {
     let done = AtomicBool::new(false);
     let focus = AtomicBool::new(true);
     let offer = Offer {
-        portal: false,
+        bridge: None,
         text: "临时",
         transfer: &transfer,
         done: &done,
         valid: &|| focus.load(Ordering::Acquire),
     };
-    assert!(!offer.allows(|| panic!("must not query XRes before dispatch")));
+    assert_eq!(
+        offer.reader(|| panic!("must not query XRes before dispatch")),
+        None
+    );
     transfer.begin();
-    assert!(!offer.allows(|| None));
-    assert!(!offer.allows(|| Some(99)));
-    assert!(offer.allows(|| Some(42)));
+    assert_eq!(offer.reader(|| None), None);
+    assert_eq!(offer.reader(|| Some(99)), None);
+    assert_eq!(offer.reader(|| Some(42)), Some(Reader::Target));
     focus.store(false, Ordering::Release);
-    assert!(!offer.allows(|| Some(42)));
+    assert_eq!(offer.reader(|| Some(42)), None);
     done.store(true, Ordering::Release);
     focus.store(true, Ordering::Release);
     let next = Transfer::new(42);
     next.begin();
-    assert!(!offer.allows(|| Some(42)));
-    assert!(!next.sent());
+    assert_eq!(offer.reader(|| Some(42)), None);
+    assert!(!next.target_read());
 }
 
 #[test]
 fn dispatch_or_read_alone_never_authorizes_restore() {
     let transfer = Transfer::new(std::process::id());
     transfer.begin();
-    assert_eq!(delivered(&transfer, Ok(()), || true), Err(Reason::Partial));
-    transfer.complete();
-    assert_eq!(delivered(&transfer, Ok(()), || false), Err(Reason::Partial));
     assert_eq!(
-        delivered(&transfer, Err(Reason::Partial), || true),
+        delivery(&transfer, Ok(()), || true, false),
         Err(Reason::Partial)
     );
-    assert_eq!(delivered(&transfer, Ok(()), || true), Ok(()));
+    transfer.complete(Reader::Target);
+    assert_eq!(
+        delivery(&transfer, Ok(()), || false, false),
+        Err(Reason::Partial)
+    );
+    assert_eq!(
+        delivery(&transfer, Err(Reason::Partial), || true, false),
+        Err(Reason::Partial)
+    );
+    assert_eq!(delivery(&transfer, Ok(()), || true, false), Ok(()));
 }
 
 #[cfg(test)]
@@ -732,7 +838,7 @@ pub(super) fn targets_without_consumption() -> Result<()> {
         &transfer,
         "仍在粘贴",
         &|| true,
-        || transfer.sent(),
+        || transfer.target_read(),
         |_| {
             transfer.begin();
             reader
@@ -750,30 +856,39 @@ pub(super) fn targets_without_consumption() -> Result<()> {
 }
 
 #[test]
-fn portal_allows_bridge_without_text_event_but_preserves_errors() {
-    let transfer = Transfer::new(0);
+fn portal_reader_identity_and_recovery() {
+    let transfer = Transfer::new(3);
     let done = AtomicBool::new(false);
     let offer = Offer {
-        portal: true,
+        bridge: Some(7),
         transfer: &transfer,
         done: &done,
         text: "",
         valid: &|| true,
     };
-    assert!(!offer.allows(|| None));
-    assert_eq!(
-        portal_delivery(&transfer, Err(Reason::Changed)),
-        Err(Reason::Changed)
-    );
+    assert_eq!(offer.reader(|| Some(7)), None);
+    assert!(may_restore(&transfer, Err(Reason::Changed)));
     transfer.begin();
-    assert!(offer.allows(|| None));
-    assert_eq!(portal_delivery(&transfer, Ok(())), Err(Reason::Partial));
-    transfer.complete();
-    assert_eq!(portal_delivery(&transfer, Ok(())), Ok(()));
+    assert_eq!(offer.reader(|| None), None);
+    assert_eq!(offer.reader(|| Some(99)), None);
+    assert_eq!(offer.reader(|| Some(7)), Some(Reader::Bridge));
+    assert!(!may_restore(&transfer, Err(Reason::Changed)));
+    transfer.complete(Reader::Target);
     assert_eq!(
-        portal_delivery(&transfer, Err(Reason::Partial)),
+        delivery(&transfer, Ok(()), || false, true),
+        Err(Reason::Unverified)
+    );
+    assert!(!may_restore(&transfer, Err(Reason::Unverified)));
+    assert_eq!(delivery(&transfer, Ok(()), || true, true), Ok(()));
+    let bridge = Transfer::new(3);
+    bridge.begin();
+    bridge.complete(Reader::Bridge);
+    assert!(!bridge.target_read());
+    assert_eq!(
+        delivery(&bridge, Ok(()), || true, true),
         Err(Reason::Partial)
     );
+    assert!(!may_restore(&transfer, Err(Reason::Partial)));
     done.store(true, Ordering::Release);
-    assert!(!offer.allows(|| None));
+    assert_eq!(offer.reader(|| Some(7)), None);
 }

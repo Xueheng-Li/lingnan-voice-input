@@ -26,6 +26,8 @@ struct Focus {
     generation: usize,
     locked: Option<bool>,
     role: Option<u32>,
+    window: Option<(u32, String)>,
+    probing: bool,
     target: Option<(Connection, Node)>,
 }
 impl Focus {
@@ -33,11 +35,13 @@ impl Focus {
         self.generation += 1;
         self.target = None;
         self.role = None;
+        self.window = None;
     }
     fn lock(&mut self, value: Option<bool>) {
         if self.locked != value {
             self.invalidate();
             self.locked = value;
+            self.probing = value == Some(false);
         }
     }
     fn portal(&self, generation: usize) -> Result<(), Reason> {
@@ -45,6 +49,7 @@ impl Focus {
             Some(true) => Err(Reason::Secure),
             None => Err(Reason::Unknown),
             Some(false) if self.role == Some(PASSWORD) => Err(Reason::Secure),
+            Some(false) if self.probing => Err(Reason::Unknown),
             Some(false) if generation != self.generation => Err(Reason::Changed),
             Some(false) => Ok(()),
         }
@@ -108,29 +113,46 @@ fn query<T: Send + 'static>(
     rx.recv_timeout(Duration::from_millis(100))
         .map_err(|_| Reason::Unknown)
 }
-// No AT-SPI bus or incomplete widget interfaces are common on Wayland.
-pub(super) fn portal_snapshot() -> Result<usize, Reason> {
+mod kwin;
+pub(super) fn portal_snapshot() -> Result<(usize, u32), Reason> {
     let (generation, target) = {
         let f = CURRENT.lock().unwrap();
         f.portal(f.generation)?;
         (f.generation, f.target.clone())
     };
-    let role = target.and_then(|(c, n)| {
-        query(async move {
-            Ok(access(&c, &n, "GetRole")
+    if let Some((c, n)) = target {
+        let (role, pid) = query(async move {
+            let role: u32 = access(&c, &n, "GetRole").await?.body().deserialize()?;
+            if role == PASSWORD {
+                return Ok((role, 0));
+            }
+            let flags = state(&c, &n).await?;
+            ensure!(
+                flags & FOCUSED != 0 && (!matches!(role, 61 | 79) || flags & EDITABLE != 0),
+                "焦点已改变或只读"
+            );
+            let pid = zbus::fdo::DBusProxy::new(&c)
                 .await?
-                .body()
-                .deserialize::<u32>()?)
-        })
-        .ok()
-    });
+                .get_connection_unix_process_id(n.0.as_str().try_into()?)
+                .await?;
+            Ok((role, pid))
+        })?;
+        let mut f = CURRENT.lock().unwrap();
+        f.portal(generation)?;
+        f.role = Some(role);
+        f.portal(generation)?;
+        return Ok((generation, pid));
+    }
+    // A missing widget does not authorize arbitrary data-control readers.
+    // Detach cleanup from query's timeout so KWin can always unload the script.
+    let window = query(async { tokio::spawn(kwin::active()).await? })?;
     let mut f = CURRENT.lock().unwrap();
     f.portal(generation)?;
-    if role.is_some() {
-        f.role = role;
+    if f.window.as_ref() != Some(&window) {
+        f.invalidate();
+        f.window = Some(window.clone());
     }
-    f.portal(generation)?;
-    Ok(generation)
+    Ok((f.generation, window.0))
 }
 
 pub(super) fn terminal(generation: usize) -> bool {
@@ -209,7 +231,7 @@ pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<R
                     if CURRENT.lock().unwrap().generation != generation {
                         break;
                     }
-                    if transfer.sent() && inserted(&event, &expected) {
+                    if transfer.target_read() && inserted(&event, &expected) {
                         let _ = tx.send(());
                         break;
                     }
@@ -270,11 +292,7 @@ async fn watch() -> Result<()> {
         .build();
     let mut events = MessageStream::for_match_rule(m, &c, Some(128)).await?;
     let registry = Proxy::new(&c, REGISTRY, "/org/a11y/atspi/registry", REGISTRY).await?;
-    let mut subscriptions = vec!["object:state-changed:focused"];
-    if !super::wayland() {
-        subscriptions.push("object:text-changed:insert");
-    }
-    for event in subscriptions {
+    for event in ["object:state-changed:focused", "object:text-changed:insert"] {
         let _: () = registry
             .call("RegisterEvent", &(event, Vec::<String>::new(), ""))
             .await?;
@@ -291,7 +309,6 @@ async fn watch() -> Result<()> {
             msg=events.next()=>{
                 let event=msg.context("焦点监视中断")??;
                 let (_,focused):(String,i32)=event.body().deserialize_unchecked()?;
-                probing=false;
                 let header=event.header();
                 let node=(header.sender().context("无来源")?.to_string(),header.path().context("无路径")?.to_owned().into());
                 let mut f=CURRENT.lock().unwrap();
@@ -299,6 +316,8 @@ async fn watch() -> Result<()> {
                 if super::wayland() && focused == 0 && f.target.as_ref().is_none_or(|(_, n)| *n != node) {
                     continue;
                 }
+                probing=false;
+                f.probing=false;
                 f.invalidate();
                 if focused!=0{
                     f.target=Some((c.clone(),node));
@@ -307,6 +326,7 @@ async fn watch() -> Result<()> {
             result=&mut probe,if probing=>{
                 probing=false;
                 let mut f=CURRENT.lock().unwrap();
+                f.probing=false;
                 if f.generation==epoch && let Ok(Ok(node))=result{
                     f.invalidate();
                     f.target=Some((c.clone(),node));
@@ -335,6 +355,7 @@ async fn monitor() -> Result<()> {
                 if !super::wayland() {
                     break;
                 }
+                CURRENT.lock().unwrap().probing = false;
                 // Losing accessibility must not drop the lock subscription
                 // or erase a known password role. Retry independently.
                 tokio::select! {
@@ -387,6 +408,8 @@ fn portal_requires_unlock_and_respects_known_role_and_focus() {
     assert_eq!(f.portal(0), Err(Reason::Unknown));
     f.lock(Some(false));
     let epoch = f.generation;
+    assert_eq!(f.portal(epoch), Err(Reason::Unknown));
+    f.probing = false;
     assert_eq!(f.portal(epoch), Ok(()));
     f.role = Some(TERMINAL);
     assert_eq!(f.portal(epoch), Ok(()));
@@ -398,4 +421,9 @@ fn portal_requires_unlock_and_respects_known_role_and_focus() {
     assert_eq!(f.portal(f.generation), Err(Reason::Secure));
     f.lock(None);
     assert_eq!(f.portal(f.generation), Err(Reason::Unknown));
+    f.lock(Some(false));
+    assert_eq!(f.portal(f.generation), Err(Reason::Unknown));
+    f.probing = false;
+    assert_eq!(f.portal(epoch), Err(Reason::Changed));
+    assert_eq!(f.portal(f.generation), Ok(()));
 }

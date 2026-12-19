@@ -43,10 +43,24 @@ fn isolated_display() -> Result<(Process, String)> {
 #[test]
 #[ignore = "requires Xvfb and X11 runtime libraries"]
 fn menu_launch_without_tray_or_terminal_has_a_closeable_control_window() -> Result<()> {
+    control_window(false)?;
+    control_window(true)
+}
+
+fn control_window(stale: bool) -> Result<()> {
     let (_server, display) = isolated_display()?;
     let dir = tempfile::tempdir()?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"));
+    if stale {
+        let path = dir.path().join("stale.json");
+        std::fs::write(
+            &path,
+            r#"{"asrCredential":"abababab-1212-4123-8aaa-000000000000"}"#,
+        )?;
+        command.arg("--config").arg(path).env_remove("ASR_API_KEY");
+    }
     let mut child = Process(
-        Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
+        command
             .env("DISPLAY", &display)
             .env("XDG_SESSION_TYPE", "x11")
             .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/missing")

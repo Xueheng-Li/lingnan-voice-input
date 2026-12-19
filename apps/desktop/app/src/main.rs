@@ -293,7 +293,6 @@ impl Args {
     fn graphical(&self) -> bool {
         self.settings || self.hotwords || self.gui_demo
     }
-    #[cfg(any(windows, test))]
     fn resident(&self) -> bool {
         !self.graphical()
             && !self.list_devices
@@ -413,13 +412,22 @@ async fn run(args: Args) -> Result<()> {
             .transpose()?;
         Ok((primary, fallback))
     };
-    clients(&config)?;
+    // A missing keyring entry must not take the repair UI down with it.
+    // Start still re-reads and validates both clients before opening the mic.
+    let initial_status = match clients(&config) {
+        Ok(_) => "待命",
+        Err(e) if args.resident() && !args.stdout && config.asr_credential.is_some() => {
+            eprintln!("听写设置错误 {e}");
+            "请打开服务地址设置，检查访问令牌或恢复默认"
+        }
+        Err(e) => return Err(e),
+    };
     let (tx, mut rx, fence) = lingnan_platform::desktop::channel();
     let _raw = std::io::stdin()
         .is_terminal()
         .then(|| terminal(tx.clone(), config.terminal_gestures))
         .transpose()?;
-    let (status, updates) = tokio::sync::watch::channel("待命".to_owned());
+    let (status, updates) = tokio::sync::watch::channel(initial_status.to_owned());
     #[cfg(target_os = "linux")]
     if !args.stdout {
         lingnan_platform::linux::init_insertion();
@@ -522,7 +530,7 @@ async fn run(args: Args) -> Result<()> {
                     Err(e) if args.stdout => return Err(e),
                     Err(e) => {
                         fence.commit(id);
-                        let label = "无法读取听写设置，请检查配置或重启".to_string();
+                        let label = "无法读取听写设置，请检查配置与访问令牌或恢复默认".to_string();
                         ui.show(Message::State(Face::Terminal(Tone::Error, label.clone())));
                         ui.status.send_replace(label);
                         eprintln!("听写设置错误 {e}\r");

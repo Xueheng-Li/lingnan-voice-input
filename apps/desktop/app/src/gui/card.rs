@@ -13,7 +13,28 @@ pub struct View {
     clipboard: Clipboard,
     generation: u64,
 }
-fn header(item: &Card, n: usize) -> (String, String) {
+fn row_warning(item: &Card) -> Option<&'static str> {
+    match (item.possible_prefix, item.reason) {
+        (true, Reason::Incomplete) => Some("残稿 · 可能已输入部分文字，请核对"),
+        (true, Reason::Secure | Reason::Unknown | Reason::Elevated) => {
+            Some("仅手动复制 · 可能已输入部分文字，请核对")
+        }
+        (true, Reason::Unverified) => Some("目标已读取，尚未确认插入"),
+        (true, _) => Some("可能已输入部分文字，请核对"),
+        (false, Reason::Incomplete) => Some("残稿，请核对"),
+        _ => None,
+    }
+}
+
+fn header(batch: &[Card]) -> (String, String) {
+    let n = batch.len();
+    if n > 1 && batch.iter().any(|card| card.possible_prefix) {
+        return (
+            format!("{n} 段听写待核对"),
+            "全部复制包含可能已输入的文字，请先核对，避免重复粘贴".into(),
+        );
+    }
+    let item = batch.last().unwrap();
     let (title, detail) = match item.reason {
         Reason::Secure => (
             "安全输入已开启，没有粘贴",
@@ -44,6 +65,12 @@ fn header(item: &Card, n: usize) -> (String, String) {
         (format!("{n} 段没有插入"), format!("最近一段：{detail}"))
     } else {
         (title.into(), detail.into())
+    }
+}
+fn copy_selection(cards: &Cards, index: Option<usize>, write: impl FnOnce(&str) -> bool) -> bool {
+    match index {
+        Some(i) => write(&cards.batch[i].text),
+        None => write(&cards.combined()),
     }
 }
 impl View {
@@ -94,11 +121,9 @@ impl View {
         }
     }
     fn copy(&mut self, index: Option<usize>, now: u64) {
-        let ok = match index {
-            Some(i) => self.clipboard.write(&self.cards.batch[i].text),
-            None => self.clipboard.write(&self.cards.combined()),
-        }
-        .is_ok();
+        let ok = copy_selection(&self.cards, index, |text| {
+            self.clipboard.write(text).is_ok()
+        });
         if let Some(i) = index {
             self.row_feedback.insert(i, (ok, now + 1600));
         } else {
@@ -117,6 +142,12 @@ impl View {
                 "Preview unavailable. This batch may contain private text ({} segments).",
                 self.cards.batch.len()
             ));
+            if self.cards.batch.iter().any(|c| c.possible_prefix) {
+                ui.colored_label(
+                    AMBER,
+                    "Some text may already be inserted. Check before pasting.",
+                );
+            }
             ui.horizontal(|ui| {
                 let label = match self.feedback {
                     Some((true, _)) => "Copied",
@@ -131,7 +162,7 @@ impl View {
                 }
             });
         });
-        160
+        196
     }
     pub fn draw(&mut self, ui: &mut Ui, now: u64) -> u32 {
         let n = self.cards.batch.len();
@@ -139,7 +170,7 @@ impl View {
             return 160;
         };
         let (title, detail) = if n > 1 {
-            header(item, n)
+            header(&self.cards.batch)
         } else if item.possible_prefix
             && (cfg!(target_os = "linux")
                 || matches!(item.scope, lingnan_core::insertion::CardScope::Session(_)))
@@ -148,6 +179,7 @@ impl View {
                 Reason::Secure => "涉及安全输入，仅可手动复制",
                 Reason::Incomplete => "转写不完整，请核对残稿",
                 Reason::Elevated | Reason::Unknown => "安全状态不明，仅可手动复制",
+                Reason::Unverified => "目标已读取，尚未确认插入",
                 _ if self.auto_copied => "已复制全文",
                 _ => "听写全文",
             };
@@ -158,7 +190,7 @@ impl View {
                 "已复制，可直接 Ctrl+V，终端通常用 Ctrl+Shift+V".into(),
             )
         } else {
-            header(item, n)
+            header(&self.cards.batch)
         };
         let mut action = None;
         let mut close = false;
@@ -185,6 +217,11 @@ impl View {
                         .max_height(144.)
                         .show(ui, |ui| {
                             for (i, card) in self.cards.batch.iter().enumerate() {
+                                if n > 1
+                                    && let Some(warning) = row_warning(card)
+                                {
+                                    ui.colored_label(AMBER, RichText::new(warning).size(12.));
+                                }
                                 ui.horizontal_top(|ui| {
                                     let width = ui.available_width() - if n > 1 { 55. } else { 0. };
                                     ui.allocate_ui(vec2(width, 18.), |ui| {
@@ -241,7 +278,10 @@ fn new_private_text_does_not_inherit_copy_feedback() {
         reason: Reason::Secure,
         possible_prefix: false,
     };
-    assert_eq!(header(&item, 1).0, "安全输入已开启，没有粘贴");
+    assert_eq!(
+        header(std::slice::from_ref(&item)).0,
+        "安全输入已开启，没有粘贴"
+    );
     let mut view = View::default();
     view.show(Some(item.clone()), 0);
     view.feedback = Some((true, 1600));
@@ -253,4 +293,61 @@ fn new_private_text_does_not_inherit_copy_feedback() {
     assert_eq!(view.label(None), "全部复制");
     assert_eq!(view.cards.combined(), "甲甲");
     assert!(view.feedback.is_none());
+}
+
+#[test]
+fn batch_warning_survives_reordering_reopen_and_copy() {
+    use lingnan_core::insertion::CardScope;
+    for reverse in [false, true] {
+        let mut view = View::default();
+        let mut cards = [
+            Card {
+                scope: CardScope::Session(1),
+                text: "前缀和全文".into(),
+                reason: Reason::Partial,
+                possible_prefix: true,
+            },
+            Card {
+                scope: CardScope::Session(2),
+                text: "残稿".into(),
+                reason: Reason::Incomplete,
+                possible_prefix: false,
+            },
+            Card {
+                scope: CardScope::Session(3),
+                text: "普通".into(),
+                reason: Reason::Unsupported,
+                possible_prefix: false,
+            },
+        ];
+        if reverse {
+            cards.reverse();
+        }
+        for card in cards.iter().cloned() {
+            view.show(Some(card), 0);
+        }
+        for reopened in [false, true] {
+            if reopened {
+                view.cards.batch.clear();
+                view.show(None, 10);
+            }
+            let (title, detail) = header(&view.cards.batch);
+            assert!(!title.contains("没有插入") && detail.contains("避免重复"));
+            for (i, item) in view.cards.batch.iter().enumerate() {
+                if item.possible_prefix {
+                    assert!(row_warning(item).unwrap().contains("可能已输入"));
+                }
+                if item.reason == Reason::Incomplete {
+                    assert!(row_warning(item).unwrap().contains("残稿"));
+                }
+                assert!(copy_selection(&view.cards, Some(i), |s| s == cards[i].text));
+            }
+            assert!(copy_selection(&view.cards, None, |s| s
+                == if reverse {
+                    "普通残稿前缀和全文"
+                } else {
+                    "前缀和全文残稿普通"
+                }));
+        }
+    }
 }
