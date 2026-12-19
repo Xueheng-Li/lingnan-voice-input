@@ -17,6 +17,8 @@ CLIPS = ["wake_inline.wav", "long_task.wav", "wake_tail.wav"]
 
 @pytest.mark.slow
 def test_bounded_matches_generate_transcription():
+    for name in CLIPS:
+        assert os.path.isfile(os.path.join(FIXTURES, name)), f"fixture missing: {name}"
     from mlx_audio.stt.generate import generate_transcription
 
     m = server._on_mlx  # noqa: F841  (import check)
@@ -27,8 +29,6 @@ def test_bounded_matches_generate_transcription():
     assert server._check_guard_features(model) == []
     for name in CLIPS:
         path = os.path.join(FIXTURES, name)
-        if not os.path.exists(path):
-            pytest.skip(f"fixture missing: {name}")
         mt = server.max_tokens_for(server.audio_seconds(path))
         new = ex.submit(server._transcribe_bounded, model, path, max_tokens=mt).result()
         old = ex.submit(generate_transcription, model=model, audio=path, max_tokens=mt).result()

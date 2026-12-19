@@ -1,0 +1,150 @@
+name: Windows & Linux CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HF_HUB_OFFLINE: "1"
+  TRANSFORMERS_OFFLINE: "1"
+  PYTHONUTF8: "1"
+  RUN_SLOW: "0"
+
+defaults:
+  run:
+    working-directory: services/local-asr
+
+jobs:
+  native:
+    name: Desktop & ASR / ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Create local environment
+        run: uv venv --managed-python --python 3.13
+      - name: Install test dependencies
+        run: "uv pip install --only-binary :all: -r requirements-test.txt"
+      - name: Verify Windows jobs directory ACL
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:ASR_JOBS_DIR = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          uv run --offline --no-project python -c "import server; server._ensure_jobs_dir()"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $user = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          # CPython mkdir(0700) uses OWNER RIGHTS, Administrators and SYSTEM.
+          $ownerRights = 'S-1-3-4'
+          $allowed = @($user, $ownerRights, 'S-1-5-32-544', 'S-1-5-18')
+          $acl = Get-Acl -LiteralPath $env:ASR_JOBS_DIR
+          $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+          $grants = @($rules | Where-Object { $_.AccessControlType -eq 'Allow' })
+          if (-not $acl.AreAccessRulesProtected) { throw "Unexpected ACL inheritance" }
+          if ($user -notin $grants.IdentityReference.Value -and $ownerRights -notin $grants.IdentityReference.Value) {
+            throw "Missing owner ACE"
+          }
+          foreach ($grant in $grants) {
+            if ($grant.IdentityReference.Value -notin $allowed) { throw "Unexpected jobs directory access" }
+          }
+      - name: Offline ASR tests
+        run: uv run --offline --no-project python -m pytest tests -q -m "not slow"
+
+      - name: Install Linux audio headers and isolated X11 smoke test runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev pkg-config xvfb libx11-xcb1 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 fontconfig fonts-dejavu-core fonts-noto-cjk
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check native Rust host
+        shell: bash
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          rustc -vV
+          case "$RUNNER_LABEL" in
+            ubuntu-latest) host=x86_64-unknown-linux-gnu ;;
+            ubuntu-24.04-arm) host=aarch64-unknown-linux-gnu ;;
+            windows-latest) host=x86_64-pc-windows-msvc ;;
+            windows-11-arm) host=aarch64-pc-windows-msvc ;;
+            *) exit 1 ;;
+          esac
+          rustc -vV | tr -d '\r' | grep -Fx "host: $host"
+      - name: Check desktop formatting
+        working-directory: apps/desktop
+        run: cargo fmt --all --check
+      - name: Build desktop
+        working-directory: apps/desktop
+        run: cargo build --workspace --locked
+      - name: Test desktop
+        working-directory: apps/desktop
+        run: cargo test --workspace --locked
+      - name: Check overlay focus and explicit copy on an isolated display
+        if: runner.os == 'Linux'
+        working-directory: apps/desktop
+        run: |
+          cargo test --locked -p lingnan-voice-desktop limited_fontconfig -- --ignored
+          cargo test --locked -p lingnan-voice-desktop --test gui -- --ignored
+      - name: Lint desktop
+        working-directory: apps/desktop
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  fedora:
+    name: Desktop & ASR / Fedora (container)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    timeout-minutes: 25
+    steps:
+      - name: Install RPM prerequisites
+        working-directory: /
+        run: |
+          dnf -y --setopt=install_weak_deps=False install git-core tar gzip gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile
+          # GUI libraries are loaded at runtime. Check this build without X11/Wayland headers or a display.
+          pkg-config --modversion alsa
+          command -v bash && command -v curl
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.6"
+          enable-cache: false
+      - name: Run offline ASR suite on Fedora
+        run: |
+          uv venv --managed-python --python 3.13
+          uv pip install --only-binary :all: -r requirements-test.txt
+          uv run --offline --no-project python -m pytest tests -q -m "not slow"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check Fedora Rust host
+        run: |
+          rustc -vV
+          rustc -vV | grep -Fx "host: x86_64-unknown-linux-gnu"
+      - name: Check desktop formatting
+        working-directory: apps/desktop
+        run: cargo fmt --all --check
+      - name: Build desktop
+        working-directory: apps/desktop
+        run: cargo build --workspace --locked
+      - name: Test desktop
+        working-directory: apps/desktop
+        run: cargo test --workspace --locked
+      - name: Lint desktop
+        working-directory: apps/desktop
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings

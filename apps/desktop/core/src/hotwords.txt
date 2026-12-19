@@ -1,0 +1,30 @@
+Qwen3-ASR
+Silero VAD
+CoreML
+SwiftUI
+AVAudioEngine
+Apple Silicon
+ScreenCaptureKit
+MLX
+vLLM
+FastAPI
+Uvicorn
+OpenAI
+Claude Code
+Codex
+Cursor
+Model Context Protocol
+AI Agent
+GitHub
+Xcode
+Markdown
+WebDAV
+iCloud
+语音识别
+语音转写
+说话人识别
+实时转写
+混合模式
+热词偏置
+会议纪要
+智能体
