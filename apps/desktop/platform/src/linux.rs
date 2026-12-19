@@ -20,12 +20,26 @@ use lingnan_core::insertion::{Attempt, Target, check};
 
 pub struct Native;
 impl Desktop for Native {
+    fn delivery_timeout(&self) -> std::time::Duration {
+        // Include portal IPC, rich clipboard snapshot and restoration.
+        std::time::Duration::from_secs(if wayland() { 4 } else { 2 })
+    }
     fn target(&self) -> Bound {
+        if wayland()
+            && let window @ 1.. = remote::epoch()
+        {
+            // A portal target can be behind a proxy or have no accessible PID.
+            return Ok(Target {
+                pid: 0,
+                window,
+                focus: focus::portal_snapshot()?,
+            });
+        }
         let (generation, pid) = focus::snapshot()?;
         // Wayland has no global window handle. Bind to the grant generation
         // and observed focus epoch. Epoch zero supports copy only.
         let window = if wayland() {
-            remote::epoch()
+            0
         } else {
             let (c, _) = x11rb::connect(None).map_err(|_| Reason::Unknown)?;
             let xid = c
@@ -57,15 +71,21 @@ impl Desktop for Native {
             }
             let current = || valid() && self.target() == b && valid();
             let transfer = clipboard::Transfer::new(target.pid);
-            let receipt = focus::arm(target.focus, text, transfer.clone())?;
+            let receipt = if wayland() {
+                None
+            } else {
+                Some(focus::arm(target.focus, text, transfer.clone())?)
+            };
             let result = clipboard::transaction(
                 &transfer,
                 text,
                 &current,
-                || receipt.confirmed(),
+                || receipt.is_some_and(|r| r.confirmed()),
                 |guard| {
                     if wayland() {
-                        remote::paste(target.window, guard, || transfer.begin())
+                        remote::paste(target.window, focus::terminal(target.focus), guard, || {
+                            transfer.begin()
+                        })
                     } else if guard() {
                         paste_guarded(target.window as u32, guard, || transfer.begin())
                             .map_err(|_| Reason::Partial)
@@ -78,6 +98,12 @@ impl Desktop for Native {
             check(b, self.target())?;
             result.map(|()| target)
         })();
+        if wayland() {
+            eprintln!(
+                "[Wayland] portal_paste dispatched={dispatched} result={:?}",
+                result.map(|_| ())
+            );
+        }
         Attempt { dispatched, result }
     }
     fn guarded(&self, b: Bound, text: Option<&str>, valid: &(dyn Fn() -> bool + Sync)) -> Bound {
@@ -266,7 +292,21 @@ fn item(row: Row) -> ksni::MenuItem<Tray> {
             event,
         } => {
             let activate = Box::new(move |s: &mut Tray| s.0.emit(event));
-            if let Some(checked) = checked {
+            // D-Bus menu hosts may optimistically toggle a CheckmarkItem.
+            // A read-only status belongs to the editor command's label.
+            if matches!(event, Event::Settings(true)) {
+                StandardItem {
+                    label: if checked == Some(true) {
+                        format!("✓ {label}")
+                    } else {
+                        label
+                    },
+                    enabled,
+                    activate,
+                    ..Default::default()
+                }
+                .into()
+            } else if let Some(checked) = checked {
                 CheckmarkItem {
                     label: escape(label),
                     checked,
@@ -287,6 +327,49 @@ fn item(row: Row) -> ksni::MenuItem<Tray> {
         }
     }
 }
+#[test]
+fn hotword_status_is_a_command_even_on_repeated_activation() {
+    let (events, mut rx, _) = crate::desktop::channel();
+    let mut tray = Tray(events, String::new(), (None, false), tray::State::default());
+    tray.3.gui = true;
+    for enabled in [false, true] {
+        tray.3.refresh(&lingnan_core::config::Config {
+            hotword_enabled: enabled,
+            ..Default::default()
+        });
+        let row = tray
+            .3
+            .menu("", None, false, false)
+            .into_iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    Row::Action {
+                        event: Event::Settings(true),
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        let ksni::MenuItem::Standard(command) = item(row) else {
+            panic!("toggleable editor")
+        };
+        assert_eq!(
+            command.label,
+            if enabled {
+                "✓ 编辑 ASR 热词库…"
+            } else {
+                "编辑 ASR 热词库…"
+            }
+        );
+        for _ in 0..2 {
+            (command.activate)(&mut tray);
+            assert!(matches!(rx.try_recv(), Ok(Event::Settings(true))));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+}
+
 impl ksni::Tray for Tray {
     fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
         false

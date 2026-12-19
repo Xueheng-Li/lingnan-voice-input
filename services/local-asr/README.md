@@ -1,20 +1,24 @@
 # Local ASR Service
 
-基于 Apple Silicon MLX 与 `Qwen3-ASR-1.7B-8bit` 的本地语音识别服务，提供兼容 OpenAI 的 `/v1/audio/transcriptions`、`/v1/models` 与异步会议转写任务 `/v1/jobs` 接口。
+本地语音识别服务支持 Apple Silicon MLX、独显 Transformers 和纯 CPU 推理，提供兼容 OpenAI 的 `/v1/audio/transcriptions`、`/v1/models` 与异步会议转写任务 `/v1/jobs` 接口。
 
 ## 后端选择与跨平台启动
 
-默认 `auto` 在 Apple Silicon 选择 MLX，在 Linux / Windows 的 PyTorch 检测到 CUDA 或 ROCm 时选择 Transformers，其他情况选择 CPU。显式 `python server.py --backend cpu` 优先于 `ASR_BACKEND`。通过 uvicorn 或脚本启动时用环境变量。模型加载失败会报告错误，不会自动上传音频或切换模型。
+默认 `auto` 在 Apple Silicon 选择 MLX，在 Linux / Windows 的 PyTorch 检测到 CUDA 或 ROCm 时选择 Transformers，其余情况走 CPU。若指定 `CPU_ASR_MODEL` 则沿用 faster-whisper，否则已设置 `SHERPA_ASR_MODEL` 或默认模型目录存在时优先选择 sherpa-onnx，未部署时沿用 faster-whisper tiny。显式 `python server.py --backend cpu` 优先于 `ASR_BACKEND`。通过 uvicorn 或脚本启动时用环境变量。模型加载失败会报告错误，不会自动上传音频或切换模型。
 
 在 `services/local-asr` 内建立局部环境。下列命令适用于 Linux 与 Windows，首次运行可能下载所选模型。Windows 可把 `.venv/bin/python` 换为 `.venv/Scripts/python.exe`。
 
 ```sh
 uv venv --python 3.13
 uv pip install -r requirements-base.txt
-# CPU
-uv pip install "faster-whisper>=1.2.1"
-uv run --no-project python server.py --backend cpu
+# 中文 CPU 听写推荐 Qwen3-ASR 0.6B INT8，先按下文解压模型
+uv pip install "sherpa-onnx>=2.0.4"
+uv run --no-project python server.py --backend sherpa
 ```
+
+从 [sherpa-onnx 预训练模型说明](https://k2-fsa.github.io/sherpa/onnx/qwen3-asr/pretrained.html)下载 [INT8 包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)，将整包解压到用户主目录下的 `.cache/lingnan/`。默认读取其中的 `sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25`，也可把 `SHERPA_ASR_MODEL` 设为包含 `conv_frontend.onnx`、`encoder.int8.onnx`、`decoder.int8.onnx` 和 `tokenizer/` 的目录。启动不会下载权重。保留原 CPU 方案时安装 `faster-whisper>=1.2.1`，运行 `uv run --no-project python server.py --backend cpu`。
+
+sherpa-onnx 使用 4 线程，每个 15 秒窗新建识别流。每次请求的 `context` 优先于 `prompt`。按换行或逗号拆分，仅取前 128 个 UTF-8 字节内的完整词条（含分隔符），请把重要词条放在前面。每窗最多生成 128 个 token，返回计数不含原生库移除的语言前缀，距上限 4 个 token 内保守标为残稿。时间戳对应整个窗口。
 
 若使用独显，先在同一环境安装匹配驱动的 CUDA / ROCm PyTorch，确认 `torch.cuda.is_available()` 为真，再执行以下命令。使用 [Transformers 原生 Qwen3-ASR](https://huggingface.co/docs/transformers/model_doc/qwen3_asr) 的 `-hf` 检查点。
 
@@ -23,7 +27,7 @@ uv pip install "transformers>=5.27.1,<6"
 uv run --no-project python server.py --backend transformers
 ```
 
-两种新后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。默认同步限制为 16 MiB 和 300 秒，可用 `ASR_SYNC_MAX_BYTES`、`ASR_SYNC_MAX_SECONDS` 调整。更长录音请使用 `/v1/jobs`。所有后端的异步任务都需要另装 ffmpeg。CPU 同步听写的默认预算为 `min(8192, ceil(12 × 音频秒数) + 32)`，其余后端默认每秒 5 个 token。可通过 `ASR_TOKENS_PER_SEC` 覆盖速率。达到预算时 CPU 保留已解出的文字并标记 `stopped=max_tokens`。未触顶但检测到高密度或长串中文短周期复读时标记 `stopped=repetition`，同样保留残稿供核对。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
+非 MLX 后端的同步输入均为非空 16 kHz 单声道 PCM16 WAV。默认同步限制为 16 MiB 和 300 秒，可用 `ASR_SYNC_MAX_BYTES`、`ASR_SYNC_MAX_SECONDS` 调整。更长录音请使用 `/v1/jobs`。所有后端的异步任务都需要另装 ffmpeg。faster-whisper 同步听写的默认预算为 `min(8192, ceil(12 × 音频秒数) + 32)`，其余后端默认每秒 5 个 token。可通过 `ASR_TOKENS_PER_SEC` 覆盖速率。达到预算时 CPU 保留已解出的文字并标记 `stopped=max_tokens`。未触顶但检测到高密度或长串中文短周期复读时标记 `stopped=repetition`，同样保留残稿供核对。CPU 端按 15 秒窗解码，取消和超时在片段或窗口边界生效。未提供 CTranslate2 等原生依赖的架构可直接在客户端配置远端 ASR。更多限制见 [Phase 1 RFC](../../docs/cross-platform-phase1-rfc.md)。
 
 ## 任务隐私与恢复
 
@@ -85,7 +89,8 @@ LOCAL_ASR_HOST=0.0.0.0 ./start.sh
 
 | 变量名 | 默认值 | 说明 |
 | --- | --- | --- |
-| `ASR_BACKEND` | `auto` | `auto` / `mlx` / `transformers` / `cpu` |
+| `ASR_BACKEND` | `auto` | `auto` / `mlx` / `transformers` / `sherpa` / `cpu` |
+| `SHERPA_ASR_MODEL` | `~/.cache/lingnan/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25` | Qwen3-ASR 0.6B INT8 解压目录 |
 | `TRANSFORMERS_ASR_MODEL` | `Qwen/Qwen3-ASR-1.7B-hf` | Transformers 模型 ID 或目录 |
 | `CPU_ASR_MODEL` | `tiny` | faster-whisper 多语言模型名或本地目录 |
 | `MLX_ASR_MODEL` | `mlx-community/Qwen3-ASR-1.7B-8bit` | HuggingFace 模型仓库 ID 或本地模型目录路径 |

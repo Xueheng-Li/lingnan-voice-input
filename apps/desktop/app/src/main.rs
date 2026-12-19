@@ -14,6 +14,7 @@ use lingnan_platform::{
 };
 use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
+mod credentials;
 mod gui;
 #[cfg(windows)]
 mod startup;
@@ -157,8 +158,15 @@ async fn file(args: &Args, cfg: &Config) -> Result<()> {
             .collect())))
     };
     let offline = args.dry_run || args.self_check;
-    let asr = Asr::new(&cfg.asr_base_url, std::env::var("ASR_API_KEY").ok())?
-        .configured(&cfg.asr_model, cfg.asr_context)?;
+    let asr = Asr::new(
+        &cfg.asr_base_url,
+        if offline {
+            None
+        } else {
+            credentials::primary(cfg)?
+        },
+    )?
+    .configured(&cfg.asr_model, cfg.asr_context)?;
     let mut full = String::new();
     let (mut samples, mut parts) = (0, 0);
     for block in blocks.map(Some).chain([None]) {
@@ -356,6 +364,9 @@ async fn run(args: Args) -> Result<()> {
     let read_config = || -> Result<Config> {
         let mut config = gui::settings::load(&path, args.config.is_none())?;
         if let Some(url) = &args.endpoint {
+            if config.asr_base_url != *url {
+                config.asr_credential = None;
+            }
             config.asr_base_url = url.clone();
         }
         Ok(config)
@@ -390,7 +401,7 @@ async fn run(args: Args) -> Result<()> {
             cfg.asr_base_url == config.asr_base_url || std::env::var_os("ASR_API_KEY").is_none(),
             "已配置访问令牌，更改地址后请重启"
         );
-        let primary = Asr::new(&cfg.asr_base_url, std::env::var("ASR_API_KEY").ok())?
+        let primary = Asr::new(&cfg.asr_base_url, credentials::primary(cfg)?)?
             .configured(&cfg.asr_model, cfg.asr_context)?;
         let fallback = args
             .allow_fallback

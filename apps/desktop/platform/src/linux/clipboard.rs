@@ -18,7 +18,7 @@ use wl_clipboard_rs::{
 use x11rb::wrapper::ConnectionExt as _;
 const LIMIT: usize = 16 * 1024 * 1024;
 // One per paste. Never reuse evidence from a previous selection, even for
-// identical text. The PID comes from the bound AT-SPI bus connection.
+// identical text. Only native X11 binds a reader PID.
 #[derive(Clone)]
 pub(super) struct Transfer {
     pub pid: u32,
@@ -80,6 +80,7 @@ fn client_pid(c: &RustConnection, client: Window) -> Option<u32> {
         .flatten()
 }
 
+#[cfg(test)]
 pub(super) fn focused_client(pid: u32) -> Option<Window> {
     let (c, _) = x11rb::connect(None).ok()?;
     let focus = c.get_input_focus().ok()?.reply().ok()?.focus;
@@ -94,6 +95,21 @@ impl Drop for StopServing<'_> {
     }
 }
 
+// A successful write to any reader (including a compositor bridge) is
+// enough on Wayland. No reader means no text left the process at all.
+fn portal_delivery(transfer: &Transfer, result: Result<(), Reason>) -> Result<(), Reason> {
+    if transfer.started() {
+        thread::sleep(Duration::from_millis(350));
+    }
+    eprintln!(
+        "[Wayland] paste_started={} clipboard_sent={}",
+        transfer.started(),
+        transfer.sent()
+    );
+    result?;
+    transfer.sent().then_some(()).ok_or(Reason::Partial)
+}
+
 pub(super) fn transaction(
     transfer: &Transfer,
     text: &str,
@@ -106,22 +122,11 @@ pub(super) fn transaction(
     if !valid() {
         return Err(Reason::Changed);
     }
-    // KWin proxies XWayland data-control reads, losing the receiver PID.
-    // Keep the single-seat check, but serve matching X clients directly.
-    // Keyboard dispatch remains on the portal regardless of selection type.
-    let x_focus = if wayland() {
-        let seat = seat::Seat::open().map_err(|_| Reason::Unsupported)?;
-        let focus = focused_client(transfer.pid);
-        if focus.is_none()
-            && let Some(seat) = seat
-        {
-            return wayland_transaction(seat, transfer, text, valid, confirmed, send);
-        }
-        focus
-    } else {
-        None
-    };
-    let valid = || valid() && x_focus.is_none_or(|w| focused_client(transfer.pid) == Some(w));
+    let portal = wayland();
+    if portal && let Some(seat) = seat::Seat::open().map_err(|_| Reason::Unsupported)? {
+        return wayland_transaction(seat, transfer, text, valid, send);
+    }
+    // GNOME without data-control can bridge a temporary XWayland selection.
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
         return Err(Reason::Changed);
@@ -132,6 +137,7 @@ pub(super) fn transaction(
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
         let offer = Offer {
+            portal,
             text,
             transfer,
             done: &done,
@@ -140,14 +146,18 @@ pub(super) fn transaction(
         let x_ref = &x;
         let worker = scope.spawn(move || x_ref.serve(Some(&offer)));
         let stop = StopServing(&done);
-        let result = delivered(transfer, send(&current), confirmed);
+        let result = if portal {
+            portal_delivery(transfer, send(&current))
+        } else {
+            delivered(transfer, send(&current), confirmed)
+        };
         drop(stop);
         let _ = worker.join();
         result
     });
     // Never leave an unconfirmed draft globally readable. Drop ownership
     // instead of substituting the old clipboard under a delayed paste.
-    if result != Err(Reason::Partial) && x.owns() && !x.saved.is_empty() {
+    if (portal || result != Err(Reason::Partial)) && x.owns() && !x.saved.is_empty() {
         thread::spawn(move || {
             let _ = x.serve(None);
         });
@@ -227,7 +237,6 @@ fn wayland_transaction(
     transfer: &Transfer,
     text: &str,
     valid: &(dyn Fn() -> bool + Sync),
-    confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
     let mimes = types(&seat.name).map_err(|_| Reason::Unsupported)?;
@@ -266,9 +275,9 @@ fn wayland_transaction(
             }
         });
         let _stop = StopServing(&done);
-        delivered(transfer, send(&|| ours() && valid()), confirmed)
+        portal_delivery(transfer, send(&|| ours() && valid()))
     });
-    if result != Err(Reason::Partial) && ours() {
+    if ours() {
         let restored = if saved.is_empty() {
             copy::clear(copy::ClipboardType::Regular, scope)
         } else {
@@ -289,6 +298,7 @@ x11rb::atom_manager! {
     }
 }
 struct Offer<'a> {
+    portal: bool,
     transfer: &'a Transfer,
     text: &'a str,
     done: &'a AtomicBool,
@@ -297,7 +307,7 @@ struct Offer<'a> {
 impl Offer<'_> {
     fn allows(&self, pid: impl FnOnce() -> Option<u32>) -> bool {
         self.transfer.started()
-            && pid() == Some(self.transfer.pid)
+            && (self.portal || pid() == Some(self.transfer.pid))
             && !self.done.load(Ordering::Acquire)
             && (self.valid)()
             && !self.done.load(Ordering::Acquire)
@@ -548,16 +558,7 @@ fn isolated_wayland_selection() -> Result<()> {
             &transfer,
             "临时文字",
             &|| true,
-            || {
-                if !change {
-                    thread::sleep(Duration::from_millis(500));
-                    assert_eq!(
-                        arboard::Clipboard::new().unwrap().get_text().unwrap(),
-                        "临时文字"
-                    );
-                }
-                true
-            },
+            || panic!("portal must not wait for AT-SPI"),
             |valid| {
                 assert!(valid());
                 transfer.begin();
@@ -585,13 +586,13 @@ fn isolated_wayland_selection() -> Result<()> {
         |valid| {
             assert!(valid());
             unrelated.begin();
-            assert!(clip.get_text().unwrap_or_default().is_empty());
+            assert_eq!(clip.get_text().unwrap(), "未确认");
             Ok(())
         },
     );
-    assert_eq!(result, Err(Reason::Partial));
-    assert!(!unrelated.sent());
-    assert!(clip.get_text().unwrap_or_default().is_empty());
+    assert_eq!(result, Ok(()));
+    assert!(unrelated.sent());
+    assert_eq!(clip.get_text()?, "用户复制");
     Ok(())
 }
 
@@ -636,6 +637,8 @@ fn isolated_xwayland_selection() -> Result<()> {
             Instant::now() + Duration::from_secs(1),
         )
     };
+    // KWin translates an EOF from the Wayland source into an empty X
+    // property instead of refusing the X conversion.
     let result = transaction(
         &transfer,
         "拒绝",
@@ -643,16 +646,16 @@ fn isolated_xwayland_selection() -> Result<()> {
         || true,
         |valid| {
             assert!(valid());
-            assert!(read().is_err());
+            assert!(!read().is_ok_and(|data| !data.value.is_empty()));
             transfer.begin();
             focused.store(false, Ordering::Release);
-            assert!(read().is_err());
+            assert!(!read().is_ok_and(|data| !data.value.is_empty()));
             Ok(())
         },
     );
     assert_eq!(result, Err(Reason::Partial));
     assert!(!transfer.sent());
-    assert!(read().is_err());
+    assert!(!read().is_ok_and(|data| !data.value.is_empty()));
     for _ in 0..3 {
         let transfer = Transfer::new(pid);
         let result = transaction(
@@ -686,6 +689,7 @@ fn temporary_body_requires_current_dispatch_reader_and_focus() {
     let done = AtomicBool::new(false);
     let focus = AtomicBool::new(true);
     let offer = Offer {
+        portal: false,
         text: "临时",
         transfer: &transfer,
         done: &done,
@@ -743,4 +747,33 @@ pub(super) fn targets_without_consumption() -> Result<()> {
     assert_eq!(result, Err(Reason::Partial));
     assert!(arboard::Clipboard::new()?.get_text().is_err());
     Ok(())
+}
+
+#[test]
+fn portal_allows_bridge_without_text_event_but_preserves_errors() {
+    let transfer = Transfer::new(0);
+    let done = AtomicBool::new(false);
+    let offer = Offer {
+        portal: true,
+        transfer: &transfer,
+        done: &done,
+        text: "",
+        valid: &|| true,
+    };
+    assert!(!offer.allows(|| None));
+    assert_eq!(
+        portal_delivery(&transfer, Err(Reason::Changed)),
+        Err(Reason::Changed)
+    );
+    transfer.begin();
+    assert!(offer.allows(|| None));
+    assert_eq!(portal_delivery(&transfer, Ok(())), Err(Reason::Partial));
+    transfer.complete();
+    assert_eq!(portal_delivery(&transfer, Ok(())), Ok(()));
+    assert_eq!(
+        portal_delivery(&transfer, Err(Reason::Partial)),
+        Err(Reason::Partial)
+    );
+    done.store(true, Ordering::Release);
+    assert!(!offer.allows(|| None));
 }

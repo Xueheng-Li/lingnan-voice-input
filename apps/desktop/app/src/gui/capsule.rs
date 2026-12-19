@@ -32,7 +32,7 @@ impl Tone {
 pub enum Face {
     #[default]
     Hidden,
-    Warming,
+    Warming(bool),
     Recording {
         label: String,
         busy: bool,
@@ -82,7 +82,10 @@ impl Capsule {
         if self.slot.as_ref().is_some_and(|s| now >= s.2) {
             self.slot = None;
         }
-        self.level = meter(self.level, self.rms, (now - self.last_frame) as f32 / 1000.);
+        if !matches!(&self.face, Face::Recording { label, .. } if label == "录音中断，正在恢复")
+        {
+            self.level = meter(self.level, self.rms, (now - self.last_frame) as f32 / 1000.);
+        }
         self.last_frame = now;
     }
     fn label(&self, now: u64) -> (&str, Color32) {
@@ -96,7 +99,14 @@ impl Capsule {
                     (label, Color32::WHITE)
                 }
             }
-            Face::Warming if now >= self.since + 250 => ("准备麦克风…", Color32::LIGHT_GRAY),
+            Face::Warming(escape) if now >= self.since + 250 => (
+                if *escape {
+                    "准备麦克风…（Esc 可取消）"
+                } else {
+                    "准备麦克风…"
+                },
+                Color32::LIGHT_GRAY,
+            ),
             Face::Finishing(false) => ("识别中…", Color32::WHITE),
             Face::Finishing(true) => ("识别中…  公网", super::AMBER),
             Face::Terminal(t, label) => (label, t.color()),
@@ -206,7 +216,7 @@ impl Capsule {
         .clamp(10., 13.);
         if matches!(self.face, Face::Recording { warning: false, .. })
             && self.slot.is_none()
-            && let Some((clock, mode)) = label.rsplit_once(' ').filter(|(_, mode)| *mode != "公网")
+            && let Some((clock, mode)) = label.trim_end_matches(" 公网").rsplit_once(' ')
         {
             let area = p.text(
                 pos2(left, y),
@@ -228,6 +238,15 @@ impl Capsule {
                 FontId::proportional(11.),
                 Color32::from_gray(230),
             );
+            if label.ends_with(" 公网") {
+                p.text(
+                    pos2(badge.x + 40., y),
+                    Align2::CENTER_CENTER,
+                    "公网",
+                    FontId::proportional(11.),
+                    super::AMBER,
+                );
+            }
         } else {
             p.text(
                 pos2((r.width() + left - 14.) / 2., y),
@@ -243,9 +262,12 @@ impl Capsule {
 #[test]
 fn dwell_and_meter() {
     let mut c = Capsule::default();
-    c.set(Face::Warming, 0);
+    c.set(Face::Warming(true), 0);
     assert_eq!(c.width(249), 76);
     assert!(c.width(250) > 76);
+    assert_eq!(c.label(250).0, "准备麦克风…（Esc 可取消）");
+    c.set(Face::Warming(false), 0);
+    assert_eq!(c.label(250).0, "准备麦克风…");
     c.set(Face::Terminal(Tone::Cancel, "已取消".into()), 500);
     c.tick(1699);
     assert_ne!(c.face, Face::Hidden);

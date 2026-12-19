@@ -317,10 +317,12 @@ impl Grant {
 // including when a method timed out after the compositor accepted it.
 pub(super) fn paste(
     id: usize,
+    terminal: bool,
     valid: &dyn Fn() -> bool,
     begin: impl FnOnce(),
 ) -> Result<(), Reason> {
     const CTRL: i32 = 29;
+    const SHIFT: i32 = 42;
     const V: i32 = 47;
     let grant = {
         let state = STATE.borrow();
@@ -335,14 +337,20 @@ pub(super) fn paste(
             return (false, true);
         }
         let ctrl = grant.key(CTRL, KeyState::Pressed).await;
-        let attempted = ctrl && valid() && epoch() == id;
+        let shift = ctrl && terminal;
+        let modifiers = ctrl && (!shift || grant.key(SHIFT, KeyState::Pressed).await);
+        let attempted = modifiers && valid() && epoch() == id;
         if attempted {
             begin();
         }
         let down = attempted && grant.key(V, KeyState::Pressed).await;
         let up = !attempted || grant.key(V, KeyState::Released).await;
+        let shift_up = !shift || grant.key(SHIFT, KeyState::Released).await;
         let released = grant.key(CTRL, KeyState::Released).await;
-        (attempted, ctrl && released && (!attempted || (down && up)))
+        (
+            attempted,
+            modifiers && shift_up && released && (!attempted || (down && up)),
+        )
     });
     if !ok {
         STATE.send_if_modified(|s| s.end(id, Status::Unavailable));

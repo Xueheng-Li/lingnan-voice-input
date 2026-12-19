@@ -60,13 +60,33 @@ impl Controls {
                         ui.heading("Voice2Text");
                         ui.label(&label);
                         ui.separator();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for (cn, en, action, enabled) in [
-                                ("开始 / 停止", "Start / Stop", Event::Toggle, true),
+                                (
+                                    if active {
+                                        "停止听写"
+                                    } else {
+                                        "开始听写"
+                                    },
+                                    "Start / Stop",
+                                    Event::Toggle,
+                                    true,
+                                ),
                                 ("取消", "Cancel", Event::Cancel, active),
-                                ("查看 / 复制", "Review / Copy", Event::Review, true),
-                                ("设置", "Settings", Event::Settings(false), !active),
-                                ("退出", "Quit", Event::Quit, true),
+                                ("最近未插入的文字", "Review / Copy", Event::Review, true),
+                                (
+                                    "ASR 服务地址设置…",
+                                    "Settings",
+                                    Event::Settings(false),
+                                    !active,
+                                ),
+                                (
+                                    "编辑 ASR 热词库…",
+                                    "Hotwords",
+                                    Event::Settings(true),
+                                    !active,
+                                ),
+                                ("退出 Voice2Text", "Quit Voice2Text", Event::Quit, true),
                             ] {
                                 if ui
                                     .add_enabled(
@@ -228,7 +248,7 @@ impl App {
         match m {
             #[cfg(target_os = "linux")]
             Message::Controls(tx, status) => {
-                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 130), None)?;
+                let mut panel = Panel::new(el, "Voice2Text · 听写控制", (430, 168), None)?;
                 let english = panel.missing_font;
                 // This window provides its own English fallback.
                 panel.missing_font = false;
@@ -251,9 +271,6 @@ impl App {
             Message::Slot(label, ok) => self.capsule.notice(label, ok, now),
             Message::Level(level) => self.capsule.rms = level,
             Message::Card(item, copied) => {
-                if cfg!(target_os = "linux") {
-                    self.view.cards.batch.clear();
-                }
                 self.view.show(Some(item), now);
                 self.view.auto_copied = copied;
                 if self.manual_only {
@@ -262,7 +279,7 @@ impl App {
             }
             Message::Review => {
                 // Reopening recent history must never replace a longer visible batch.
-                if self.view.cards.batch.is_empty() {
+                if self.view.cards.batch.len() <= self.view.cards.recent_count() {
                     self.view.show(None, now);
                 }
                 self.open_card(el)?;
@@ -286,7 +303,8 @@ impl App {
                 } else {
                     let mut edit = settings::Editor::open(self.path.clone(), words)?;
                     edit.tray = self.tray.clone();
-                    let panel = Panel::new(el, edit.title(), (556, settings::height()), None)?;
+                    let size = if words { (500, 460) } else { (520, 500) };
+                    let panel = Panel::new(el, edit.title(), size, None)?;
                     self.editors.push((panel, edit));
                 }
             }
@@ -312,7 +330,7 @@ impl App {
         };
         let t = now - start;
         let (stage, face) = match t {
-            0..500 => (0, Face::Warming),
+            0..500 => (0, Face::Warming(true)),
             500..4500 => {
                 self.capsule.rms = 0.001 + 0.13 * (t as f32 / 357.).sin().powi(4);
                 (
@@ -456,7 +474,7 @@ impl App {
                     panel.window.request_redraw();
                 }
                 WindowEvent::CloseRequested => {
-                    edit.discard = edit.words && edit.dirty();
+                    edit.request_close();
                     close = !edit.discard;
                     if edit.discard {
                         panel.window.request_redraw();
@@ -556,7 +574,7 @@ fn render_all_surfaces_without_a_display() {
     );
     state.rms = 0.12;
     state.tick(100);
-    for (page, width, height) in [(0, 556, 560), (1, 556, 560), (2, 340, 310), (3, 190, 38)] {
+    for (page, width, height) in [(0, 520, 500), (1, 500, 460), (2, 340, 310), (3, 190, 38)] {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,

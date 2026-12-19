@@ -3,6 +3,9 @@ use lingnan_core::insertion::{Bound, Reason, Target, check};
 use std::time::Duration;
 
 pub trait Desktop {
+    fn delivery_timeout(&self) -> Duration {
+        Duration::from_secs(2)
+    }
     fn deliver(
         &self,
         bound: Bound,

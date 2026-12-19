@@ -1020,7 +1020,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=("auto", "mlx", "transformers", "cpu"))
+    parser.add_argument("--backend", choices=("auto", "mlx", "transformers", "sherpa", "cpu"))
     args = parser.parse_args()
     if args.backend:
         os.environ["ASR_BACKEND"] = args.backend

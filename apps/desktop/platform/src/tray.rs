@@ -266,6 +266,7 @@ impl State {
                 self.copy,
                 !active,
             ),
+            // Like NSMenuItem.state this check only reflects the saved preference.
             check(
                 "编辑 ASR 热词库…",
                 Settings(true),

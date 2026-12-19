@@ -10,6 +10,7 @@ tokio={workspace=true, features=["process"]}
 anyhow.workspace=true
 clap={version="4",features=["derive"]}
 serde_json="1"
+uuid={version="1",features=["v4"]}
 crossterm="0.29"
 egui="0.37"
 ttf-parser="0.25"
@@ -37,9 +38,11 @@ default-features=false
 features=["x11","wayland","clipboard"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring={version="3.6.3",features=["async-secret-service","async-io","crypto-rust"]}
 x11rb={version="0.13",features=["shape","xtest"]}
 
 [target.'cfg(target_os = "windows")'.dependencies]
+keyring={version="3.6.3",features=["windows-native"]}
 windows-sys={version="0.61",features=["Win32_Foundation","Win32_System_Console","Win32_System_LibraryLoader","Win32_System_Threading","Win32_Security","Win32_Storage_FileSystem","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi"]}
 
 [build-dependencies]

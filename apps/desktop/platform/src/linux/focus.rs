@@ -1,5 +1,5 @@
-//! Bind only to live, focused AT-SPI text objects. A keyboard grant alone
-//! provides neither privacy evidence nor a paste acknowledgement.
+//! X11 requires positive AT-SPI evidence. On Wayland the portal grant and
+//! lock monitor are mandatory, while available focus events can veto delivery.
 use super::clipboard::Transfer;
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -25,17 +25,28 @@ static RUNTIME: OnceLock<Handle> = OnceLock::new();
 struct Focus {
     generation: usize,
     locked: Option<bool>,
+    role: Option<u32>,
     target: Option<(Connection, Node)>,
 }
 impl Focus {
     fn invalidate(&mut self) {
         self.generation += 1;
         self.target = None;
+        self.role = None;
     }
     fn lock(&mut self, value: Option<bool>) {
         if self.locked != value {
             self.invalidate();
             self.locked = value;
+        }
+    }
+    fn portal(&self, generation: usize) -> Result<(), Reason> {
+        match self.locked {
+            Some(true) => Err(Reason::Secure),
+            None => Err(Reason::Unknown),
+            Some(false) if self.role == Some(PASSWORD) => Err(Reason::Secure),
+            Some(false) if generation != self.generation => Err(Reason::Changed),
+            Some(false) => Ok(()),
         }
     }
     fn current(&self) -> Result<&(Connection, Node), Reason> {
@@ -60,16 +71,18 @@ async fn state(c: &Connection, n: &Node) -> Result<u32> {
     let flags: Vec<u32> = access(c, n, "GetState").await?.body().deserialize()?;
     flags.first().copied().context("无焦点状态")
 }
+const PASSWORD: u32 = 40;
+const TERMINAL: u32 = 60;
 const FOCUSED: u32 = 1 << 12;
 const EDITABLE: u32 = 1 << 7;
 fn classify(role: u32, flags: u32) -> Result<(), Reason> {
-    if role == 40 {
+    if role == PASSWORD {
         return Err(Reason::Secure);
     }
     if flags & FOCUSED == 0 {
         return Err(Reason::Unknown);
     }
-    if role == 60 {
+    if role == TERMINAL {
         return Err(Reason::Unsupported);
     }
     // TEXT, ENTRY. Positive evidence is required even for stop-time copy.
@@ -95,6 +108,36 @@ fn query<T: Send + 'static>(
     rx.recv_timeout(Duration::from_millis(100))
         .map_err(|_| Reason::Unknown)
 }
+// No AT-SPI bus or incomplete widget interfaces are common on Wayland.
+pub(super) fn portal_snapshot() -> Result<usize, Reason> {
+    let (generation, target) = {
+        let f = CURRENT.lock().unwrap();
+        f.portal(f.generation)?;
+        (f.generation, f.target.clone())
+    };
+    let role = target.and_then(|(c, n)| {
+        query(async move {
+            Ok(access(&c, &n, "GetRole")
+                .await?
+                .body()
+                .deserialize::<u32>()?)
+        })
+        .ok()
+    });
+    let mut f = CURRENT.lock().unwrap();
+    f.portal(generation)?;
+    if role.is_some() {
+        f.role = role;
+    }
+    f.portal(generation)?;
+    Ok(generation)
+}
+
+pub(super) fn terminal(generation: usize) -> bool {
+    let f = CURRENT.lock().unwrap();
+    f.generation == generation && f.role == Some(TERMINAL)
+}
+
 pub(super) fn snapshot() -> Result<(usize, u32), Reason> {
     let (generation, (c, n)) = {
         let f = CURRENT.lock().unwrap();
@@ -227,7 +270,11 @@ async fn watch() -> Result<()> {
         .build();
     let mut events = MessageStream::for_match_rule(m, &c, Some(128)).await?;
     let registry = Proxy::new(&c, REGISTRY, "/org/a11y/atspi/registry", REGISTRY).await?;
-    for event in ["object:state-changed:focused", "object:text-changed:insert"] {
+    let mut subscriptions = vec!["object:state-changed:focused"];
+    if !super::wayland() {
+        subscriptions.push("object:text-changed:insert");
+    }
+    for event in subscriptions {
         let _: () = registry
             .call("RegisterEvent", &(event, Vec::<String>::new(), ""))
             .await?;
@@ -245,11 +292,15 @@ async fn watch() -> Result<()> {
                 let event=msg.context("焦点监视中断")??;
                 let (_,focused):(String,i32)=event.body().deserialize_unchecked()?;
                 probing=false;
+                let header=event.header();
+                let node=(header.sender().context("无来源")?.to_string(),header.path().context("无路径")?.to_owned().into());
                 let mut f=CURRENT.lock().unwrap();
+                // A late blur from another widget must not erase a known password.
+                if super::wayland() && focused == 0 && f.target.as_ref().is_none_or(|(_, n)| *n != node) {
+                    continue;
+                }
                 f.invalidate();
                 if focused!=0{
-                    let header=event.header();
-                    let node=(header.sender().context("无来源")?.to_string(),header.path().context("无路径")?.to_owned().into());
                     f.target=Some((c.clone(),node));
                 }
             }
@@ -276,10 +327,22 @@ async fn monitor() -> Result<()> {
     })
     .await??;
     CURRENT.lock().unwrap().lock(Some(locked));
-    tokio::select! {
-        biased;
-        _ = changes.next() => (),
-        _ = watch(), if !locked => (),
+    loop {
+        tokio::select! {
+            biased;
+            _ = changes.next() => break,
+            _ = watch(), if !locked => {
+                if !super::wayland() {
+                    break;
+                }
+                // Losing accessibility must not drop the lock subscription
+                // or erase a known password role. Retry independently.
+                tokio::select! {
+                    _ = changes.next() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => (),
+                }
+            },
+        }
     }
     Ok(())
 }
@@ -316,4 +379,23 @@ fn privacy_requires_positive_fresh_evidence() {
     assert!(matches!(f.current(), Err(Reason::Secure)));
     f.lock(None);
     assert!(matches!(f.current(), Err(Reason::Unknown)));
+}
+
+#[test]
+fn portal_requires_unlock_and_respects_known_role_and_focus() {
+    let mut f = Focus::default();
+    assert_eq!(f.portal(0), Err(Reason::Unknown));
+    f.lock(Some(false));
+    let epoch = f.generation;
+    assert_eq!(f.portal(epoch), Ok(()));
+    f.role = Some(TERMINAL);
+    assert_eq!(f.portal(epoch), Ok(()));
+    f.role = Some(PASSWORD);
+    assert_eq!(f.portal(epoch), Err(Reason::Secure));
+    f.invalidate();
+    assert_eq!(f.portal(epoch), Err(Reason::Changed));
+    f.lock(Some(true));
+    assert_eq!(f.portal(f.generation), Err(Reason::Secure));
+    f.lock(None);
+    assert_eq!(f.portal(f.generation), Err(Reason::Unknown));
 }

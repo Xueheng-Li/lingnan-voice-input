@@ -14,7 +14,7 @@ from conftest import FakeModel
 from fastapi.testclient import TestClient
 
 import server
-from backends import cpu_backend, mlx_backend, select_backend, transformers_backend
+from backends import cpu_backend, mlx_backend, select_backend, sherpa_backend, transformers_backend
 
 
 @pytest.mark.parametrize("system,machine,gpu,expected", [
@@ -25,7 +25,9 @@ from backends import cpu_backend, mlx_backend, select_backend, transformers_back
     ("Windows", "ARM64", False, cpu_backend),
     ("Linux", "x86_64", False, cpu_backend),
 ])
-def test_auto(monkeypatch, system, machine, gpu, expected):
+def test_auto(monkeypatch, tmp_path, system, machine, gpu, expected):
+    monkeypatch.delenv(sherpa_backend.model_env, raising=False)
+    monkeypatch.setattr(sherpa_backend, "default_repo", str(tmp_path / "absent"))
     monkeypatch.setattr("platform.system", lambda: system)
     monkeypatch.setattr("platform.machine", lambda: machine)
     probe = Mock(return_value=gpu)

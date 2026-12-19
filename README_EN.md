@@ -32,10 +32,10 @@ First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have
 | Deployment | Suggested hardware | ASR model |
 | --- | --- | --- |
 | Local GPU | 16 GB RAM, 8 GB or more VRAM, CUDA or ROCm PyTorch | Transformers · Qwen3-ASR-1.7B (FP16) |
-| Local CPU | Multicore CPU, 8 GB RAM | faster-whisper · multilingual tiny (INT8), prone to Chinese transcription errors and mixed scripts |
+| Local CPU | Multicore CPU, 8 GB RAM | Qwen3-ASR 0.6B INT8 (recommended), faster-whisper (compatible) |
 | Existing remote ASR | No discrete GPU or local Python required | Provided by an OpenAI-compatible HTTPS endpoint |
 
-> CPU measurement (`7b4ab43`, Debian 13.8, i5-13500H, four threads, faster-whisper 1.2.1). With the model loaded, 11 serial requests covering nine synthetic speech clips, silence and background noise (69.45 seconds total) averaged 733 ms per request with a 31.74% character error rate. These results apply only to this CPU setup.
+> CPU benchmark (Debian 13, i5-13500H, four threads). Across nine synthetic clips plus silence and noise, Qwen3 averaged 1.31 s with 3.41% CER and 1,703 MiB peak RSS. An earlier faster-whisper-small run on the same 11 samples averaged 1.90 s with 17.06% CER and 837 MiB peak RSS. Both recognized 5 of 6 hotwords.
 
 ---
 
@@ -51,7 +51,7 @@ Before installing dependencies or changing my system, ask me one concise set of 
 2. ASR backend:
    - Option A (default for Apple Silicon Mac): deploy the local offline MLX server (Qwen3-ASR-1.7B-8bit on http://127.0.0.1:19527; first run downloads ~2.3 GB);
    - Option B: connect to my existing OpenAI-compatible ASR endpoint (ask me for the Base URL and optional Bearer Token / API Key).
-   - Option C (Windows / Linux): local Qwen3-ASR-1.7B on a CUDA / ROCm GPU or faster-whisper tiny on CPU.
+   - Option C (Windows / Linux): local Qwen3-ASR-1.7B on a CUDA / ROCm GPU or Qwen3-ASR 0.6B INT8 on CPU.
 3. Optional Mac add-ons: do I want to configure an OpenAI-compatible LLM for polishing and meeting summaries (if yes, ask for base_url, model, api_key), and do I need the optional local speaker diarization service (services/diarization)?
 
 Once I reply, follow only the steps for my platform. On Windows / Linux, reuse the current checkout if it contains apps/desktop. Otherwise, clone the repository. Follow “Windows / Linux Desktop Dictation” in README_EN.md. Check dependencies and drivers, set up local ASR or configure remote HTTPS ASR (token via ASR_API_KEY only), and build apps/desktop from source. Verify the model, --self-check, --list-devices and an approved WAV. Report results, required permissions and how to start and update the app. Do not use a prebuilt app installer.
@@ -196,14 +196,14 @@ Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingn
 
 Install stable Rust. On Windows, use Visual Studio Build Tools with Desktop development with C++, MSVC for your architecture and the Windows SDK. On Debian / Ubuntu run `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`. On Fedora run `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`.
 
-Start at the repository root. For local ASR, install uv and set `ASR_JOBS_DIR` outside the repository as described in the [service guide](services/local-asr/README.md). This CPU example downloads the model on first use.
+Start at the repository root. For local ASR, install uv and set `ASR_JOBS_DIR` outside the repository as described in the [service guide](services/local-asr/README.md). For this CPU example, extract the [model archive](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2) under `.cache/lingnan/` in your home directory, keeping its top-level folder.
 
 ```sh
 cd services/local-asr
 uv venv --python 3.13
 uv pip install -r requirements-base.txt
-uv pip install "faster-whisper>=1.2.1"
-uv run --no-project python server.py --backend cpu
+uv pip install "sherpa-onnx>=2.0.4"
+uv run --no-project python server.py --backend sherpa
 ```
 
 For a discrete GPU, skip the last two lines and install a CUDA / ROCm build of PyTorch matching your driver in the same environment. Check that `torch.cuda.is_available()` returns true, then run `uv pip install "transformers>=5.27.1,<6"` and `uv run --no-project python server.py --backend transformers`. Once `http://127.0.0.1:19527/v1/models` returns a model ID, open a second terminal at the repository root to build the client.
@@ -216,13 +216,13 @@ cargo run --locked -- --list-devices
 cargo run --locked
 ```
 
-For remote ASR, skip the local service and replace the last line with `cargo run --locked -- --config client.json`. Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and supply the token through `ASR_API_KEY`. Audio and any enabled hotword prompts go to that service.
+For remote ASR, skip the local service and replace the last line with `cargo run --locked -- --config client.json`. Set the HTTPS base URL and model ID per the [client guide](apps/desktop/README.md) and save the token in the system credential store through the service settings. `ASR_API_KEY` takes precedence. Audio and any enabled hotword prompts go to that service.
 
-The CPU backend defaults to tiny. If you set `CPU_ASR_MODEL` (for example, to `small`) before starting the service, check the startup log for the loaded model. `/v1/models` still returns `faster-whisper-tiny`.
+Set `SHERPA_ASR_MODEL` for a different model directory. For faster-whisper, install `faster-whisper>=1.2.1` and use `--backend cpu` with `CPU_ASR_MODEL` (default `tiny`). Check `/v1/models` for the loaded model ID.
 
 For local ASR unit tests, run `uv pip install -r requirements-test.txt` followed by `uv run --no-project python -m pytest tests/ -v` in `services/local-asr`.
 
-Toggle dictation with Ctrl+Shift+R or the terminal space bar. Windows uses WASAPI for audio and attempts Unicode input in classic Edit controls and modern text fields verified through UI Automation, even with a Chinese IME enabled. If the target has a higher integrity level than the app, the field is a password box or verification fails, check for any text already inserted before pressing `c` in the terminal to copy manually. On Wayland, grant GlobalShortcuts for hotkeys and RemoteDesktop for auto-paste. Request auto-paste from the tray or settings. X11 uses native shortcuts and XTest. Linux attempts to paste only into ordinary text fields verified through AT-SPI. If permission or verification is missing, one recovery card shows the full transcript when dictation stops. Password fields and unknown security states require manual copying.
+Toggle dictation with Ctrl+Shift+R or the terminal space bar. Windows uses WASAPI for audio and attempts Unicode input in classic Edit controls and modern text fields verified through UI Automation, even with a Chinese IME enabled. If the target has a higher integrity level than the app, the field is a password box or verification fails, check for any text already inserted before pressing `c` in the terminal to copy manually. On Wayland, grant GlobalShortcuts for hotkeys and RemoteDesktop for auto-paste. Request auto-paste from the tray or settings. X11 uses native shortcuts and XTest. X11 requires an editable AT-SPI target and a matching insertion event. Authorized Wayland sessions allow clipboard proxies without requiring text events. Locked sessions, unknown lock state and known password fields block auto-paste. Some apps omit focus or password information. Check the cursor and avoid dictating sensitive content.
 
 ---
 

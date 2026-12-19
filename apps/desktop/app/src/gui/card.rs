@@ -8,7 +8,8 @@ pub struct View {
     pub cards: Cards,
     pub hover: bool,
     pub auto_copied: bool,
-    feedback: Option<(Option<usize>, bool, u64)>,
+    feedback: Option<(bool, u64)>,
+    row_feedback: std::collections::HashMap<usize, (bool, u64)>,
     clipboard: Clipboard,
     generation: u64,
 }
@@ -34,7 +35,7 @@ fn header(item: &Card, n: usize) -> (String, String) {
         Reason::Incomplete => ("转写不完整，没有粘贴", "以下为残稿，请先核对内容"),
         _ => ("这段没有插入", item.message()),
     };
-    let detail = if item.possible_prefix && !cfg!(target_os = "linux") {
+    let detail = if item.possible_prefix {
         Reason::Partial.message()
     } else {
         detail
@@ -49,6 +50,7 @@ impl View {
     pub fn show(&mut self, item: Option<Card>, now: u64) {
         self.auto_copied = false;
         self.feedback = None;
+        self.row_feedback.clear();
         self.generation += 1;
         if let Some(item) = item {
             self.cards.add(item, now)
@@ -58,10 +60,11 @@ impl View {
     }
     pub fn tick(&mut self, now: u64) {
         self.cards.tick(now, self.hover);
-        if let Some((index, ok, until)) = self.feedback
+        self.row_feedback.retain(|_, (_, until)| now < *until);
+        if let Some((ok, until)) = self.feedback
             && now >= until
         {
-            if ok && index.is_none() {
+            if ok {
                 self.cards.batch.clear();
             }
             self.feedback = None;
@@ -71,13 +74,16 @@ impl View {
         }
     }
     fn label(&self, index: Option<usize>) -> &'static str {
-        if let Some((i, ok, _)) = self.feedback
-            && i == index
+        if let Some(i) = index
+            && let Some((ok, _)) = self.row_feedback.get(&i)
+        {
+            return if *ok { "已复制" } else { "失败" };
+        }
+        if index.is_none()
+            && let Some((ok, _)) = self.feedback
         {
             if ok {
                 "已复制"
-            } else if i.is_some() {
-                "失败"
             } else {
                 "复制失败，请重试"
             }
@@ -93,7 +99,11 @@ impl View {
             None => self.clipboard.write(&self.cards.combined()),
         }
         .is_ok();
-        self.feedback = Some((index, ok, now + 1600));
+        if let Some(i) = index {
+            self.row_feedback.insert(i, (ok, now + 1600));
+        } else {
+            self.feedback = Some((ok, now + 1600));
+        }
     }
 
     // Keep explicit recovery available even if no CJK font is installed.
@@ -109,8 +119,8 @@ impl View {
             ));
             ui.horizontal(|ui| {
                 let label = match self.feedback {
-                    Some((_, true, _)) => "Copied",
-                    Some((_, false, _)) => "Copy failed. Retry",
+                    Some((true, _)) => "Copied",
+                    Some((false, _)) => "Copy failed. Retry",
                     None => "Copy entire batch",
                 };
                 if ui.button(label).clicked() {
@@ -128,7 +138,9 @@ impl View {
         let Some(item) = self.cards.batch.last() else {
             return 160;
         };
-        let (title, detail) = if item.possible_prefix
+        let (title, detail) = if n > 1 {
+            header(item, n)
+        } else if item.possible_prefix
             && (cfg!(target_os = "linux")
                 || matches!(item.scope, lingnan_core::insertion::CardScope::Session(_)))
         {
@@ -232,8 +244,11 @@ fn new_private_text_does_not_inherit_copy_feedback() {
     assert_eq!(header(&item, 1).0, "安全输入已开启，没有粘贴");
     let mut view = View::default();
     view.show(Some(item.clone()), 0);
-    view.feedback = Some((None, true, 1600));
+    view.feedback = Some((true, 1600));
+    view.row_feedback.insert(0, (true, 1600));
+    assert_eq!(view.label(Some(0)), "已复制");
     view.show(Some(item), 1000);
+    assert_eq!(view.label(Some(0)), "复制");
     view.tick(2000);
     assert_eq!(view.label(None), "全部复制");
     assert_eq!(view.cards.combined(), "甲甲");

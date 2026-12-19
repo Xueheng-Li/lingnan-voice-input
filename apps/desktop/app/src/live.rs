@@ -469,7 +469,7 @@ async fn insert(
 ) -> Attempt {
     let content = text.to_owned();
     let (tx, reply) = tokio::sync::oneshot::channel();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + desktop.delivery_timeout();
     std::thread::spawn(move || {
         let result = desktop.deliver(target, &content, &|| {
             Instant::now() < deadline
@@ -556,7 +556,7 @@ async fn run_inner(
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
         eprintln!("AI 润色不可用，本次改用原文转写\r")
     }
-    ui.show(Message::State(Face::Warming));
+    ui.show(Message::State(Face::Warming(fence.capabilities().escape)));
     ui.tray.send_modify(|s| s.mode = settings.mode);
     ui.status.send_replace("准备麦克风…".into());
     let mut audio = (ui.capture)(

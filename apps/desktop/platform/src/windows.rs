@@ -544,6 +544,36 @@ fn popup(rows: Vec<Row>, events: &mut Vec<Event>) -> HMENU {
         m
     }
 }
+#[test]
+fn hotword_command_is_checked_only_from_saved_config() {
+    for enabled in [false, true] {
+        let config = lingnan_core::config::Config {
+            hotword_enabled: enabled,
+            ..Default::default()
+        };
+        let mut state = tray::State::new(&config, None);
+        state.gui = true;
+        for _ in 0..2 {
+            let mut events = vec![];
+            let handle = popup(state.menu("", None, false, false), &mut events);
+            assert!(!handle.is_null());
+            let index = events
+                .iter()
+                .position(|e| matches!(e, Event::Settings(true)))
+                .unwrap();
+            // SAFETY: popup created this live menu and assigned one-based IDs.
+            let flags = unsafe {
+                let flags = GetMenuState(handle, index as u32 + 1, MF_BYCOMMAND);
+                DestroyMenu(handle);
+                flags
+            };
+            assert_ne!(flags, u32::MAX);
+            assert_eq!(flags & MF_CHECKED != 0, enabled);
+            assert_eq!(flags & MF_GRAYED, 0);
+        }
+    }
+}
+
 fn menu(hwnd: HWND, rows: Vec<Row>) -> Option<Event> {
     let mut events = vec![];
     let m = popup(rows, &mut events);

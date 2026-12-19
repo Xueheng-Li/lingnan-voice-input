@@ -143,7 +143,7 @@ async fn isolated_keyboard_portal() -> Result<()> {
         [(1, 2, Some("original".to_owned()))]
     );
     let id = epoch();
-    tokio::task::spawn_blocking(move || paste(id, &|| true, || {}))
+    tokio::task::spawn_blocking(move || paste(id, false, &|| true, || {}))
         .await?
         .unwrap();
     assert_eq!(
@@ -152,13 +152,20 @@ async fn isolated_keyboard_portal() -> Result<()> {
     );
     let cancelled = tokio::task::spawn_blocking(move || {
         let pressed = std::cell::Cell::new(false);
-        paste(id, &|| !pressed.replace(true), || {
+        paste(id, false, &|| !pressed.replace(true), || {
             panic!("cancelled before V")
         })
     })
     .await?;
     assert_eq!(cancelled, Err(Reason::Changed));
     assert_eq!(&log.lock().unwrap().keys[4..], [(29, 1), (29, 0)]);
+    tokio::task::spawn_blocking(move || paste(id, true, &|| true, || {}))
+        .await?
+        .unwrap();
+    assert_eq!(
+        &log.lock().unwrap().keys[6..],
+        [(29, 1), (42, 1), (47, 1), (47, 0), (42, 0), (29, 0)]
+    );
     c.release_name(NAME).await?;
     wait(Status::Unavailable).await;
     assert_eq!(epoch(), 0);
@@ -172,7 +179,7 @@ async fn isolated_keyboard_portal() -> Result<()> {
         .await?;
     wait(Status::Ready).await;
     assert_ne!(epoch(), id);
-    assert_eq!(log.lock().unwrap().keys.len(), 6);
+    assert_eq!(log.lock().unwrap().keys.len(), 12);
     assert_eq!(
         log.lock().unwrap().options[1],
         (1, 2, Some("rotated".into()))

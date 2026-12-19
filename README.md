@@ -32,10 +32,10 @@
 | 运行方式 | 建议配置 | 识别模型 |
 | --- | --- | --- |
 | 本机独显 | 16 GB 内存、8 GB 以上显存，支持 CUDA 或 ROCm 的 PyTorch | Transformers · Qwen3-ASR-1.7B（FP16） |
-| 本机 CPU | 多核 CPU、8 GB 内存 | faster-whisper · 多语种 tiny（INT8），中文可能有错漏和繁简混用 |
+| 本机 CPU | 多核 CPU、8 GB 内存 | Qwen3-ASR 0.6B INT8（推荐），兼容 faster-whisper |
 | 连接已有远端 ASR 服务 | 无需独显或本机 Python 环境 | 由兼容 OpenAI 的 HTTPS 服务提供 |
 
-> CPU 实测（`7b4ab43`，Debian 13.8、i5-13500H、4 线程、faster-whisper 1.2.1）：模型加载后串行提交 9 条合成语音、静音和底噪各 1 条，共 69.45 秒，平均每次请求 733 ms，字符错误率 31.74%。此结果仅供该 CPU 模型选型参考。
+> CPU 实测（Debian 13、i5-13500H、4 线程）。9 条合成语音加静音、底噪共 11 条，Qwen3 平均耗时 1.31 秒，CER 3.41%，峰值 RSS 1,703 MiB。此前同机同语料 faster-whisper-small 平均 1.90 秒，CER 17.06%，峰值 RSS 837 MiB。两者热词均命中 5/6。
 
 ---
 
@@ -53,7 +53,7 @@
 2. ASR 语音识别后端：
    - 选项 A（默认，推荐 Apple Silicon Mac）：在本机部署离线 MLX 服务（Qwen3-ASR-1.7B-8bit，监听 http://127.0.0.1:19527，首次需下载约 2.3 GB 权重）；
    - 选项 B：连接我已有的 OpenAI 兼容 ASR 服务（请我提供基础地址 Base URL，以及可选的 Bearer Token / API Key）。
-   - 选项 C（Windows / Linux）：本机独显运行 Qwen3-ASR-1.7B（CUDA / ROCm），或用 CPU 运行 faster-whisper tiny。
+   - 选项 C（Windows / Linux）：本机独显运行 Qwen3-ASR-1.7B（CUDA / ROCm），或用 CPU 运行 Qwen3-ASR 0.6B INT8。
 3. Mac 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
 
 收到答复后，只执行所选平台的步骤。Windows / Linux 下，若当前目录已是含 apps/desktop 的本地检出，请直接复用，否则克隆仓库。按 README.md 的“Windows / Linux 桌面听写”检查依赖和驱动，部署所选本地服务或配置远端 HTTPS 服务（令牌仅用 ASR_API_KEY），从源码构建 apps/desktop。验证模型、--self-check、--list-devices 和一条获准使用的 WAV，报告实测结果、系统权限、启动和更新方法。不要改用预编译安装包。
@@ -279,14 +279,14 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 
 安装 Rust stable。Windows 使用 Visual Studio Build Tools 的“使用 C++ 的桌面开发”、对应架构的 MSVC 与 Windows SDK。Debian / Ubuntu 执行 `sudo apt install build-essential pkg-config libasound2-dev libsndfile1`，Fedora 执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel libsndfile`。
 
-从仓库根目录开始。本机识别需安装 uv，按[本地 ASR 服务说明](services/local-asr/README.md)将 `ASR_JOBS_DIR` 设在仓库外。以下以 CPU 为例，首次启动会下载模型。
+从仓库根目录开始。本机识别需安装 uv，按[本地 ASR 服务说明](services/local-asr/README.md)将 `ASR_JOBS_DIR` 设在仓库外。以下以 CPU 为例。先将[模型包](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2)解压到用户主目录的 `.cache/lingnan/`，保留模型文件夹。
 
 ```sh
 cd services/local-asr
 uv venv --python 3.13
 uv pip install -r requirements-base.txt
-uv pip install "faster-whisper>=1.2.1"
-uv run --no-project python server.py --backend cpu
+uv pip install "sherpa-onnx>=2.0.4"
+uv run --no-project python server.py --backend sherpa
 ```
 
 独显用户跳过最后两行，在同一环境安装匹配驱动的 CUDA / ROCm 版 PyTorch。确认 `torch.cuda.is_available()` 为真后，执行 `uv pip install "transformers>=5.27.1,<6"` 和 `uv run --no-project python server.py --backend transformers`。确认 `http://127.0.0.1:19527/v1/models` 返回模型名后，另开终端从仓库根目录构建客户端。
@@ -299,13 +299,13 @@ cargo run --locked -- --list-devices
 cargo run --locked
 ```
 
-直连远端可跳过本地服务，将最后一行改为 `cargo run --locked -- --config client.json`，按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌用环境变量 `ASR_API_KEY` 提供。音频和启用的热词将发往该服务。
+直连远端可跳过本地服务，将最后一行改为 `cargo run --locked -- --config client.json`，按[客户端说明](apps/desktop/README.md)填写 HTTPS 地址与模型名，令牌可在「服务地址」中保存到系统凭据库，环境变量 `ASR_API_KEY` 优先。音频和启用的热词将发往该服务。
 
-CPU 后端默认使用 tiny。若在启动前设置了 `CPU_ASR_MODEL`（如 `small`），请以启动日志确认实际加载的模型，`/v1/models` 仍返回 `faster-whisper-tiny`。
+可用 `SHERPA_ASR_MODEL` 指定其他解压目录。兼容路径安装 `faster-whisper>=1.2.1`，使用 `--backend cpu` 和 `CPU_ASR_MODEL`（默认 `tiny`）。`/v1/models` 可查看已加载的模型名。
 
 如需运行本地 ASR 单元测试，在 `services/local-asr` 下执行 `uv pip install -r requirements-test.txt`，再运行 `uv run --no-project python -m pytest tests/ -v`。
 
-按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI 采音，可在中文输入法开启时向经典 Edit 和经 UI Automation 核验的现代文本框尝试输入 Unicode 文字。目标进程完整性级别高于本程序、焦点位于密码框或核验失败时，请先检查是否已有文字写入，再按终端的 `c` 键手动复制。Wayland 的全局热键和自动粘贴分别需要 GlobalShortcuts 和 RemoteDesktop 授权，可从托盘或设置申请自动上屏。X11 使用原生热键和 XTest。Linux 仅向经 AT-SPI 核验的普通文本框尝试粘贴。未获授权或无法核验时，停止听写后显示一张全文卡片。密码框和安全状态不明时仅能手动复制。
+按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI 采音，可在中文输入法开启时向经典 Edit 和经 UI Automation 核验的现代文本框尝试输入 Unicode 文字。目标进程完整性级别高于本程序、焦点位于密码框或核验失败时，请先检查是否已有文字写入，再按终端的 `c` 键手动复制。Wayland 的全局热键和自动粘贴分别需要 GlobalShortcuts 和 RemoteDesktop 授权，可从托盘或设置申请自动上屏。X11 使用原生热键和 XTest。X11 要求 AT-SPI 确认普通文本框和插入事件。Wayland 获授权且确认未锁屏后允许代理读取临时剪贴板，无需应用回报全文。锁屏、锁定状态不明或已知密码框会阻止自动粘贴。部分应用不报告密码框或焦点，请核对光标位置，避免听写敏感信息。
 
 ---
 
