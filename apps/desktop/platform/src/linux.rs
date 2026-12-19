@@ -19,6 +19,34 @@ pub(crate) use clipboard::{copy_explicit, write_wayland};
 pub mod remote;
 use lingnan_core::insertion::{Attempt, Target, check};
 
+/// Keep the spawning thread alive until the child is reaped. Linux delivers
+/// the death signal when that thread exits, including on a client crash.
+pub fn kill_on_parent_exit(command: &mut std::process::Command) {
+    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+    use std::os::unix::process::CommandExt;
+    let parent = getpid();
+    // SAFETY: between fork and exec only issue direct syscalls, with no locks
+    // or allocations. Check for parent death in the gap before prctl.
+    unsafe {
+        command.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            if getppid() != Some(parent) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Request orderly shutdown only while this child is still unreaped.
+pub fn terminate_child(child: &mut std::process::Child) -> std::io::Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    if child.try_wait()?.is_none() {
+        kill_process(Pid::from_child(child), Signal::TERM)?;
+    }
+    Ok(())
+}
+
 pub struct Native;
 impl Desktop for Native {
     fn delivery_timeout(&self) -> std::time::Duration {

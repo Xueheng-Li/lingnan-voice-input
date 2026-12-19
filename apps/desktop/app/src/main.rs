@@ -21,6 +21,7 @@ mod startup;
 use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
+mod local_asr;
 mod meeting;
 mod sound;
 
@@ -375,6 +376,22 @@ fn main() -> Result<()> {
     result
 }
 
+// Install SIGTERM before starting a child. Keep this future across events
+// so a signal during dictation or card review also follows the normal exit path.
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    #[cfg(target_os = "linux")]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    Ok(async move {
+        #[cfg(target_os = "linux")]
+        tokio::select! {
+            _ = terminate.recv() => (),
+            _ = tokio::signal::ctrl_c() => (),
+        }
+        #[cfg(windows)]
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
 #[tokio::main]
 async fn run(args: Args) -> Result<()> {
     #[cfg(windows)]
@@ -539,6 +556,12 @@ async fn run(args: Args) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await
         }
     }
+    let mut shutdown = std::pin::pin!(shutdown_signal()?);
+    let _local_asr = if args.resident() {
+        local_asr::start(&config, ui.status.clone())
+    } else {
+        None
+    };
     if args.listen {
         tx.emit(Event::Toggle)
     }
@@ -555,7 +578,7 @@ async fn run(args: Args) -> Result<()> {
         let cmd = tokio::select! {
             e=rx.recv()=>e.context(CONTROL_HELP)?,
             _=meeting.update(&ui)=>continue,
-            _=tokio::signal::ctrl_c()=>break
+            _=&mut shutdown=>break
         };
         match cmd {
             Event::Quit => break,
@@ -612,7 +635,10 @@ async fn run(args: Args) -> Result<()> {
             }
             Event::Review if ui.gui.is_some() && tray.borrow().gui => ui.show(Message::Review),
             Event::Review if !meeting.active() && std::io::stderr().is_terminal() => {
-                if ui.review(&mut rx).await? {
+                if tokio::select! {
+                    result = ui.review(&mut rx) => result?,
+                    _ = &mut shutdown => true,
+                } {
                     break;
                 }
             }
@@ -648,8 +674,7 @@ async fn run(args: Args) -> Result<()> {
                     &mut rx,
                     args.seconds,
                 );
-                let result =
-                    tokio::select! {r=run=>r,_=tokio::signal::ctrl_c()=>{fence.cancel(id);break}};
+                let result = tokio::select! {r=run=>r,_=&mut shutdown=>{fence.cancel(id);break}};
                 fence.commit(id);
                 tray.send_modify(|s| {
                     // A temporary switch to standard mode applies to this session only.
