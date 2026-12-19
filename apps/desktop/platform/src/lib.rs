@@ -4,6 +4,7 @@ pub mod capture;
 pub mod desktop;
 #[cfg(target_os = "linux")]
 pub mod linux;
+pub mod loopback;
 pub mod tray;
 #[cfg(target_os = "linux")]
 pub use linux::{Native, controls};
