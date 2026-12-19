@@ -62,7 +62,7 @@ jobs:
             ARCHS=arm64 CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
             CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES build
           app="$RUNNER_TEMP/build/Build/Products/Release/Voice2Text.app"
-          lipo -verify_arch arm64 "$app/Contents/MacOS/Voice2Text"
+          lipo "$app/Contents/MacOS/Voice2Text" -verify_arch arm64
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -dv "$app" 2>&1 | grep -Fx 'Signature=adhoc'
           model=SileroVAD16k.mlmodelc
