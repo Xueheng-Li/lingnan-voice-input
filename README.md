@@ -2,83 +2,81 @@
 
 [English README](README_EN.md)
 
-主要面向搭载 Apple M 系列芯片的 Mac 的语音输入法与会议记录应用，基于 **Qwen3-ASR** 与本地 **CoreML Silero VAD** 构建，提供 macOS 菜单栏听写、会议录音以及 Apple Silicon 本地离线 MLX 识别服务（仓库内也保留了 iOS 端、自定义语音键盘与 Apple Watch 伴侣源码）。
+支持 **Apple M 系列芯片 Mac、Windows 与 Linux** 的本地离线语音输入法。把光标放进输入框，按下快捷键就能开始听写。三端都可以在本机运行 **Qwen3-ASR**，也可以连接兼容 OpenAI `/v1/audio/transcriptions` 的语音识别服务。
 
-默认以本机 Apple Silicon 离线推理为主，同时兼容任意 OpenAI `/v1/audio/transcriptions` 语音识别接口和 OpenAI 兼容大语言模型（用于可选的文字润色与会议纪要生成）。
+Mac 内置本地 **CoreML Silero VAD**，另有会议录音、AI 润色与会议纪要。[Windows 与 Linux 客户端](docs/windows-and-linux.md)提供桌面听写，未安装 Silero 时按音量切段，也可以配合本地 Silero ONNX 模型使用。
 
-> **提示**：iPhone 端的输入法 App 已经很久没有更新，建议优先使用 Mac 版。
+日常使用推荐从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 直接下载官方安装包。下载后按[快速上手指南](#从-github-releases-下载安装推荐)安装客户端并配置识别服务。
+
+> 仓库也保留了 iOS 应用、自定义语音键盘与 Apple Watch 伴侣源码。iPhone 输入法已有较长时间未更新。
 
 ---
 
 ## 💻 系统与硬件配置要求
 
-先确认你的 Mac 适合哪种运行方式：如果使用 Apple Silicon Mac，推荐走 **本机 MLX 离线识别**；如果使用老款 Intel Mac、内存较小，或者已经有现成的远端转写服务，可以选择 **连接已有远端 ASR 服务**。
+先看系统和处理器，再按内存、显卡和剩余磁盘空间选择识别方式。下表是日常使用的配置建议，内存与空间按模型大小和运行开销估算。连接已有服务时，无需安装 Python 或下载模型。
 
-> 说明：下表中标明「估算」或「建议」的内存与磁盘数值基于模型体量与常规开发经验推断，并非在低配机型上测出的硬性下限。
+### macOS
 
-| 维度 | 本机 MLX 离线识别（推荐） | 连接已有远端 ASR 服务 |
+| 自查项 | 本机识别 | 连接已有服务 |
 | --- | --- | --- |
-| **芯片** | **最低 / 推荐**：Apple Silicon（M1 及以上，因为 MLX 不支持 Intel Mac） | **最低**：Apple Silicon（已验证主力环境）；Intel Mac 理论上可作纯客户端，但未经实测<br>**推荐**：Apple Silicon（M1 及以上） |
-| **系统版本** | **最低**：macOS 14.0（Sonoma）<br>**推荐**：macOS 15.0 及以上（会议录音支持系统声音与麦克风单接口采集） | **最低**：macOS 14.0（Sonoma）<br>**推荐**：macOS 15.0 及以上 |
-| **内存** | **最低**：8 GB 统一内存（估算，仅作轻量尝试，多应用并行时可能吃紧）<br>**推荐**：16 GB 及以上统一内存（若同时启用可选的本地说话人识别，建议 24 GB 及以上，估算） | **最低**：8 GB（估算，仅运行客户端与内置 CoreML Silero VAD）<br>**推荐**：16 GB（多应用办公更充裕） |
-| **可用磁盘空间（仅运行）** | **最低**：约 4 GB 以上（估算：含约 2.3 GB 模型权重与 Python 依赖）<br>**推荐**：10 GB 以上（估算：为模型缓存与会议录音留出余量） | **最低**：约 500 MB 以上（估算：客户端体积较小，内置 VAD 约 1.2 MB）<br>**推荐**：2 GB 以上（估算：用于保存本地会议录音与转写记录） |
-| **运行所需软件** | Python 3.11+ 与 `mlx-audio[stt]`（模型首次运行自动下载约 2.3 GB） | 无需 Python 环境；只需可访问的 OpenAI 兼容 ASR 服务地址 |
+| 系统与架构 | macOS 14.0+，Apple M1 及以上 | macOS 14.0+，Apple M1 及以上 |
+| 处理器与显卡 | 使用 Apple 芯片内置 GPU | 无额外要求 |
+| 内存 | 8 GB 可轻量试用，建议 16 GB，同时识别说话人建议 24 GB | 建议 8 GB 以上 |
+| 可用空间 | 约 4 GB，建议留出 10 GB 存放模型与录音 | 约 500 MB，录制会议请另留空间 |
+| 识别服务 | Python 3.11+、MLX、Qwen3-ASR 1.7B 8bit | 兼容 OpenAI 的转写服务 |
+| 安装包 | `.dmg` | `.dmg` |
 
-- **运行与从源码构建的区别**：本仓库目前不提供预编译安装包，因此首次安装需要在本机从源码构建一次，编译完成后日常运行不再依赖 Xcode。**从源码构建**还需安装 Xcode 16+ 与 XcodeGen（`brew install xcodegen`），并额外预留约 15 GB 至 30 GB 可用磁盘空间（估算，用于 Xcode 本体及构建缓存）。
-- **移动端简注（可选）**：iOS 客户端要求 **iOS 17.0+**，Apple Watch 伴侣应用要求 **watchOS 10.0+**。移动端不在手机本地运行大模型识别，因此需连接同一局域网下运行本机 MLX 服务的 Mac，或者连接自建 HTTPS ASR 服务；真机安装需通过 Mac 上的 Xcode 签名（在 Xcode 中编译模拟器还需安装对应的 iOS / watchOS Simulator Runtime）。
+在「关于本机」查看芯片和内存。经常录制会议，建议使用 macOS 15 或更高版本。
+
+### Windows 与 Linux
+
+| 自查项 | 本机独显识别 | 本机 CPU 识别 | 连接已有服务 |
+| --- | --- | --- | --- |
+| 系统与架构 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 |
+| 处理器与显卡 | 兼容 CUDA 或 ROCm 的显卡，建议 6 GB 以上显存 | 建议 4 核以上，无需独显 | 无需独显 |
+| 内存 | 8 GB 以上 | 4 GB 以上（建议 8 GB） | 4 GB 以上 |
+| 可用空间 | 建议 15 GB 以上 | 建议 4 GB 以上 | 建议 500 MB 以上 |
+| 识别服务 | Python、PyTorch、Transformers、Qwen3-ASR 1.7B | Python、sherpa-onnx、Qwen3-ASR 0.6B INT8 | 兼容 OpenAI 的 HTTPS 转写服务 |
+| 安装包 | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` |
+
+Windows 在「任务管理器 → 性能」查看硬件。Linux 需图形桌面（Wayland 或 X11），用 `uname -m` 查看架构。选择本机识别前，请确认[后端依赖](services/local-asr/README.md)支持自己的系统、架构和驱动，尤其是 ARM64 设备。
 
 ---
 
 ## 🤖 用你的 AI Agent 一键自动部署（推荐）
 
-如果不熟悉 Xcode、Python 环境或命令行配置，直接把下面这段标准指令发给你的编程 Agent（如 **Claude Code**、**Codex**、**Cursor**、**Hermes** 等）。Agent 会先向你确认几个必要参数，然后自动完成克隆仓库、安装依赖、拉起本地或远端 ASR 服务、编译客户端并逐项验收。
-
-> 💡 **使用方法**：打开你的 AI Agent，直接复制下方代码块中的完整指令发送即可。
+把下面这段话发给 Claude Code、Codex、Cursor 或你常用的编程助手。它会先检查设备，再请你确认安装方式和识别服务。
 
 ```text
-请帮我自动下载、配置、构建并验收开源项目 Lingnan Voice Input（仓库地址：https://github.com/Xueheng-Li/lingnan-voice-input.git）。
+请在当前设备上安装并验证岭南语音输入法（https://github.com/Xueheng-Li/lingnan-voice-input）。
 
-在动手修改环境或安装任何依赖之前，请先用简洁的一轮提问向我确认以下 3 项最少参数：
-1. 部署目标：只部署 macOS 桌面语音输入法（推荐，含 Apple Silicon 本地 MLX 离线服务），还是同时编译 iOS / watchOS 客户端（模拟器或真机）？
-2. ASR 语音识别后端：
-   - 选项 A（默认，推荐 Apple Silicon Mac）：在本机部署离线 MLX 服务（Qwen3-ASR-1.7B-8bit，监听 http://127.0.0.1:19527，首次需下载约 2.3 GB 权重）；
-   - 选项 B：连接我已有的 OpenAI 兼容 ASR 服务（请我提供基础地址 Base URL，以及可选的 Bearer Token / API Key）。
-3. 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
+1. 先只读检测系统与版本、CPU 架构和核心数、显卡型号与驱动、显存、内存和可用磁盘。Linux 另查发行版、包管理器和当前桌面协议（Wayland / X11）。核对可用的发行包与识别后端，简要告诉我检测结果。
 
-收到我的答复后，请按以下步骤全自动执行，并在每步自行排查常见依赖缺失（如 brew、xcodegen、Python 3.11+、ffmpeg 等）：
-1. 克隆仓库到合适目录（例如 ~/lingnan-voice-input），并检查系统版本、Xcode 命令行工具与 xcodegen。
-2. 如我选择了本地 MLX ASR 服务：
-   - 准备 Python 3.11+ 环境，在 services/local-asr/ 安装 requirements.txt 与 "mlx-audio[stt]"；
-   - 运行 ./start.sh 拉起服务，等待模型加载完成并实测 curl http://127.0.0.1:19527/v1/models 返回 HTTP 200；
-   - 记下实际使用的 Python 路径与服务目录，写入 ~/.config/lingnan-voice-input/env 或在启动说明中配置好 LINGNAN_ASR_PYTHON 与 LINGNAN_ASR_DIR。
-3. 如我提供了自定义 ASR 地址、Bearer Token 或 LLM 配置：
-   - 依据根目录 .env.example 生成 ~/.config/lingnan-voice-input/env（绝不把真实密钥提交到 Git），并用 defaults 或启动提示引导填入 ASR 地址与令牌。
-4. 构建 macOS 应用（apps/macos/）：
-   - 运行 xcodegen generate；
-   - 若本机有 Apple Development 签名证书则自动签名构建 Release 版并安装到 /Applications/Voice2Text.app，否则使用 ad-hoc 签名构建并说明如何授予「辅助功能」与「麦克风」权限。
-5. 如我选择了 iOS 端（apps/ios/）：
-   - 运行 xcodegen generate；
-   - 默认在可用 iOS 模拟器上完成构建验证；若我要求真机安装，先帮我把 com.example.lingnanvoice 占位符替换为我指定的反向域名并提醒我在 Xcode 中选择我的 Apple Developer Team。
-6. 最终自动验收（逐项实测并把结果汇报给我）：
-   - 验证 ASR 服务 /v1/models 接口返回 HTTP 200 与有效模型名；
-   - 运行 services/local-asr 单元测试（pytest tests/ -v）确认全部通过；
-   - 确认 macOS 应用（及所选 iOS 目标）编译退出码为 0 且二进制产物存在；
-   - 若已安装到 /Applications/Voice2Text.app，帮我启动应用并列出我唯一需要亲手点的系统权限（系统设置 > 隐私与安全 > 辅助功能 / 麦克风）。
+2. 在改动环境前，根据检测结果只问一轮，已检测到的信息不用再问。
+   - 安装方式：直接下载官方 GitHub Releases 预编译安装包（默认推荐，无需安装 Xcode / Visual Studio / Rust 编译环境），还是从源码编译？
+   - 识别方式：使用你推荐的本机方案，还是连接已有服务？如用远端，请我给出 HTTPS 基础地址，Windows 或 Linux 另需模型名，Mac 需服务支持 Qwen3-ASR-1.7B，说明录音和已启用的热词会发往哪里。令牌由我在本机填写。
+
+3. 默认下载同一版本的匹配安装包与 SHA256SUMS.txt，按完整文件名核对 SHA-256。不一致就停止。Mac 将 .dmg 中的应用拖入「应用程序」，Windows 将 .exe 存到固定目录，Debian / Ubuntu 用 apt 安装 .deb，Fedora / RHEL 用 dnf 安装 .rpm。仅在我明确选择编译或没有匹配包时，才按开发者说明构建客户端。
+
+4. 本机识别请按同版本 services/local-asr/README.md 在该目录的 .venv 中配置并启动服务，监听 127.0.0.1:19527。Apple Silicon 用 MLX，Windows / Linux 的兼容独显经 PyTorch 验证后用 Transformers，否则用 CPU 和 sherpa-onnx，先下载解压 Qwen3-ASR 0.6B INT8。远端模式直接配置服务，不下载本地模型。
+
+5. 核对 /v1/models，Windows 与 Linux 按结果设置模型名，启动应用。Windows / Linux 另跑 --self-check 和 --list-devices。只用我同意发送的音频试转写。引导我授予麦克风、Mac 辅助功能或 Linux AT-SPI 权限，Wayland 分别确认快捷键与键盘授权。提醒我留意剪贴板。列出启动、试说和更新方法，区分实测结果与仍需我试用的项目。
 ```
 
 ---
 
 ## ✨ 核心特性
 
-### macOS 菜单栏语音输入法与会议记录（`apps/macos`）
+### 桌面语音输入法（`apps/macos`、`apps/desktop`）
 
-- **全局热键即按即说**：默认长按左 `Option` 键 0.35 秒开始听写，松开结束，菜单栏支持切换其他热键手势；录音过程中按 `Esc` 可随时取消本次输入。
-- **Silero VAD 智能切段**：内置 FLOAT32 CoreML 版 Silero VAD 6.2.3，按自然停顿自动分段转写（支持切换能量法与调节 0.6s / 0.8s / 1.2s 静音时长）。
-- **三种转写模式**：支持标准模式（Standard）、实时模式（Realtime）与混合近实时模式（Hybrid，光标处边说边显暂定文本，停顿后整句定稿）。
-- **光标跟随与底部状态胶囊**：通过无障碍接口在后台线程追踪光标位置，在输入处呈现实时状态，并通过底部悬浮胶囊显示音量电平与状态。
-- **落字安全保护与全文兜底**：检测前台应用切换与系统密码框（Secure Input），防误插并弹出回退复制卡片；整次听写结束后可将全文自动复制到剪贴板。
-- **本地口语清理与热词偏置**：内置纯本地规则过滤语气词与单字口吃（`DisfluencyFilter`），并支持图形化维护专有名词热词库，通过 `context` / `prompt` 字段注入 ASR。
-- **双流会议录音与纪要**：macOS 15+ 基于 `ScreenCaptureKit` 同时录制系统声音与麦克风（macOS 14 自动兼容双流混音），支持会议导出与可选 LLM 结构化纪要。
+- **全局热键即按即说**：macOS 默认长按左 `Option` 键 0.35 秒开始听写，松开结束，也可切换热键手势。Windows 与 Linux 默认按 `Ctrl+Shift+R` 开始，再按一次结束。三个平台都可随时取消录音。
+- **本地 VAD 智能切段**：按自然停顿自动分段转写。macOS 内置 CoreML 版 Silero VAD 6.2.3，Windows 与 Linux 未加载本地 ONNX 版 Silero VAD 时默认按音量切段。使用 Silero 时可调节标准模式的静音时长。
+- **三种转写模式**：支持标准模式（Standard）、实时模式（Realtime）与混合近实时模式（Hybrid）。在混合模式下，macOS 可在光标处边说边显示暂定文本，Windows 与 Linux 只插入定稿文本。
+- **系统托盘与底部状态胶囊**：客户端常驻菜单栏或系统托盘，屏幕底部的悬浮胶囊显示录音与转写状态。macOS 还可通过无障碍接口让状态提示跟随光标。
+- **落字安全保护与听写卡片**：检测到密码框或前台应用切换时暂停插入，无法确认落字时可在听写卡片中核对、复制。各平台均可在听写结束后自动复制全文。Windows 与 Linux 还会检查锁屏状态，并可将远端服务令牌存入系统凭据库。
+- **本地口语清理与热词偏置**：用本地规则（`DisfluencyFilter`）过滤语气词和单字口吃。在图形界面中维护人名、术语等热词，客户端通过 `prompt` 字段发送热词，并可按服务配置同时发送 `context` 字段。
+- **双流会议录音与 AI 纪要（macOS）**：macOS 15+ 通过 `ScreenCaptureKit` 同时录制系统声音与麦克风，macOS 14 自动切换到双流混音。支持导出会议记录，也可用大语言模型润色文本、生成结构化纪要。
 
 ### iOS 端、自定义键盘与 Apple Watch（`apps/ios`）
 
@@ -89,12 +87,14 @@
 
 ### 本地离线推理服务（`services/`）
 
-- **Apple Silicon 本地 MLX ASR（`services/local-asr`）**：基于 `mlx-audio` 运行 `Qwen3-ASR-1.7B-8bit`，暴露 OpenAI 兼容 `/v1/audio/transcriptions`、`/v1/models` 与异步任务 `/v1/jobs`，内置防失控解码保护与热词注入。
+- **Apple Silicon 本地 MLX ASR（`services/local-asr`）**：基于 `mlx-audio` 运行 `Qwen3-ASR-1.7B-8bit`，暴露 OpenAI 兼容 `/v1/audio/transcriptions`、`/v1/models` 与异步任务 `/v1/jobs`，内置防失控解码保护与热词注入。同一套[本地 ASR 服务](services/local-asr/README.md)也可在 Windows 与 Linux 上使用 CPU 或兼容的独立显卡运行。
 - **可选本地说话人识别（`services/diarization`）**：基于 FastAPI 队列提供「先转写、后对齐」的说话人标签识别服务，不改写原始转写文本。
 
 ---
 
 ## 🏗️ 系统架构
+
+下图以 macOS 和 iOS 为例。
 
 ```text
 +----------------------------------+    +------------------------------------+
@@ -119,6 +119,8 @@
 +----------------------------------+
 ```
 
+Windows 与 Linux 客户端使用能量法或可选的 Silero ONNX 模型切段，通过同一 HTTP 接口发送 16 kHz 单声道 WAV。
+
 更详细的设计与音频可靠性说明请参阅 [系统架构文档](docs/architecture.md)。
 
 ---
@@ -131,8 +133,18 @@ lingnan-voice-input/
 ├── README_EN.md                        # English README
 ├── LICENSE                             # MIT 许可证
 ├── .gitignore                          # Xcode / Swift / Python / 密钥 / 大权重忽略规则
-├── .env.example                        # 统一环境变量与 LLM 配置模板
+├── .env.example                        # Apple 端环境变量与 LLM 配置示例
+├── .github/workflows/                  # 桌面客户端与 ASR 测试、各平台打包与发布
 ├── apps/
+│   ├── desktop/                        # Windows / Linux 桌面听写客户端（Rust）
+│   │   ├── app/                        # 听写流程、窗口、卡片与命令行
+│   │   ├── core/                       # 音频、切段、转写与口语清理
+│   │   ├── platform/                   # 麦克风、热键、托盘与文本输入
+│   │   ├── packaging/                  # Debian 打包脚本与 RPM 规格文件
+│   │   ├── lingnan-voice-input.desktop # Linux 桌面入口
+│   │   ├── Cargo.toml                  # Rust 工作区与共享依赖
+│   │   ├── Cargo.lock                  # 锁定的依赖版本
+│   │   └── README.md                   # 开发、配置与测试说明
 │   ├── macos/                          # macOS 菜单栏语音输入与会议记录应用
 │   │   ├── project.yml                 # XcodeGen 工程描述（引用 ../../shared/vad）
 │   │   ├── env.example                 # macOS 端 LLM 配置示例
@@ -156,9 +168,11 @@ lingnan-voice-input/
 │       └── Tools/
 │           └── convert_silero_coreml.py # CoreML 模型复现转换脚本
 ├── services/
-│   ├── local-asr/                      # Apple Silicon MLX 本地 Qwen3-ASR 服务（:19527）
+│   ├── local-asr/                      # 本地 ASR 服务（:19527）
 │   │   ├── README.md
+│   │   ├── backends/
 │   │   ├── requirements.txt
+│   │   ├── requirements-base.txt / requirements-test.txt
 │   │   ├── server.py
 │   │   ├── start.sh / stop.sh
 │   │   └── tests/
@@ -172,6 +186,7 @@ lingnan-voice-input/
     ├── architecture.md                 # 系统架构、VAD、混合转写与可靠性设计
     ├── asr-service.md                  # 本地 MLX 与远端 vLLM ASR 部署指南
     ├── diarization-service.md          # 可选说话人识别服务与模型准备
+    ├── windows-and-linux.md            # Windows 与 Linux 桌面听写配置指南
     └── ios-and-watch.md                # iOS、键盘扩展与 Apple Watch 签名编译说明
 ```
 
@@ -179,73 +194,84 @@ lingnan-voice-input/
 
 ## 🚀 手动快速上手
 
-### 前置要求
+### 从 GitHub Releases 下载安装（推荐）
 
-- **macOS 客户端**：macOS 14.0+、Xcode 16+、[XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`）
-- **本地 MLX ASR 服务**：Apple Silicon Mac（M1 及以上，建议 16 GB 以上内存）、Python 3.11+
-- **iOS / watchOS 客户端**：iOS 17.0+ / watchOS 10.0+、Xcode 16+
+从 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) 下载一个与设备匹配的安装包和同版本的 `SHA256SUMS.txt`，把这两个文件放入空文件夹。核对文件名与 SHA-256 后再安装。[Windows 与 Linux 指南](docs/windows-and-linux.md)列出了各架构的文件名和校验命令。
 
-### 第一步：启动本地 Qwen3-ASR 服务
+| 系统 | 安装方法 |
+| --- | --- |
+| Apple M 系列芯片 Mac | 用 `shasum -a 256 Voice2Text-macos-arm64.dmg` 核对摘要。打开磁盘镜像，把 Voice2Text 拖入「应用程序」 |
+| Windows | 选择 x64 或 ARM64 的 `.exe`，保存到固定目录，双击运行 |
+| Debian / Ubuntu | 在该文件夹中运行 `sudo apt install ./voice2text_*.deb` |
+| Fedora / RHEL | 在该文件夹中运行 `sudo dnf install ./voice2text-*.rpm` |
 
-在 Apple Silicon Mac 上，使用内置的 MLX 服务即可零费用离线运行（默认监听 `http://127.0.0.1:19527`）：
+Linux 的 DEB 在 Ubuntu 构建，RPM 在 Fedora 构建。较旧的发行版可能缺少所需版本的系统库，请留意安装时的依赖提示。
 
-```bash
-git clone https://github.com/Xueheng-Li/lingnan-voice-input.git
-cd lingnan-voice-input/services/local-asr
+Mac 版采用 ad-hoc 临时签名，未经 Apple 公证。若首次打开受阻，请先确认下载来源和校验结果，再在终端执行：
 
-pip install -r requirements.txt
-pip install "mlx-audio[stt]"
-
-# 首次运行会自动下载 mlx-community/Qwen3-ASR-1.7B-8bit（约 2.3 GB）
-# 如在国内网络环境下访问 HuggingFace 较慢，可先执行：export HF_ENDPOINT=https://hf-mirror.com
-./start.sh
-
-# 验证服务已就绪
-curl http://127.0.0.1:19527/v1/models
+```sh
+xattr -dr com.apple.quarantine /Applications/Voice2Text.app
 ```
 
-如果你希望使用远端 GPU 服务器（vLLM）或带鉴权的 HTTPS 代理，请参阅 [ASR 服务部署与配置指南](docs/asr-service.md)。
+### 选择识别服务
 
-### 第二步：编译并运行 macOS 客户端
+- **在本机识别**　按[本地 ASR 服务说明](services/local-asr/README.md)启动服务。Mac 选 MLX，Windows 和 Linux 有兼容独显时选 Transformers，使用 CPU 时选 sherpa-onnx。打开 `http://127.0.0.1:19527/v1/models` 查看模型名。
+- **使用已有服务**　在菜单栏或托盘中填写服务基础地址。Mac 固定请求 `Qwen3-ASR-1.7B`，请确认服务支持该名称。Windows 与 Linux 需使用 HTTPS，并在「听写」中填写模型名。录音和启用的热词会发给所选服务。
+
+### 第一次听写
+
+允许应用使用麦克风，把光标放在普通文本框里，试说一句「今天下午三点开会」。
+
+- **Mac**　在「系统设置 → 隐私与安全」中允许「辅助功能」。长按左 `Option` 约 0.35 秒开始说话，松开结束。会议录制系统声音还需屏幕录制权限。
+- **Windows**　按 `Ctrl+Shift+R` 开始，再按一次结束。右键单击通知区域的麦克风可打开设置。
+- **Linux**　从应用菜单启动 Voice2Text。X11 使用 `Ctrl+Shift+R`，Wayland 使用系统授权的快捷键。自动上屏需要辅助功能（AT-SPI），Wayland 还需单独授权键盘操作。
+
+Windows 与 Linux 默认在听写结束后复制全文。若出现听写卡片，请先核对输入框中已有的文字，再补齐缺少的部分。
+
+### Mac 可选功能
+
+听写无需大语言模型。可在「LLM 设置」中填写兼容 OpenAI 的接口，启用文字润色和会议纪要。另见 [ASR 服务配置](docs/asr-service.md)与[说话人识别](docs/diarization-service.md)。
+
+---
+
+## 🛠️ 开发者参考
+
+### Windows 与 Linux 客户端
+
+安装 Rust stable。Windows 需 Visual Studio Build Tools 中的「使用 C++ 的桌面开发」、对应架构的 MSVC 与 Windows SDK。Debian / Ubuntu 执行 `sudo apt install build-essential pkg-config libasound2-dev`，Fedora 执行 `sudo dnf install gcc gcc-c++ pkgconf-pkg-config alsa-lib-devel`。
+
+```sh
+cd apps/desktop
+cargo build --release --locked
+cargo run --release --locked -- --self-check
+```
+
+从仓库根目录开始执行。程序生成在 `target/release/`，配置与测试见[桌面客户端说明](apps/desktop/README.md)。
+
+### macOS 客户端
+
+安装 Xcode 16+ 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），建议额外预留 15 至 30 GB。从仓库根目录进入工程，生成项目后选择一种签名方式。
 
 ```bash
 cd apps/macos
 xcodegen generate
 
-# 方式 A：使用本地 Apple Development 证书签名构建（推荐，更新版本不丢权限）
-xcodebuild -project Voice2Text.xcodeproj \
-  -scheme Voice2Text \
-  -configuration Release \
-  build
+# 方式 A：使用 Apple Development 证书签名
+xcodebuild -project Voice2Text.xcodeproj -scheme Voice2Text \
+  -configuration Release -derivedDataPath build build
 
-# 方式 B：无 Apple Developer 证书时使用 ad-hoc 签名构建
-xcodebuild -project Voice2Text.xcodeproj \
-  -scheme Voice2Text \
-  -configuration Debug \
-  CODE_SIGN_IDENTITY="-" \
-  CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGNING_ALLOWED=NO \
-  build
+# 方式 B：没有证书时使用 ad-hoc 签名
+xcodebuild -project Voice2Text.xcodeproj -scheme Voice2Text \
+  -configuration Release -derivedDataPath build \
+  CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="" \
+  CODE_SIGN_IDENTITY="-" CODE_SIGNING_ALLOWED=YES build
 ```
 
-编译完成后，将生成的 `Voice2Text.app` 复制到 `/Applications` 并启动，然后按提示在 **系统设置 > 隐私与安全** 中授予两项必要权限：
+将 `build/Build/Products/Release/Voice2Text.app` 复制到 `/Applications`。
 
-1. **辅助功能（Accessibility）**：用于监听全局听写热键与模拟粘贴落字。
-2. **麦克风（Microphone）**：用于录音。若使用会议系统声音录制，还需授予 **屏幕录制** 权限。
+### iOS 与 watchOS 客户端（可选）
 
-启动后，把光标放到任意输入框，长按左 `Option` 约 0.35 秒开始说话，松开后文字会自动插入光标位置。
-
-### 第三步：可选配置 LLM（AI 润色与会议纪要）
-
-语音听写本身不需要 LLM。如果需要开启文字润色、会议结构化纪要或语音备忘整理，可以复制配置模板并在其中填写任意 OpenAI 兼容接口信息，也可以直接在应用内的「LLM 设置」窗口填写：
-
-```bash
-mkdir -p ~/.config/lingnan-voice-input
-cp .env.example ~/.config/lingnan-voice-input/env
-# 编辑 ~/.config/lingnan-voice-input/env 中的 base_url、model、api_key
-```
-
-### 第四步：编译 iOS 与 watchOS 客户端（可选）
+需要 Xcode 16+、iOS 17.0+ 和 watchOS 10.0+，模拟器构建需安装对应的运行时。移动端可连接同一局域网下的 Mac 识别服务或自建 HTTPS 服务。
 
 ```bash
 cd apps/ios
@@ -265,19 +291,23 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 ## 🧪 运行测试
 
 ```bash
-# 本地 MLX ASR 服务单元测试（无需 GPU 或真实模型权重）
-cd services/local-asr && pytest tests/ -v
+# 本地 ASR 服务离线测试（无需 GPU 或模型权重）
+(
+  cd services/local-asr
+  python -m pip install -r requirements-test.txt
+  python -m pytest tests/ -v -m "not slow"
+)
 
 # 说话人识别服务单元测试
 cd services/diarization && pytest tests/ -v
 ```
 
-macOS 与 iOS 端均包含完整的 Swift Testing / XCTest 单元测试套件，生成 `.xcodeproj` 后可在 Xcode 中按 `Cmd + U` 或通过 `xcodebuild test` 执行。
+macOS 与 iOS 端均包含完整的 Swift Testing / XCTest 单元测试套件，生成 `.xcodeproj` 后可在 Xcode 中按 `Cmd + U` 或通过 `xcodebuild test` 执行。Windows 与 Linux 客户端的测试见[开发与测试](apps/desktop/README.md#开发与测试)。
 
 ---
 
 ## 📄 开源许可与致谢
 
 - 本项目基于 [MIT License](LICENSE) 开源（Copyright (c) 2026 Xueheng Li）。
-- 内置语音活动检测模型源自 [Silero VAD](https://github.com/snakers4/silero-vad)（MIT License，许可声明见 `shared/vad/LICENSE-silero-vad.txt`）。
+- Apple 客户端内置的语音活动检测模型源自 [Silero VAD](https://github.com/snakers4/silero-vad)（MIT License，许可声明见 `shared/vad/LICENSE-silero-vad.txt`）。
 - 语音识别推理基于 [Qwen3-ASR](https://github.com/QwenLM/Qwen3-ASR) 与 [mlx-audio](https://github.com/Blaizzy/mlx-audio)。

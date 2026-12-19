@@ -10,6 +10,9 @@
 2. **跨端共享切段层（`shared/vad/`）**：封装编译好的 FLOAT32 CoreML 版 Silero VAD 6.2.3 模型与流式 Swift 推理管线，由 macOS 与 iOS 主应用直接共用，不需要联网下载。
 3. **本地或自托管推理服务层（`services/`）**：`services/local-asr` 在 Apple Silicon 上通过 MLX 运行 Qwen3-ASR-1.7B，暴露 OpenAI 兼容接口；`services/diarization` 为会议录音提供可选的说话人对齐能力。
 
+[Windows 与 Linux 客户端](windows-and-linux.md)使用能量法或可选的 Silero ONNX 模型切段，通过同一 HTTP 接口提交 16 kHz 单声道 WAV。
+[本地 ASR 服务](../services/local-asr/README.md)也可在 CPU 或兼容的独立显卡上运行。下图以 Apple 客户端为例。
+
 ```text
 +----------------------------------+    +------------------------------------+
 | macOS App (apps/macos)           |    | iOS / Keyboard / Watch (apps/ios)  |
