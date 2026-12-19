@@ -108,6 +108,10 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 
 默认配置路径为 Windows 的 `%APPDATA%\Voice2Text\config.json` 或 Linux 的 `$XDG_CONFIG_HOME/Voice2Text/config.json`（默认 `~/.config/Voice2Text/config.json`）。客户端不读取仓库根目录的 `.env.example`。
 
+若使用默认本机地址，客户端启动时会复用 `127.0.0.1:19527` 上已运行的服务。若服务未运行，客户端会查找已安装的 `services/local-asr` 并在后台静默启动。退出时只清理客户端自行启动的服务进程。
+
+客户端会在默认目录查找服务。要指定位置，可在「ASR 服务地址设置…」的「本地 ASR 服务目录（可选）」中填写绝对路径，或设置 `config.json` 的 `localAsrDir` 或环境变量 `LINGNAN_LOCAL_ASR_DIR`。
+
 以下是首次测试远端时关闭热词的示例。请替换地址和模型名，保存为 `client.json` 后再用 `--config client.json` 启动。独立设置窗口可通过 `--settings --config client.json` 新建文件。
 
 ```json
@@ -129,6 +133,7 @@ Windows 会逐段显示无法确认插入的文字，Linux 通常在结束时汇
 | `copyFullSessionToClipboardOnStop` | `true` | 结束后复制全文 |
 | `autoSendAfterStopEnabled` | `false` | 自动按回车，仅 Windows |
 | `asrBaseURL` | `http://127.0.0.1:19527` | 主服务基础地址 |
+| `localAsrDir` | 自动查找 | 本机 `services/local-asr` 的绝对路径 |
 | `asrModel` / `fallbackModel` | 均为 `Qwen3-ASR-1.7B` | 主、备用服务请求中的模型名 |
 | `asrContext` / `fallbackContext` | 均为 `null` | 分别选择主、备用服务的热词字段 |
 | `asrCredential` | `null` | 系统凭据引用，由设置窗口管理 |

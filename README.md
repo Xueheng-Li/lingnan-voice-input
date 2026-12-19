@@ -80,6 +80,7 @@ Windows 在「任务管理器 → 性能」查看硬件。Linux 需图形桌面�
 【四、自动联通配置、启动客户端与校验】
 1. 请求 http://127.0.0.1:19527/health 与 http://127.0.0.1:19527/v1/models（或远端 /v1/models），确认服务运行正常并读取返回的实际模型名。
 2. 对 Windows 和 Linux 客户端：将服务地址和实测得到的模型名写入默认配置文件（Windows 为 %APPDATA%\Voice2Text\config.json，Linux 为 ~/.config/Voice2Text/config.json 或 $XDG_CONFIG_HOME/Voice2Text/config.json），先运行 --self-check 与 --list-devices 校验音频管线与麦克风设备，再启动桌面客户端。如 Linux 缺少 libsndfile 或中文字体（如 fonts-noto-cjk），请一并安装。
+   使用本机识别时，请同时将 services/local-asr 的绝对路径写入 config.json 的 localAsrDir 字段，这样以后直接打开客户端时，若本地识别服务尚未运行，客户端会在后台静默启动它，无需手动另开终端。
 3. 对 macOS 客户端：启动 /Applications/Voice2Text.app，确认客户端能连通本地识别服务（默认地址为 http://127.0.0.1:19527，模型名固定为 Qwen3-ASR-1.7B）；如需菜单栏一键启停本地服务，请说明已就绪的 LINGNAN_ASR_DIR 与 LINGNAN_ASR_PYTHON 路径。
 4. 仅在必要权限尚未授予时，一步到位列出当前系统需要手动勾选的权限清单并引导我完成授权（麦克风权限；macOS 辅助功能权限及会议内录所需的屏幕录制权限；Linux 的 AT-SPI 辅助功能及 Wayland 下的全局快捷键与「授权自动上屏」键盘权限）。不要在未经我同意的情况下发送真实录音测试。
 
@@ -99,6 +100,8 @@ Windows 在「任务管理器 → 性能」查看硬件。Linux 需图形桌面�
 
 3. 明确说明剪贴板自动兜底功能：
    特别提醒我，三个平台默认均已开启「结束后复制全文到剪贴板」。每次语音听写结束后，完整的转写段落都会自动存入系统剪贴板；因此即使输入时焦点丢失、误切换到其他窗口，或者想把刚说的话再次粘贴到别处，随时直接粘贴（macOS 按 Command+V，Windows / Linux 按 Ctrl+V）就能找回完整段落，不怕内容丢失。如果因密码框或窗口切换未能自动上屏，也可以通过听写卡片或托盘「最近未插入的文字」直接复制。
+
+在 Windows 和 Linux 上，也请说明可以按需为客户端创建桌面快捷方式或设置开机自启。
 ```
 
 ---

@@ -80,6 +80,7 @@ Unless I explicitly specify a remote OpenAI-compatible HTTPS transcription endpo
 [4. Configure, Launch, and Verify]
 1. Query http://127.0.0.1:19527/health and http://127.0.0.1:19527/v1/models (or the remote `/v1/models`) to confirm the service is healthy and read the reported model ID.
 2. On Windows and Linux: write the ASR base URL and verified model ID into the default config file (`%APPDATA%\Voice2Text\config.json` on Windows, or `~/.config/Voice2Text/config.json` / `$XDG_CONFIG_HOME/Voice2Text/config.json` on Linux), run `--self-check` and `--list-devices` to verify audio processing and microphones, install missing Linux runtime packages such as libsndfile or CJK fonts (`fonts-noto-cjk`) if needed, and launch the desktop app.
+   For local recognition, also set `localAsrDir` in `config.json` to the absolute path of `services/local-asr` so that on subsequent launches the client silently starts the local service in the background if needed, without requiring a separate terminal.
 3. On macOS: launch `/Applications/Voice2Text.app`, confirm connectivity to http://127.0.0.1:19527 (macOS always requests model ID `Qwen3-ASR-1.7B`), and note the ready `LINGNAN_ASR_DIR` and `LINGNAN_ASR_PYTHON` paths if menu-bar start/stop is desired.
 4. Only if required permissions are not yet granted, present one consolidated permission checklist for this OS and guide me through granting them (Microphone; macOS Accessibility, plus Screen Recording if capturing system audio in meetings; Linux AT-SPI, plus Wayland GlobalShortcuts and keyboard access via "授权自动上屏"). Never send live microphone audio without my approval.
 
@@ -99,6 +100,8 @@ Once the desktop client and ASR service are installed and verified, briefly summ
 
 3. Highlight automatic clipboard backup:
    Explicitly tell me that "结束后复制全文到剪贴板" (Copy Full Text to Clipboard on Stop) is enabled by default on all three platforms. After every dictation session finishes, the complete transcript is automatically saved to the system clipboard, so even if focus is lost, the cursor moves to another window, or I want to reuse the paragraph elsewhere, I can press Command+V (macOS) or Ctrl+V (Windows / Linux) at any time to paste and recover the full text. If automatic insertion is blocked (for example, in a password field or after switching windows), I can also copy from the dictation card or the tray menu's recent uninserted text list.
+
+On Windows and Linux, also mention that I can optionally create a desktop shortcut for the client or set it to start automatically when I sign in.
 ```
 
 ---
