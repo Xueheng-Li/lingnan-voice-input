@@ -2,7 +2,7 @@
 
 [English README](README_EN.md)
 
-支持 **Apple M 系列芯片 Mac、Windows 11 与 Linux** 的本地离线语音输入法。把光标放进输入框，按下快捷键就能开始听写。三端都可以在本机运行 **Qwen3-ASR**，也可以连接兼容 OpenAI `/v1/audio/transcriptions` 的语音识别服务。
+支持 **Apple M 系列芯片 Mac、Windows 与 Linux** 的本地离线语音输入法。把光标放进输入框，按下快捷键就能开始听写。三端都可以在本机运行 **Qwen3-ASR**，也可以连接兼容 OpenAI `/v1/audio/transcriptions` 的语音识别服务。
 
 Mac 内置本地 **CoreML Silero VAD**，另有会议录音、AI 润色与会议纪要。[Windows 与 Linux 客户端](docs/windows-and-linux.md)提供桌面听写，未安装 Silero 时按音量切段，也可以配合本地 Silero ONNX 模型使用。
 
@@ -33,9 +33,9 @@ Mac 内置本地 **CoreML Silero VAD**，另有会议录音、AI 润色与会议
 
 | 自查项 | 本机独显识别 | 本机 CPU 识别 | 连接已有服务 |
 | --- | --- | --- | --- |
-| 系统与架构 | Windows 11 或 Linux，x64 / ARM64 | Windows 11 或 Linux，x64 / ARM64 | Windows 11 或 Linux，x64 / ARM64 |
-| 处理器与显卡 | 兼容 CUDA 或 ROCm 的显卡，建议 8 GB 显存 | 建议 4 核以上，无需独显 | 无需独显 |
-| 内存 | 建议 16 GB 以上 | 建议 8 GB 以上 | 建议 8 GB 以上 |
+| 系统与架构 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 | Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64 |
+| 处理器与显卡 | 兼容 CUDA 或 ROCm 的显卡，建议 6 GB 以上显存 | 建议 4 核以上，无需独显 | 无需独显 |
+| 内存 | 8 GB 以上 | 4 GB 以上（建议 8 GB） | 4 GB 以上 |
 | 可用空间 | 建议 15 GB 以上 | 建议 4 GB 以上 | 建议 500 MB 以上 |
 | 识别服务 | Python、PyTorch、Transformers、Qwen3-ASR 1.7B | Python、sherpa-onnx、Qwen3-ASR 0.6B INT8 | 兼容 OpenAI 的 HTTPS 转写服务 |
 | 安装包 | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` |
@@ -206,7 +206,7 @@ lingnan-voice-input/
 | 系统 | 安装方法 |
 | --- | --- |
 | Apple M 系列芯片 Mac | 用 `shasum -a 256 Voice2Text-macos-arm64.dmg` 核对摘要。打开磁盘镜像，把 Voice2Text 拖入「应用程序」 |
-| Windows 11 | 选择 x64 或 ARM64 的 `.exe`，保存到固定目录，双击运行 |
+| Windows | 选择 x64 或 ARM64 的 `.exe`，保存到固定目录，双击运行 |
 | Debian / Ubuntu | 在该文件夹中运行 `sudo apt install ./voice2text_*.deb` |
 | Fedora / RHEL | 在该文件夹中运行 `sudo dnf install ./voice2text-*.rpm` |
 
@@ -228,7 +228,7 @@ xattr -dr com.apple.quarantine /Applications/Voice2Text.app
 允许应用使用麦克风，把光标放在普通文本框里，试说一句「今天下午三点开会」。
 
 - **Mac**　在「系统设置 → 隐私与安全」中允许「辅助功能」。长按左 `Option` 约 0.35 秒开始说话，松开结束。会议录制系统声音还需屏幕录制权限。
-- **Windows 11**　按 `Ctrl+Shift+R` 开始，再按一次结束。右键单击通知区域的麦克风可打开设置。
+- **Windows**　按 `Ctrl+Shift+R` 开始，再按一次结束。右键单击通知区域的麦克风可打开设置。
 - **Linux**　从应用菜单启动 Voice2Text。X11 使用 `Ctrl+Shift+R`，Wayland 使用系统授权的快捷键。自动上屏需要辅助功能（AT-SPI），Wayland 还需单独授权键盘操作。
 
 Windows 与 Linux 默认在听写结束后复制全文。若出现听写卡片，请先核对输入框中已有的文字，再补齐缺少的部分。

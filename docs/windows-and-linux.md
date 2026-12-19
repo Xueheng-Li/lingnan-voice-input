@@ -4,17 +4,23 @@ Windows / Linux 客户端支持本机识别，也可以连接已有的语音识�
 
 ## 下载安装（推荐）
 
+**系统与架构**　Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64。
+
+- 本机独显识别：内存 8 GB 以上，建议 6 GB 以上显存。
+- 本机 CPU 识别：内存 4 GB 以上（建议 8 GB）。
+- 连接已有服务：内存 4 GB 以上。
+
 打开 [GitHub Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases)，根据下表选一个安装包，和同版本的 `SHA256SUMS.txt` 一起存入空文件夹。安装包只含听写客户端，识别服务可在本机单独运行，也可用已有的服务。
 
 | 系统 | Intel / AMD 64 位（x64） | ARM64 |
 | --- | --- | --- |
-| Windows 11 | `Voice2Text-windows-x86_64.exe` | `Voice2Text-windows-arm64.exe` |
+| Windows | `Voice2Text-windows-x86_64.exe` | `Voice2Text-windows-arm64.exe` |
 | Debian / Ubuntu | `_amd64.deb` | `_arm64.deb` |
 | Fedora / RHEL | `.x86_64.rpm` | `.aarch64.rpm` |
 
 Windows 在「设置 → 系统 → 系统信息」查看系统类型。Linux 用 `uname -m` 查看架构，`x86_64` 对应 x64，`aarch64` 对应 ARM64。RPM 在 Fedora 构建，较早的发行版可能缺少所需版本的系统库。
 
-### Windows 11
+### Windows
 
 在下载目录打开 PowerShell，核对文件名和 SHA-256。显示 `True` 后双击 `.exe` 即可运行，无需解压。
 

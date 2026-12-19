@@ -2,7 +2,7 @@
 
 [中文文档](README.md)
 
-Offline dictation for **Apple Silicon Macs, Windows 11 and Linux**. Place the cursor in a text field and speak. All three platforms can run **Qwen3-ASR** locally or connect to an OpenAI-compatible `/v1/audio/transcriptions` endpoint.
+Offline dictation for **Apple Silicon Macs, Windows and Linux**. Place the cursor in a text field and speak. All three platforms can run **Qwen3-ASR** locally or connect to an OpenAI-compatible `/v1/audio/transcriptions` endpoint.
 
 The Mac app includes on-device **CoreML Silero VAD**, meeting recording, optional AI editing and meeting summaries. The [Windows and Linux client](docs/windows-and-linux.md) supports desktop dictation with energy-based segmentation or an optional local Silero ONNX model.
 
@@ -33,9 +33,9 @@ Check your chip and memory in **About This Mac**. We recommend macOS 15 or later
 
 | Check | Local GPU | Local CPU | Existing service |
 | --- | --- | --- | --- |
-| OS and architecture | Windows 11 or Linux, x64 / ARM64 | Windows 11 or Linux, x64 / ARM64 | Windows 11 or Linux, x64 / ARM64 |
-| CPU and GPU | CUDA or ROCm GPU, 8 GB VRAM recommended | 4+ cores, no dedicated GPU required | No dedicated GPU required |
-| Memory | 16 GB+ | 8 GB+ | 8 GB+ |
+| OS and architecture | Windows 10 / 11, or Linux (kernel 5.15+), x64 / ARM64 | Windows 10 / 11, or Linux (kernel 5.15+), x64 / ARM64 | Windows 10 / 11, or Linux (kernel 5.15+), x64 / ARM64 |
+| CPU and GPU | CUDA or ROCm GPU, 6 GB+ VRAM recommended | 4+ cores, no dedicated GPU required | No dedicated GPU required |
+| Memory | 8 GB+ | 4 GB+ (8 GB recommended) | 4 GB+ |
 | Free space | 15 GB+ | 4 GB+ | 500 MB+ |
 | Service | Python, PyTorch, Transformers, Qwen3-ASR 1.7B | Python, sherpa-onnx, Qwen3-ASR 0.6B INT8 | OpenAI-compatible HTTPS transcription |
 | Package | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` | `.exe` / `.deb` / `.rpm` |
@@ -165,7 +165,7 @@ Download one matching package and `SHA256SUMS.txt` from the same [GitHub Release
 | System | Package and installation |
 | --- | --- |
 | Apple Silicon Mac | Check `shasum -a 256 Voice2Text-macos-arm64.dmg`. Open the image and drag Voice2Text to Applications. |
-| Windows 11 | Save the x86_64 or arm64 EXE to a permanent folder, check `Get-FileHash .\Voice2Text-windows-*.exe` in PowerShell, then double-click the file. |
+| Windows | Save the x86_64 or arm64 EXE to a permanent folder, check `Get-FileHash .\Voice2Text-windows-*.exe` in PowerShell, then double-click the file. |
 | Debian / Ubuntu | Download the amd64 or arm64 DEB. After verification run `sudo apt install ./voice2text_*.deb`. |
 | Fedora / RHEL | Download the x86_64 or aarch64 RPM. After verification run `sudo dnf install ./voice2text-*.rpm`. |
 
@@ -187,7 +187,7 @@ xattr -dr com.apple.quarantine /Applications/Voice2Text.app
 Allow microphone access and place the cursor in a text field.
 
 - **Mac** — Enable Accessibility in System Settings → Privacy & Security. Hold left `Option` for about 0.35 seconds to speak and release to finish. Capturing system audio for meetings also requires Screen Recording.
-- **Windows 11** — Press `Ctrl+Shift+R` to start and again to stop. Right-click the tray microphone to open settings.
+- **Windows** — Press `Ctrl+Shift+R` to start and again to stop. Right-click the tray microphone to open settings.
 - **Linux** — Open Voice2Text from the applications menu. Use `Ctrl+Shift+R` on X11 or your assigned shortcut on Wayland. Automatic insertion needs AT-SPI and, on Wayland, separate keyboard access.
 
 Windows and Linux copy the full text by default. If a dictation card appears, check the text field before pasting.

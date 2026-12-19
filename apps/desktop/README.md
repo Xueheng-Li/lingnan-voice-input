@@ -11,6 +11,12 @@
 
 ## 运行
 
+**系统与架构**　Windows 10 / 11，或 Linux（内核 5.15+），x64 / ARM64。
+
+- 本机独显识别：内存 8 GB 以上，建议 6 GB 以上显存。
+- 本机 CPU 识别：内存 4 GB 以上（建议 8 GB）。
+- 连接已有服务：内存 4 GB 以上。
+
 [从源码构建](../../docs/windows-and-linux.md#从源码构建)后，在 `apps/desktop/target/release/` 目录执行以下命令。Windows 下请使用 `.\lingnan-voice-desktop.exe`。使用发行包时，Windows 换成下载的文件名，Linux 直接运行 `lingnan-voice-desktop`。
 
 ```sh
