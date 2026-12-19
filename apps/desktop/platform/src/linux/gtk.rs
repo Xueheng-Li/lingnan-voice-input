@@ -352,13 +352,15 @@ Gtk.main()
 }
 
 #[test]
-#[ignore = "requires focused Kate or Firefox on nested KWin inside private Xvfb"]
+#[ignore = "requires focused Kate, GNOME Text Editor or Firefox on nested KWin inside private Xvfb"]
 fn isolated_editor_readback() -> Result<()> {
     assert_eq!(
         std::env::var("WAYLAND_DISPLAY").unwrap(),
         "voice2text-editor-test"
     );
-    assert!(std::env::var_os("DISPLAY").is_none());
+    let app = std::env::var("VOICE2TEXT_TEST_EDITOR")?;
+    let bridge = app == "gnome-bridge";
+    assert_eq!(std::env::var_os("DISPLAY").is_some(), bridge);
     // Only inject into the dedicated nested compositor, never the desktop.
     let (c, _) = x11rb::connect(Some(&std::env::var("VOICE2TEXT_TEST_XVFB")?))?;
     let xid = u32::from_str_radix(
@@ -379,30 +381,32 @@ fn isolated_editor_readback() -> Result<()> {
         }
         Ok(())
     };
-    let app = std::env::var("VOICE2TEXT_TEST_EDITOR")?;
     let mut clip = arboard::Clipboard::new()?;
     focus::start();
     std::thread::sleep(Duration::from_millis(1200));
     for i in 0..5 {
         let f = focus::portal_snapshot().unwrap();
         let strict = focus::snapshot().map(|_| ());
-        let text = format!("审校A{i}终");
+        let text = if i == 0 {
+            "岭南学院的同学正在用 Qwen3-ASR 和 Silero VAD 测试语音输入。".to_owned()
+        } else {
+            format!("审校A{i}终")
+        };
         clip.set_text("OLD")?;
         let tr = clipboard::Transfer::new(f.1);
-        let receipt = focus::arm(f.0, &text, tr.clone()).ok();
-        let can_confirm = receipt.is_some();
-        let r = clipboard::transaction(
-            &tr,
-            &text,
-            &|| focus::portal_snapshot() == Ok(f),
-            || receipt.is_some_and(|r| r.confirmed()),
-            |guard| {
-                assert!(guard());
-                tr.begin();
-                hotkey(b'v').unwrap();
-                Ok(())
-            },
-        );
+        let receipt = focus::arm(f.0, &text, tr.clone()).unwrap();
+        let valid = || focus::portal_snapshot() == Ok(f);
+        let send = |guard: &dyn Fn() -> bool| {
+            assert!(guard());
+            tr.begin();
+            hotkey(b'v').unwrap();
+            Ok(())
+        };
+        let r = if bridge {
+            clipboard::x_transaction(&tr, &text, &valid, || receipt.confirmed(), send, None)
+        } else {
+            clipboard::transaction(&tr, &text, &valid, || receipt.confirmed(), send)
+        };
         let stable = focus::portal_snapshot() == Ok(f);
         hotkey(b'a')?;
         std::thread::sleep(Duration::from_millis(80));
@@ -410,8 +414,9 @@ fn isolated_editor_readback() -> Result<()> {
         std::thread::sleep(Duration::from_millis(175));
         let exact = clip.get_text().is_ok_and(|s| s == text);
         eprintln!("REAL {app} {i} strict={strict:?} stable={stable} result={r:?} exact={exact}");
-        assert!(exact && stable && tr.target_read());
-        assert!((can_confirm && r.is_ok()) || r == Err(Reason::Unverified));
+        assert!(exact && stable);
+        assert_eq!(tr.target_read(), !bridge);
+        assert_eq!(r, Ok(()));
     }
     Ok(())
 }

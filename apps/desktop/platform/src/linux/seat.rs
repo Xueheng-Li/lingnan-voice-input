@@ -26,12 +26,9 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 pub(super) fn compositor() -> Result<u32> {
     let connection = Connection::connect_to_env()?;
-    Ok(
-        rustix::net::sockopt::socket_peercred(connection.backend().poll_fd())?
-            .pid
-            .as_raw_nonzero()
-            .get() as u32,
-    )
+    let peer = rustix::net::sockopt::socket_peercred(connection.backend().poll_fd())?;
+    ensure!(peer.uid == rustix::process::geteuid(), "合成器用户不匹配");
+    Ok(peer.pid.as_raw_nonzero().get() as u32)
 }
 
 #[derive(Default)]
@@ -147,6 +144,7 @@ fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> 
         && target_pipe(transfer.pid, &fd)
         && write_pipe(&fd, text.as_bytes(), &|| valid() && transfer.serving()).is_ok()
     {
+        transfer.record_pipe(|| drained(&fd, transfer));
         let handoff = transfer.monitor.get().and_then(|monitor| monitor.begin());
         transfer.complete(Reader::Target);
         drop(fd);
@@ -154,6 +152,41 @@ fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> 
             handoff.finish();
         }
     }
+}
+
+// A successful write can leave the entire draft queued. For a window-only
+// receipt, require the identified reader to consume it before we send EOF.
+fn drained(fd: &OwnedFd, transfer: &Transfer) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(85);
+    while transfer.serving() && Instant::now() < deadline {
+        match rustix::io::ioctl_fionread(fd) {
+            Ok(0) => return true,
+            Ok(_) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+#[test]
+fn window_receipt_needs_one_drained_pipe() -> Result<()> {
+    use std::io::Read;
+    for read in [false, true] {
+        let t = Transfer::new(std::process::id());
+        t.watch_pipe();
+        t.begin();
+        let (mut reader, writer) = std::io::pipe()?;
+        let fd: OwnedFd = writer.into();
+        write_pipe(&fd, b"NEW", &|| true)?;
+        if read {
+            reader.read_exact(&mut [0; 3])?;
+        }
+        t.record_pipe(|| drained(&fd, &t));
+        assert_eq!(t.single_drain(), read);
+        t.record_pipe(|| true);
+        assert!(!t.single_drain());
+    }
+    Ok(())
 }
 
 // A stalled reader must not pin the source thread indefinitely.

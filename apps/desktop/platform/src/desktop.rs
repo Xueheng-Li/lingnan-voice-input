@@ -647,7 +647,7 @@ pub(crate) fn check_send_input(
     requested: usize,
     dispatched: &mut bool,
 ) -> Result<(), Reason> {
-    *dispatched = sent != 0;
+    *dispatched |= sent != 0;
     if sent == 0 {
         // Focus can change after preflight. A zero return cannot rule out
         // UIPI, so this segment must stay out of the automatic clipboard.
@@ -688,6 +688,47 @@ fn zero_send_input_keeps_the_segment_private_without_claiming_a_prefix() {
     );
     assert!(dispatched);
     assert_eq!(check_send_input(2, 2, &mut dispatched), Ok(()));
+    assert!(dispatched);
+}
+
+// RichEdit's IME may finish processing punctuation after the following
+// letter. End a batch at that boundary and cap long runs by Unicode scalar,
+// so the caller can require a UIA prefix match before queuing more input.
+#[cfg(any(windows, test))]
+pub(crate) fn rich_edit_batches(text: &str) -> impl Iterator<Item = &str> {
+    let mut remaining = text;
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        let mut end = 0;
+        for ch in remaining.chars().take(8) {
+            end += ch.len_utf8();
+            if ch.is_ascii_punctuation() {
+                break;
+            }
+        }
+        let (batch, rest) = remaining.split_at(end);
+        remaining = rest;
+        Some(batch)
+    })
+}
+
+#[test]
+fn rich_edit_paces_punctuation_without_splitting_unicode_or_losing_dispatch() {
+    let text = "Qwen3-ASR 和 Silero VAD。😀".repeat(4);
+    let parts = rich_edit_batches(&text).collect::<Vec<_>>();
+    assert_eq!(parts[0], "Qwen3-");
+    assert!(parts[1].starts_with("ASR"));
+    assert!(parts.iter().all(|s| (1..=8).contains(&s.chars().count())));
+    assert_eq!(parts.concat(), text);
+    assert_eq!(rich_edit_batches("").next(), None);
+    let mut dispatched = false;
+    check_send_input(12, 12, &mut dispatched).unwrap();
+    assert_eq!(
+        check_send_input(0, 6, &mut dispatched),
+        Err(Reason::Unknown)
+    );
     assert!(dispatched);
 }
 

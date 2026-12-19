@@ -112,6 +112,7 @@ struct Inspected {
     raw: Target,
     target: Target,
     classic: bool,
+    rich_edit: bool,
     evidence: Evidence,
 }
 
@@ -129,7 +130,8 @@ fn inspect(probe: Probe) -> Result<Inspected, Reason> {
         if n <= 0 {
             return Err(Reason::Unknown);
         }
-        let classic = String::from_utf16_lossy(&class[..n as usize]).eq_ignore_ascii_case("edit");
+        let class = String::from_utf16_lossy(&class[..n as usize]);
+        let classic = class.eq_ignore_ascii_case("edit");
         let (target, evidence) = if classic {
             const EM_GETPASSWORDCHAR: u32 = 0x00d2;
             check_edit(GetWindowLongW(focus, GWL_STYLE), || {
@@ -149,6 +151,7 @@ fn inspect(probe: Probe) -> Result<Inspected, Reason> {
             raw,
             target,
             classic,
+            rich_edit: class.eq_ignore_ascii_case("RichEditD2DPT"),
             evidence,
         })
     }
@@ -251,8 +254,7 @@ fn edit_snapshot_rejects_unstable_preflight_and_distinguishes_prefixes() {
     .unwrap();
     assert_ne!(longer, [65, 66]);
 }
-// Keep the input sequence in a single SendInput call so another input
-// source cannot interleave key pairs or split a surrogate pair.
+// A batch is one SendInput call. Never split a key pair or surrogate pair.
 fn input_events(text: Option<&str>) -> Vec<INPUT> {
     let mut events = vec![];
     for code in text.unwrap_or("\r").encode_utf16() {
@@ -280,9 +282,11 @@ fn input_events(text: Option<&str>) -> Vec<INPUT> {
 
 #[test]
 fn unicode_events_keep_utf16_order_and_never_turn_text_into_shortcuts() {
-    let text = "岭南ABC012中文，😀".repeat(100);
+    let text = "岭南Qwen3-ASR012中文，😀".repeat(100);
     let units: Vec<_> = text.encode_utf16().collect();
-    let events = input_events(Some(&text));
+    let events: Vec<_> = crate::desktop::rich_edit_batches(&text)
+        .flat_map(|part| input_events(Some(part)))
+        .collect();
     assert_eq!(events.len(), 2 * units.len());
     for (pair, unit) in events.as_chunks::<2>().0.iter().zip(units) {
         for (event, up) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
@@ -333,26 +337,58 @@ fn send(
     } else {
         None
     };
-    let events = input_events(text);
-    check(bound, foreground())?;
-    // SAFETY: SendInput borrows this complete INPUT array for this call only.
-    unsafe {
-        if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
-            .iter()
-            .any(|v| GetAsyncKeyState(*v as i32) < 0)
-        {
+    let mut dispatch = |part| -> Result<(), Reason> {
+        let events = input_events(part);
+        check(bound, foreground())?;
+        // SAFETY: SendInput borrows this complete INPUT array for this call only.
+        unsafe {
+            if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|v| GetAsyncKeyState(*v as i32) < 0)
+            {
+                return Err(Reason::Unsupported);
+            }
+            if !valid() {
+                return Err(Reason::Unknown);
+            }
+            let n = SendInput(
+                events.len() as u32,
+                events.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+            crate::desktop::check_send_input(n, events.len(), dispatched)?;
+        }
+        Ok(())
+    };
+    if inspected.rich_edit
+        && let Some(text) = text
+    {
+        let Evidence::Anchor(start) = inspected.evidence else {
             return Err(Reason::Unsupported);
+        };
+        let mut end = 0;
+        for part in crate::desktop::rich_edit_batches(text) {
+            dispatch(Some(part))?;
+            end += part.len();
+            let prefix = std::sync::Arc::<str>::from(&text[..end]);
+            // Query immediately on the fast path. Retry only the observation,
+            // never the keystrokes. Validate the entire prefix at every step.
+            let mut attempts = 0;
+            confirm_modern(inspected, valid, || {
+                if attempts > 0 {
+                    std::thread::sleep(Duration::from_millis(if attempts < 4 { 8 } else { 45 }));
+                }
+                attempts += 1;
+                inspect(Probe::Match {
+                    generation: target.focus,
+                    start,
+                    text: prefix.clone(),
+                })
+            })?;
         }
-        if !valid() {
-            return Err(Reason::Unknown);
-        }
-        let n = SendInput(
-            events.len() as u32,
-            events.as_ptr(),
-            size_of::<INPUT>() as i32,
-        );
-        crate::desktop::check_send_input(n, events.len(), dispatched)?;
+        return check(bound, foreground());
     }
+    dispatch(text)?;
     if let Some((focus, expected)) = expected {
         // A busy Edit can take multiple message-pump turns. Retry only
         // the readback, within the caller's delivery deadline.
@@ -419,6 +455,7 @@ fn swallowed_truncated_and_retargeted_input_keeps_the_whole_card() {
         raw,
         target: Target { focus: 10, ..raw },
         classic: false,
+        rich_edit: false,
         evidence: Evidence::Anchor(7),
     };
     let swallowed = Inspected {

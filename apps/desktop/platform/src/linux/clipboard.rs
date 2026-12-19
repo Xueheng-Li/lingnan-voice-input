@@ -30,6 +30,8 @@ pub(super) enum Reader {
 struct Conversion {
     reader: std::sync::Mutex<Option<Reader>>,
     ready: std::sync::Condvar,
+    bridge_ready: AtomicBool,
+    pipe: std::sync::OnceLock<std::sync::Mutex<Option<bool>>>,
 }
 
 #[derive(Clone)]
@@ -69,6 +71,22 @@ impl Transfer {
     }
     pub fn target_read(&self) -> bool {
         *self.conversion.reader.lock().unwrap() == Some(Reader::Target)
+    }
+    pub fn watch_pipe(&self) {
+        self.conversion.pipe.get_or_init(Default::default);
+    }
+    pub fn record_pipe(&self, drained: impl FnOnce() -> bool) {
+        if let Some(receipt) = self.conversion.pipe.get() {
+            let mut state = receipt.lock().unwrap();
+            // Any second conversion makes the first a potential prefetch.
+            *state = Some(state.is_none() && drained());
+        }
+    }
+    pub fn single_drain(&self) -> bool {
+        self.conversion
+            .pipe
+            .get()
+            .is_some_and(|r| *r.lock().unwrap() == Some(true))
     }
     fn wait_for_reader(&self) -> Option<Reader> {
         let left = self.remaining();
@@ -127,16 +145,24 @@ fn delivery(
     portal: bool,
 ) -> Result<(), Reason> {
     result?;
-    // AT-SPI requires an unambiguous insertion during a direct handoff.
-    // No event interface is required for a bounded Wayland paste attempt.
-    let receipt = confirmed() && transfer.target_read();
+    let confirmed = confirmed();
+    let receipt = confirmed && transfer.target_read();
     if !portal {
         return receipt.then_some(()).ok_or(Reason::Partial);
     }
     let reader = transfer.wait_for_reader();
+    // A compositor conversion alone says nothing about the final reader.
+    // Only a live widget monitor can corroborate a bridge handoff.
+    let receipt = receipt
+        || (confirmed
+            && reader == Some(Reader::Bridge)
+            && transfer
+                .monitor
+                .get()
+                .is_some_and(focus::Monitor::bridge_confirmed));
     eprintln!("[Wayland] clipboard_reader={reader:?} receipt={receipt}");
     match reader {
-        Some(Reader::Target) if receipt => Ok(()),
+        Some(_) if receipt => Ok(()),
         Some(Reader::Target) => Err(Reason::Unverified),
         Some(Reader::Bridge) | None => Err(Reason::Partial),
     }
@@ -167,8 +193,20 @@ pub(super) fn transaction(
     {
         return wayland_transaction(seat, transfer, text, valid, confirmed, send);
     }
+    x_transaction(transfer, text, valid, confirmed, send, x_focus)
+}
+
+pub(super) fn x_transaction(
+    transfer: &Transfer,
+    text: &str,
+    valid: &(dyn Fn() -> bool + Sync),
+    confirmed: impl FnOnce() -> bool,
+    send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
+    x_focus: Option<Window>,
+) -> Result<(), Reason> {
+    let portal = wayland();
     // Without data-control only the actual compositor may bridge for a
-    // native Wayland target. Even then its read is never a target receipt.
+    // native Wayland target. Its read still requires an exact widget event.
     let bridge = if portal && x_focus.is_none() {
         Some(seat::compositor().map_err(|_| Reason::Unsupported)?)
     } else {
@@ -194,6 +232,19 @@ pub(super) fn transaction(
         let x_ref = &x;
         let worker = scope.spawn(move || x_ref.serve(Some(&offer)));
         let stop = StopServing(&done);
+        // X ownership changes before the compositor has advertised the new
+        // Wayland offer. Dispatching immediately can paste the old selection.
+        if bridge.is_some() {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            while !transfer.conversion.bridge_ready.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    return Err(Reason::Unsupported);
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            // Give the compositor a turn to publish the acknowledged formats.
+            thread::sleep(Duration::from_millis(25));
+        }
         let result = delivery(transfer, send(&current), confirmed, portal);
         drop(stop);
         let _ = worker.join();
@@ -553,9 +604,7 @@ impl Selection {
                         offer.text.as_bytes(),
                     )?
                     .check()?;
-                if reader == Reader::Target {
-                    handoff = offer.transfer.monitor.get().and_then(focus::Monitor::begin);
-                }
+                handoff = offer.transfer.monitor.get().and_then(focus::Monitor::begin);
                 offer.transfer.complete(reader);
             } else {
                 p = 0;
@@ -590,6 +639,17 @@ impl Selection {
             },
         )?;
         self.c.flush()?;
+        if r.target == a.TARGETS
+            && let Some(offer) = offer
+            && let Some(pid) = offer.bridge
+            && client_pid(&self.c, r.requestor) == Some(pid)
+        {
+            offer
+                .transfer
+                .conversion
+                .bridge_ready
+                .store(true, Ordering::Release);
+        }
         if let Some(handoff) = handoff {
             handoff.finish();
         }
