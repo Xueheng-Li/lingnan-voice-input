@@ -240,6 +240,82 @@ pub(super) fn x_transaction(
     result
 }
 
+// A missing socket and a compositor without data-control both allow
+// explicit recovery. Leave arboard (including X11 ownership) to the caller.
+pub(crate) fn copy_explicit(text: &str) -> bool {
+    matches!(write_wayland(text), Ok(true))
+        || (std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|names| names.split(':').any(|n| n.eq_ignore_ascii_case("KDE")))
+            && write_klipper(text).is_ok())
+}
+
+fn write_klipper(text: &str) -> Result<()> {
+    async fn send(text: &str) -> zbus::Result<()> {
+        zbus::Connection::session()
+            .await?
+            .call_method(
+                Some("org.kde.klipper"),
+                "/klipper",
+                Some("org.kde.klipper.klipper"),
+                "setClipboardContents",
+                &(text,),
+            )
+            .await?;
+        Ok(())
+    }
+
+    // Called from both the GUI and Tokio. Bound session bus latency and
+    // keep private text out of child-process arguments.
+    thread::scope(|scope| {
+        scope
+            .spawn(|| -> Result<()> {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?
+                    .block_on(async {
+                        tokio::time::timeout(Duration::from_millis(500), send(text)).await??;
+                        Ok(())
+                    })
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("Klipper 不可用"))?
+    })
+}
+
+#[test]
+fn missing_socket_reaches_arboard_only_for_explicit_copy() -> Result<()> {
+    // Never modify process-wide environment or the user's real clipboard.
+    if std::env::var_os("LINGNAN_COPY_TEST_CHILD").is_none() {
+        let dir = tempfile::tempdir()?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "linux::clipboard::missing_socket_reaches_arboard_only_for_explicit_copy",
+                "--nocapture",
+            ])
+            .env("LINGNAN_COPY_TEST_CHILD", "1")
+            .env("XDG_RUNTIME_DIR", dir.path())
+            .env("XDG_SESSION_TYPE", "wayland")
+            .env("WAYLAND_DISPLAY", "nonexistent-wayland-socket")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("DISPLAY")
+            .env("XDG_CURRENT_DESKTOP", "KDE")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null")
+            .output()?;
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        assert!(log.contains("wayland_socket_missing"));
+        assert!(!log.contains("private-draft"));
+        return Ok(());
+    }
+    let mut clipboard = crate::desktop::Clipboard::default();
+    let automatic = clipboard.write("private-draft").unwrap_err();
+    assert!(automatic.is::<wayland_client::ConnectError>());
+    let manual = clipboard.write_explicit("private-draft").unwrap_err();
+    assert!(manual.is::<arboard::Error>(), "{manual}");
+    Ok(())
+}
+
 pub(crate) fn write_wayland(text: &str) -> Result<bool> {
     let Some(seat) = seat::Seat::open()? else {
         return Ok(false);

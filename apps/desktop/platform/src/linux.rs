@@ -15,7 +15,7 @@ mod focus;
 mod gtk;
 mod portal;
 mod seat;
-pub(crate) use clipboard::write_wayland;
+pub(crate) use clipboard::{copy_explicit, write_wayland};
 pub mod remote;
 use lingnan_core::insertion::{Attempt, Target, check};
 
@@ -547,6 +547,22 @@ fn escape_under_caps_and_num_lock() -> Result<()> {
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line)?;
     let display = format!(":{}", line.trim().parse::<u16>()?);
+    let dir = tempfile::tempdir()?;
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "linux::explicit_copy_on_isolated_display",
+            "--ignored",
+        ])
+        .env("DISPLAY", &display)
+        .env("VOICE2TEXT_XVFB", &display)
+        .env("XDG_SESSION_TYPE", "wayland")
+        .env("XDG_RUNTIME_DIR", dir.path())
+        .env("WAYLAND_DISPLAY", "nonexistent-wayland-socket")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .status()?;
+    ensure!(status.success(), "Wayland 显式复制回退失败");
     let status = Command::new(std::env::current_exe()?)
         .args([
             "--exact",
@@ -645,6 +661,20 @@ fn native_session_wins_over_stale_environment() {
     assert!(!session_is_wayland(Some("x11"), true));
     assert!(session_is_wayland(None, true));
     assert!(!session_is_wayland(None, false));
+}
+
+#[test]
+#[ignore = "child process of escape_under_caps_and_num_lock"]
+fn explicit_copy_on_isolated_display() -> Result<()> {
+    let Ok(display) = std::env::var("VOICE2TEXT_XVFB") else {
+        return Ok(());
+    };
+    assert_eq!(display, std::env::var("DISPLAY")?);
+    assert!(wayland());
+    let mut clipboard = crate::desktop::Clipboard::default();
+    clipboard.write_explicit("手动复制")?;
+    assert_eq!(arboard::Clipboard::new()?.get_text()?, "手动复制");
+    Ok(())
 }
 
 #[test]

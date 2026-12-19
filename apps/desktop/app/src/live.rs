@@ -95,7 +95,7 @@ impl Ui {
                     if !self
                         .cards
                         .copy_card(index, start.elapsed().as_millis() as u64, |text| {
-                            self.clipboard.write(text).is_ok()
+                            self.clipboard.write_explicit(text).is_ok()
                         })
                     {
                         self.status
@@ -128,7 +128,7 @@ impl Ui {
         self.cards.reopen(0);
         let text = self.cards.combined();
         if !text.is_empty() {
-            if self.clipboard.write(&text).is_ok() {
+            if self.clipboard.write_explicit(&text).is_ok() {
                 self.cards.copied(0);
                 let label = if self.cards.batch.iter().any(|c| c.possible_prefix) {
                     "已复制听写全文，请核对已输入部分，避免重复粘贴"

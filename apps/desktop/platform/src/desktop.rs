@@ -519,11 +519,24 @@ fn stop_snapshot_and_cancel_survive_full_queue() {
 #[derive(Default)]
 pub struct Clipboard(Option<arboard::Clipboard>);
 impl Clipboard {
+    /// Only for user-initiated copies. Automatic delivery must fail closed.
+    pub fn write_explicit(&mut self, text: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if crate::linux::wayland() && crate::linux::copy_explicit(text) {
+            return Ok(());
+        }
+        self.write_arboard(text)
+    }
+
     pub fn write(&mut self, text: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         if crate::linux::wayland() && crate::linux::write_wayland(text)? {
             return Ok(());
         }
+        self.write_arboard(text)
+    }
+
+    fn write_arboard(&mut self, text: &str) -> Result<()> {
         if self.0.is_none() {
             self.0 = Some(arboard::Clipboard::new()?)
         }

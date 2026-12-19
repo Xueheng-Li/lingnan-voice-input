@@ -121,7 +121,7 @@ impl View {
     }
     fn copy(&mut self, index: Option<usize>, now: u64) {
         let ok = copy_selection(&self.cards, index, |text| {
-            self.clipboard.write(text).is_ok()
+            self.clipboard.write_explicit(text).is_ok()
         });
         if let Some(i) = index {
             self.row_feedback.insert(i, (ok, now + 1600));
@@ -213,7 +213,7 @@ impl View {
                                                     .color(Color32::WHITE),
                                             )
                                             .wrap()
-                                            .selectable(false),
+                                            .selectable(true),
                                         );
                                     });
                                     if n > 1 && ui.small_button(self.label(Some(i))).clicked() {
@@ -251,6 +251,66 @@ impl View {
         content.response.rect.height().ceil() as u32
     }
 }
+#[test]
+fn drag_and_copy_read_only_body() {
+    use egui::{Event, OutputCommand, PointerButton, Pos2, Rect, pos2};
+    let ctx = egui::Context::default();
+    let mut view = View::default();
+    let text = "selection test";
+    view.show(
+        Some(Card {
+            scope: Default::default(),
+            text: text.into(),
+            reason: Reason::Secure,
+            possible_prefix: false,
+        }),
+        0,
+    );
+    let mut frame = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 310.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                view.draw(ui, 0);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let first = frame(vec![]);
+    let body = first
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .unwrap();
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let start = pos2(body.left() + 1., body.center().y);
+    let end = body.right_center() + vec2(5., 0.);
+    frame(vec![Event::PointerMoved(start), button(start, true)]);
+    frame(vec![Event::PointerMoved(end)]);
+    frame(vec![button(end, false)]);
+    let copied = frame(vec![Event::Copy]);
+    assert!(
+        copied
+            .platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, OutputCommand::CopyText(s) if s == text))
+    );
+    assert_eq!(view.cards.combined(), text);
+}
+
 #[test]
 fn new_private_text_does_not_inherit_copy_feedback() {
     let item = Card {

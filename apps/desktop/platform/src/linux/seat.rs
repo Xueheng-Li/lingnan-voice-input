@@ -24,8 +24,23 @@ use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_source_v1 as wlr_source,
 };
 
+fn connect() -> Result<Connection> {
+    Ok(Connection::connect_to_env().inspect_err(|_| {
+        if std::env::var_os("WAYLAND_SOCKET").is_none()
+            && let Some(display) = std::env::var_os("WAYLAND_DISPLAY")
+            && let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && std::path::Path::new(&dir)
+                .join(display)
+                .metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!("[Wayland] wayland_socket_missing");
+        }
+    })?)
+}
+
 pub(super) fn compositor() -> Result<u32> {
-    let connection = Connection::connect_to_env()?;
+    let connection = connect()?;
     let peer = rustix::net::sockopt::socket_peercred(connection.backend().poll_fd())?;
     ensure!(peer.uid == rustix::process::geteuid(), "合成器用户不匹配");
     Ok(peer.pid.as_raw_nonzero().get() as u32)
@@ -277,7 +292,7 @@ fn single(ids: &[u32]) -> Result<u32> {
 }
 impl Seat {
     pub fn open() -> Result<Option<Self>> {
-        let conn = Connection::connect_to_env()?;
+        let conn = connect()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let handle = queue.handle();
         let ids = globals.contents().with_list(|list| {
