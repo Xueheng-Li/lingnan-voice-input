@@ -63,6 +63,9 @@ impl State {
         state.refresh(c);
         state
     }
+    pub fn endpoint_overridden(&self) -> bool {
+        self.override_endpoint.is_some()
+    }
     pub fn refresh(&mut self, c: &Config) {
         self.endpoint = self
             .override_endpoint
@@ -159,7 +162,7 @@ impl State {
                 vec![
                     Info(format!("当前：{key_hint}")),
                     Separator,
-                    action("ASR 服务地址设置…", Settings(false), self.gui && !active),
+                    action("更改听写热键…", Event::HotkeySettings, self.gui && !active),
                 ],
             ),
             Separator,
@@ -181,9 +184,7 @@ impl State {
         let fallback = silero && self.fell_back;
         // The parent rows report actual behavior. Checks are saved preferences
         // for the next session, including the requested Silero retry.
-        let method = if fallback {
-            "能量法（Silero 回退）"
-        } else if silero {
+        let method = if silero && !fallback {
             "Silero VAD"
         } else {
             "能量法"
@@ -197,7 +198,7 @@ impl State {
         let mut engines = vec![];
         if fallback {
             engines.extend([
-                Info("Silero VAD 不可用，已改用能量法切段；下次录音会重新尝试。".into()),
+                Info("未加载 Silero，本次按音量切段。下次录音会重新尝试。".into()),
                 Separator,
                 Info("首选切段方式".into()),
             ]);
@@ -355,6 +356,10 @@ mod tests {
             r,
             ("编辑 ASR 热词库…", Some(true), true, Event::Settings(true))
         )));
+        assert!(
+            a.iter()
+                .any(|r| matches!(r, ("更改听写热键…", None, true, Event::HotkeySettings)))
+        );
         assert!(!a.iter().any(|r| matches!(r.3, Event::Review)));
         assert_eq!(
             a.iter()
@@ -384,10 +389,10 @@ mod tests {
         s.recent = 1;
         let rows = s.menu("待命", None, false, false);
         let a = actions(&rows);
-        assert!(
-            a.iter()
-                .all(|r| !matches!(r.3, Event::Settings(_) | Event::Review) || !r.2)
-        );
+        assert!(a.iter().all(|r| !matches!(
+            r.3,
+            Event::Settings(_) | Event::HotkeySettings | Event::Review
+        ) || !r.2));
         assert!(
             a.iter()
                 .any(|r| matches!(r, ("复制最近未插入的文字（1）", None, true, Event::Copy)))
@@ -422,10 +427,7 @@ mod tests {
         };
         let pipeline = lingnan_core::vad::Pipeline::new(config.snapshot(false, false), None);
         state.fell_back = pipeline.fell_back();
-        assert_eq!(
-            summary(&state),
-            ["切段方式：能量法（Silero 回退）", "静音时长：1.8 秒"]
-        );
+        assert_eq!(summary(&state), ["切段方式：能量法", "静音时长：1.8 秒"]);
         Change::Silence(1200).apply(&mut config);
         state.refresh(&config);
         assert_eq!(summary(&state)[1], "静音时长：1.8 秒");
@@ -474,10 +476,14 @@ mod tests {
         ] {
             s.icon = face;
             let menu = s.menu("听写中…", Some("Ctrl+Shift+K"), true, false);
-            assert!(menu.iter().any(|r|matches!(r,Row::Sub(label,_) if label=="切段方式：能量法（Silero 回退）（当前会话不可切换）")));
+            assert!(menu.iter().any(
+                |r| matches!(r,Row::Sub(label,_) if label=="切段方式：能量法（当前会话不可切换）")
+            ));
             for (_, _, enabled, event) in actions(&menu) {
                 match event {
-                    Event::Settings(_) | Event::Configure(_) => assert!(!enabled),
+                    Event::Settings(_) | Event::HotkeySettings | Event::Configure(_) => {
+                        assert!(!enabled)
+                    }
                     Event::Cancel => assert!(enabled),
                     Event::Toggle => assert_eq!(enabled, face != Icon::Processing),
                     _ => (),

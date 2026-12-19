@@ -19,7 +19,7 @@ fn row_warning(item: &Card) -> Option<&'static str> {
         (true, Reason::Secure | Reason::Unknown | Reason::Elevated) => {
             Some("仅手动复制 · 可能已输入部分文字，请核对")
         }
-        (true, Reason::Unverified) => Some("目标已读取，尚未确认插入"),
+        (true, Reason::Unverified) => Some("应用已读取，可能已输入部分文字，请核对"),
         (true, _) => Some("可能已输入部分文字，请核对"),
         (false, Reason::Incomplete) => Some("残稿，请核对"),
         _ => None,
@@ -35,19 +35,23 @@ fn header(batch: &[Card]) -> (String, String) {
         );
     }
     let item = batch.last().unwrap();
+    if item.possible_prefix {
+        let reason = match item.reason {
+            Reason::Secure => "涉及安全输入，仅可手动复制",
+            Reason::Incomplete => "转写不完整，请核对残稿",
+            Reason::Elevated | Reason::Unknown => "安全状态不明，仅可手动复制",
+            Reason::Unverified => "应用已读取文字，插入结果待核对",
+            _ => "听写结果待核对",
+        };
+        return (reason.into(), "可能已有部分文字，请先核对再补齐".into());
+    }
     let (title, detail) = match item.reason {
-        Reason::Secure => (
-            "安全输入已开启，没有粘贴",
-            "密码框或终端「安全键盘输入」会开启它；可复制后粘贴",
-        ),
+        Reason::Secure => ("当前输入框不适合自动输入", "请确认输入位置后再手动复制"),
         Reason::Changed => (
             "这段没有粘贴到当前窗口",
             "输入位置已改变，为免粘错位置，没有自动粘贴",
         ),
-        Reason::Elevated => (
-            "目标权限较高，没有粘贴",
-            "当前窗口以管理员身份运行；可复制后粘贴",
-        ),
+        Reason::Elevated => ("目标权限较高，没有粘贴", "请确认当前窗口后再手动复制"),
         #[cfg(target_os = "linux")]
         Reason::Unsupported => (
             "听写全文，未自动粘贴",
@@ -55,11 +59,6 @@ fn header(batch: &[Card]) -> (String, String) {
         ),
         Reason::Incomplete => ("转写不完整，没有粘贴", "以下为残稿，请先核对内容"),
         _ => ("这段没有插入", item.message()),
-    };
-    let detail = if item.possible_prefix {
-        Reason::Partial.message()
-    } else {
-        detail
     };
     if n > 1 {
         (format!("{n} 段没有插入"), format!("最近一段：{detail}"))
@@ -169,26 +168,8 @@ impl View {
         let Some(item) = self.cards.batch.last() else {
             return 160;
         };
-        let (title, detail) = if n > 1 {
-            header(&self.cards.batch)
-        } else if item.possible_prefix
-            && (cfg!(target_os = "linux")
-                || matches!(item.scope, lingnan_core::insertion::CardScope::Session(_)))
-        {
-            let reason = match item.reason {
-                Reason::Secure => "涉及安全输入，仅可手动复制",
-                Reason::Incomplete => "转写不完整，请核对残稿",
-                Reason::Elevated | Reason::Unknown => "安全状态不明，仅可手动复制",
-                Reason::Unverified => "目标已读取，尚未确认插入",
-                _ if self.auto_copied => "已复制全文",
-                _ => "听写全文",
-            };
-            (reason.into(), "请核对已插入的部分，避免重复粘贴".into())
-        } else if self.auto_copied {
-            (
-                "听写全文".into(),
-                "已复制，可直接 Ctrl+V，终端通常用 Ctrl+Shift+V".into(),
-            )
+        let (title, detail) = if n == 1 && self.auto_copied && !item.possible_prefix {
+            ("听写全文".into(), "已复制，请确认输入位置后再粘贴".into())
         } else {
             header(&self.cards.batch)
         };
@@ -280,7 +261,7 @@ fn new_private_text_does_not_inherit_copy_feedback() {
     };
     assert_eq!(
         header(std::slice::from_ref(&item)).0,
-        "安全输入已开启，没有粘贴"
+        "当前输入框不适合自动输入"
     );
     let mut view = View::default();
     view.show(Some(item.clone()), 0);
@@ -349,5 +330,26 @@ fn batch_warning_survives_reordering_reopen_and_copy() {
                     "前缀和全文残稿普通"
                 }));
         }
+    }
+}
+
+#[test]
+fn single_segment_warns_about_possible_insertion() {
+    for reason in [
+        Reason::Secure,
+        Reason::Unknown,
+        Reason::Elevated,
+        Reason::Incomplete,
+        Reason::Unverified,
+        Reason::Partial,
+    ] {
+        let (title, detail) = header(&[Card {
+            scope: lingnan_core::insertion::CardScope::Segment(1),
+            text: "甲".into(),
+            reason,
+            possible_prefix: true,
+        }]);
+        assert!(!title.contains("没有"));
+        assert!(detail.contains("可能已有部分文字") && detail.contains("核对"));
     }
 }

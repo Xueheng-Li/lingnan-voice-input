@@ -121,6 +121,7 @@ pub enum Message {
     Card(Card, bool),
     Review,
     Settings(bool),
+    HotkeySettings,
     Reload,
     Demo,
     Exit,
@@ -290,19 +291,25 @@ impl App {
                     panel.window.request_redraw();
                 }
             }
-            Message::Settings(words) => {
+            Message::Settings(_) | Message::HotkeySettings => {
+                let words = matches!(m, Message::Settings(true));
+                let hotkey = matches!(m, Message::HotkeySettings);
                 if let Some((panel, edit)) = self
                     .editors
                     .iter_mut()
                     .find(|(_, edit)| edit.words == words)
                 {
                     edit.reload_if_clean()?;
+                    if hotkey {
+                        edit.focus_hotkey = true;
+                    }
                     panel.window.set_minimized(false);
                     panel.window.focus_window();
                     panel.window.request_redraw();
                 } else {
                     let mut edit = settings::Editor::open(self.path.clone(), words)?;
                     edit.tray = self.tray.clone();
+                    edit.focus_hotkey = hotkey;
                     let size = if words { (500, 460) } else { (520, 500) };
                     let panel = Panel::new(el, edit.title(), size, None)?;
                     self.editors.push((panel, edit));
@@ -317,7 +324,7 @@ impl App {
         if !self.view.cards.batch.is_empty() && self.card.is_none() {
             self.card = Some(Panel::new(
                 el,
-                "Voice2Text · 没有插入的听写文字",
+                "Voice2Text · 听写卡片",
                 (340, 210),
                 Some(true),
             )?);
@@ -336,7 +343,7 @@ impl App {
                 (
                     1 + t / 1000,
                     Face::Recording {
-                        label: format!("0:0{} 原文", t / 1000),
+                        label: format!("0:0{} 标准", t / 1000),
                         busy: t > 3000,
                         warning: false,
                     },
@@ -346,7 +353,7 @@ impl App {
             6000..8000 => (7, Face::Terminal(Tone::Done, "已插入 12 字".into())),
             8000..10500 => (
                 8,
-                Face::Terminal(Tone::Partial, "已插入 0 字 · 1 段见右下角".into()),
+                Face::Terminal(Tone::Partial, "已插入 0 字 · 1 段请查看听写卡片".into()),
             ),
             10500..11700 => (9, Face::Terminal(Tone::Cancel, "已取消".into())),
             11700..13200 => (10, Face::Terminal(Tone::Empty, "没识别到内容".into())),
@@ -495,7 +502,10 @@ impl App {
 impl ApplicationHandler<Message> for App {
     fn resumed(&mut self, _: &ActiveEventLoop) {}
     fn user_event(&mut self, el: &ActiveEventLoop, m: Message) {
-        let settings = matches!(m, Message::Settings(_) | Message::Reload);
+        let settings = matches!(
+            m,
+            Message::Settings(_) | Message::HotkeySettings | Message::Reload
+        );
         let result = self.message(el, m);
         // Invalid edits on disk should not disable live overlays.
         if settings && !self.standalone {
@@ -566,7 +576,7 @@ fn render_all_surfaces_without_a_display() {
     let mut state = capsule::Capsule::default();
     state.set(
         Face::Recording {
-            label: "1:25 原文".into(),
+            label: "1:25 标准 备用".into(),
             busy: true,
             warning: false,
         },

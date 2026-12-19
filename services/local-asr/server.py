@@ -706,9 +706,9 @@ async def transcribe(
     Accept multipart audio file, return transcribed text.
     Response format compatible with vLLM/OpenAI: {"text": "..."}
 
-    Optional `context` (or `prompt`) form field: hotword / domain text injected
-    as the Qwen3-ASR *system prompt* to bias recognition toward proper nouns.
-    Backward compatible: when both are absent, behaves exactly as before.
+    Hotwords are optional. Prefer the context field, falling back to prompt.
+    MLX and Transformers use a prompt, sherpa-onnx extracts hotwords, and
+    faster-whisper uses the text as its initial prompt.
 
     Extra response fields (additive): `stopped` (eos / max_tokens / repetition / deadline /
     cancelled), `generation_tokens`, `max_tokens`.
@@ -1019,8 +1019,15 @@ async def delete_job(job_id: str):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=("auto", "mlx", "transformers", "sherpa", "cpu"))
+    parser = argparse.ArgumentParser(
+        description="启动本地语音识别服务，监听 127.0.0.1:19527。"
+    )
+    parser.add_argument(
+        "--backend", choices=("auto", "mlx", "transformers", "sherpa", "cpu"),
+        help="选择推理后端。未指定时读取 ASR_BACKEND，默认为 auto。"
+             "mlx 用于 Apple Silicon，transformers 用于兼容 GPU，"
+             "sherpa 和 cpu 分别在 CPU 上运行 Qwen3-ASR 和 faster-whisper。",
+    )
     args = parser.parse_args()
     if args.backend:
         os.environ["ASR_BACKEND"] = args.backend

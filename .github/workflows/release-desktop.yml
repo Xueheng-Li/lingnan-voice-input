@@ -1,4 +1,4 @@
-name: Desktop releases
+name: Voice2Text for Windows & Linux
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: Publish to the selected existing v* tag (branches only build artifacts)
+        description: Publish packages for the selected lowercase v* tag (branches only build artifacts)
         type: boolean
         default: false
 
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   build:
-    name: Build / ${{ matrix.archive }}
+    name: Build / ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     strategy:
@@ -23,15 +23,19 @@ jobs:
       matrix:
         include:
           - runner: windows-latest
+            label: Windows x64
             host: x86_64-pc-windows-msvc
             archive: Voice2Text-windows-x86_64.zip
           - runner: windows-11-arm
+            label: Windows ARM64
             host: aarch64-pc-windows-msvc
             archive: Voice2Text-windows-arm64.zip
           - runner: ubuntu-22.04
+            label: Linux x64
             host: x86_64-unknown-linux-gnu
             archive: Voice2Text-linux-x86_64.tar.gz
           - runner: ubuntu-24.04-arm
+            label: Linux ARM64
             host: aarch64-unknown-linux-gnu
             archive: Voice2Text-linux-arm64.tar.gz
     env:
@@ -58,13 +62,20 @@ jobs:
           rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
           cargo build --workspace --release --locked
 
+      - name: Include setup instructions for this revision
+        shell: bash
+        run: |
+          cp apps/desktop/README.txt README.txt
+          printf '\n%s/%s/blob/%s/docs/windows-and-linux.md\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> README.txt
+
       - name: Package and check Windows GUI executable
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           Copy-Item apps/desktop/target/release/lingnan-voice-desktop.exe Voice2Text.exe
-          Compress-Archive -Path Voice2Text.exe, LICENSE, README.md -DestinationPath $env:ARCHIVE
+          Compress-Archive -Path Voice2Text.exe, LICENSE, README.txt -DestinationPath $env:ARCHIVE
           Expand-Archive -Path $env:ARCHIVE -DestinationPath check
+          if (!(Test-Path check/README.txt -PathType Leaf)) { throw 'Missing README.txt' }
           $exe = Resolve-Path check/Voice2Text.exe
           Add-Type -AssemblyName System.Reflection.Metadata
           $pe = [System.Reflection.PortableExecutable.PEReader]::new([IO.File]::OpenRead($exe))
@@ -81,9 +92,10 @@ jobs:
       - name: Package and check Linux executable and desktop entry
         if: runner.os == 'Linux'
         run: |
-          tar -czf "$ARCHIVE" LICENSE -C apps/desktop lingnan-voice-input.desktop -C target/release lingnan-voice-desktop
+          tar -czf "$ARCHIVE" LICENSE README.txt -C apps/desktop lingnan-voice-input.desktop -C target/release lingnan-voice-desktop
           mkdir check
           tar -xzf "$ARCHIVE" -C check
+          cmp README.txt check/README.txt
           desktop-file-validate check/lingnan-voice-input.desktop
           ./check/lingnan-voice-desktop --help
 
@@ -95,6 +107,7 @@ jobs:
           compression-level: 0
 
   verify:
+    name: Verify packages and checksums
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -117,12 +130,23 @@ jobs:
           compression-level: 0
 
   publish:
+    name: Publish release assets
     needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release))
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref_type == 'tag'
+    concurrency:
+      group: voice2text-release-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Require a lowercase v tag without slashes
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_NAME" != v?* || "$GITHUB_REF_NAME" == */* ]]; then
+            echo "Expected a lowercase v followed by a version, without slashes." >&2
+            exit 1
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: desktop-release
@@ -133,8 +157,20 @@ jobs:
         run: |
           sha256sum --check SHA256SUMS.txt
           assets=(Voice2Text-windows-{x86_64,arm64}.zip Voice2Text-linux-{x86_64,arm64}.tar.gz SHA256SUMS.txt)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${assets[@]}" --clobber
+          if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            for asset in "${assets[@]}"; do
+              if printf '%s\n' "$existing" | grep -Fxi "$asset" >/dev/null; then
+                echo "Release already contains $asset. No assets uploaded." >&2
+                exit 1
+              fi
+            done
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${assets[@]}"
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${assets[@]}" --verify-tag --generate-notes
           fi
+
+          patterns=()
+          for asset in "${assets[@]}"; do patterns+=(--pattern "$asset"); done
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir published "${patterns[@]}"
+          cmp SHA256SUMS.txt published/SHA256SUMS.txt
+          (cd published && sha256sum --check SHA256SUMS.txt)

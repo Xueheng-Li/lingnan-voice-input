@@ -4,8 +4,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-const ESSENTIAL: &str =
-    "中文岭南听写录音识别转写服务地址设置安全输入已开启没有粘贴复制关闭保存热词库";
+const ESSENTIAL: &str = "中文岭南听写录音识别转写服务地址设置安全输入已开启没有粘贴复制关闭保存热词库当前框不适合自动请确认位置后再手动听写卡片可能已有部分文字先核对补齐结果待模型名令牌恢复默认授权辅助功能备用更改键自动上屏使用发送随麦克风地址取消保存下次生效剪贴板仅手检查权限待命查看位置完成密码框窗口较高应用读取未能确认结果请核对残稿避免重复粘贴";
 pub const HELP: &str = "Install Noto Sans CJK SC or Microsoft YaHei, then restart Voice2Text.";
 
 fn covers(data: &[u8], index: u32) -> bool {

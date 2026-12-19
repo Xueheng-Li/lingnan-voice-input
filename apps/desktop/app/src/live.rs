@@ -231,11 +231,11 @@ async fn recover_local() {
 }
 fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> String {
     if t.uncertain() {
-        return "可能已输入部分文字，请核对前缀和卡片全文，未发送".into();
+        return "可能已输入部分文字，请核对输入框和卡片，未自动按回车".into();
     }
     if failed {
         return format!(
-            "转写不完整 · 已插入 {} 字 · 有缺段或残稿，未发送",
+            "转写不完整 · 已插入 {} 字 · 有缺段或残稿，未自动按回车",
             t.inserted
         );
     }
@@ -248,7 +248,7 @@ fn finish_status(t: &Transcript, failed: bool, sent: bool, copied: bool) -> Stri
         format!(
             "已插入 {} 字{}",
             t.inserted,
-            if sent { "并发送" } else { "" }
+            if sent { "并按回车" } else { "" }
         )
     } else {
         "没识别到内容".to_owned()
@@ -270,7 +270,7 @@ fn terminal_face(t: &Transcript, failed: bool, copied: bool, status: &str) -> Fa
         (
             Tone::Partial,
             format!(
-                "已插入 {} 字 · {} 段见右下角{suffix}",
+                "已插入 {} 字 · {} 段请查看听写卡片{suffix}",
                 t.inserted, t.withheld
             ),
         )
@@ -556,7 +556,7 @@ async fn run_inner(
     );
     ensure!(
         ui.stdout || fence.capabilities().ready(),
-        "没有卡片交付入口，无法开始听写"
+        "无法显示听写结果，请启用托盘或交互终端"
     );
     let mut session = Session::new(id, fallback.is_some());
     let mut settings = cfg.snapshot(triple, false);
@@ -564,7 +564,7 @@ async fn run_inner(
         settings.send = false;
     }
     if settings.degraded || cfg.auto_polish && settings.mode == Mode::Standard {
-        eprintln!("AI 润色不可用，本次改用原文转写\r")
+        eprintln!("此客户端不支持 AI 润色，本次使用标准听写\r")
     }
     ui.show(Message::State(Face::Warming(fence.capabilities().escape)));
     ui.tray.send_modify(|s| s.mode = settings.mode);
@@ -711,7 +711,7 @@ async fn run_inner(
                     } else {
                         let s = ms / 1000;
                         let mode = match settings.mode {
-                            Mode::Standard => "原文",
+                            Mode::Standard => "标准",
                             Mode::Realtime => "实时",
                             Mode::Hybrid => "混合",
                         };
@@ -722,7 +722,7 @@ async fn run_inner(
                         };
                         format!(
                             "{duration} {mode}{}",
-                            if session.fallback { " 公网" } else { "" }
+                            if session.fallback { " 备用" } else { "" }
                         )
                     };
                     let status = if fence.locked(id) {
@@ -743,7 +743,7 @@ async fn run_inner(
                             } else if !pending.is_empty() {
                                 "听写中…（正在识别）".into()
                             } else if settings.send {
-                                "听写中…（结束后发送）".into()
+                                "听写中…（结束后自动按回车）".into()
                             } else {
                                 "听写中…".into()
                             },
@@ -931,7 +931,7 @@ async fn run_inner(
                 let status = format!("{} · 可手动核对全文", card.message());
                 eprintln!("\r【{status}】\r");
                 ui.status.send_replace(status);
-                ui.show(Message::Slot("这段未插入，见右下角".into(), false));
+                ui.show(Message::Slot("请查看听写卡片".into(), false));
                 ui.add_card(card, false)
             } else {
                 use unicode_segmentation::UnicodeSegmentation;
@@ -1285,7 +1285,7 @@ mod tests {
                 start_ms + delay_ms
             );
             let expected = if sent {
-                "已插入 5 字并发送"
+                "已插入 5 字并按回车"
             } else {
                 "已插入 5 字"
             };
@@ -1320,7 +1320,10 @@ mod tests {
             let suffix = if copied { " · 全文已复制" } else { "" };
             assert_eq!(
                 result.face,
-                Face::Terminal(Tone::Partial, format!("已插入 2 字 · 1 段见右下角{suffix}"))
+                Face::Terminal(
+                    Tone::Partial,
+                    format!("已插入 2 字 · 1 段请查看听写卡片{suffix}")
+                )
             );
         }
     }
@@ -1645,7 +1648,7 @@ mod tests {
                 |_| panic!("copy"),
             )
             .unwrap();
-            assert!(status.contains("未发送"));
+            assert!(status.contains("未自动按回车"));
         }
     }
     #[tokio::test]

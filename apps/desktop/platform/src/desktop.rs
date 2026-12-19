@@ -46,6 +46,7 @@ pub enum Event {
     Copy,
     Review,
     Settings(bool),
+    HotkeySettings,
     Configure(crate::tray::Change),
     Previous,
     Next,
@@ -97,7 +98,7 @@ impl Drop for Lease {
             return;
         }
         if s.active && !s.cancelled {
-            s.fault = Some("卡片交付入口已关闭，录音已停止");
+            s.fault = Some("无法查看听写结果，录音已停止");
             s.cancelled = true;
             f.1.notify_waiters();
         }

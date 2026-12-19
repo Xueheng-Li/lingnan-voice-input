@@ -1,6 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Voice2Text
+Comment=Voice dictation
+Comment[zh_CN]=语音听写
 Exec=lingnan-voice-desktop
 Terminal=false
 Categories=AudioVideo;Audio;

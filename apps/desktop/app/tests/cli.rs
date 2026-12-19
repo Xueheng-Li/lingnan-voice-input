@@ -7,6 +7,26 @@ fn client() -> Command {
     Command::new(env!("CARGO_BIN_EXE_lingnan-voice-desktop"))
 }
 #[test]
+fn help_describes_options_for_this_platform() {
+    let out = client().arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = String::from_utf8(out.stdout).unwrap();
+    for (flag, description) in [
+        ("--config", "JSON 配置文件"),
+        ("--self-check", "离线检查"),
+        ("--list-devices", "输入设备"),
+        ("--endpoint", "主服务地址"),
+    ] {
+        assert!(
+            help.lines()
+                .any(|l| l.trim_start().starts_with(flag) && l.contains(description)),
+            "{help}"
+        );
+    }
+    assert_eq!(help.contains("--terminal"), cfg!(windows));
+}
+
+#[test]
 fn offline_checks() {
     for flag in ["--self-check", "--dry-run"] {
         let out = client()
@@ -109,7 +129,7 @@ fn exits_without_controls() {
         }
         let out = bounded(&mut cmd);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("没有可用控制入口"))
+        assert!(String::from_utf8_lossy(&out.stderr).contains("无法控制听写或查看结果"))
     }
 }
 #[cfg(target_os = "linux")]
@@ -133,7 +153,7 @@ fn invalid_runtime_cannot_deadlock() {
         let out = bounded(client().arg("--self-check").env("ORT_DYLIB_PATH", &lib));
         assert!(out.status.success());
         assert_eq!(
-            String::from_utf8_lossy(&out.stderr).contains("本次已回退能量法"),
+            String::from_utf8_lossy(&out.stderr).contains("未加载 Silero，本次按音量切段"),
             lib != good
         )
     }

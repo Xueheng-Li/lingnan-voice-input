@@ -22,11 +22,11 @@ pub enum Notice {
 impl Notice {
     pub fn display(self) -> (&'static str, u64) {
         match self {
-            Self::BackupStall => ("备用线路转写停滞，正在检查重试队列", 6000),
-            Self::LocalStall => ("转写连不上，未授权备用线路，正在检查重试队列", 6000),
+            Self::BackupStall => ("备用服务暂时无响应，请检查连接", 6000),
+            Self::LocalStall => ("主服务暂时无响应，未启用备用服务", 6000),
             Self::Silent => ("没有检测到语音，请检查输入设备", 4000),
-            Self::Stall => ("转写连不上，正在切换线路… 录音没丢，正在自动重试", 6000),
-            Self::Failover => ("已临时切到公网转写 本地转写恢复后会自动切回", 4000),
+            Self::Stall => ("主服务暂时无响应，正在尝试备用服务", 6000),
+            Self::Failover => ("已切换到备用服务，主服务恢复后自动切回", 4000),
         }
     }
 }

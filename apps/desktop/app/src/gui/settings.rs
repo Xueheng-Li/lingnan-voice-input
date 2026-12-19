@@ -66,6 +66,7 @@ pub struct Editor {
     saved_token: String,
     token_unavailable: bool,
     focus_url: bool,
+    pub focus_hotkey: bool,
     custom: bool,
 }
 impl Editor {
@@ -89,6 +90,7 @@ impl Editor {
             saved_token,
             token_unavailable,
             focus_url: !words,
+            focus_hotkey: false,
             custom: false,
             tray: None,
             path,
@@ -172,20 +174,12 @@ impl Editor {
             self.config.asr_credential == original.asr_credential,
             "访问令牌已更改，请重新打开"
         );
-        let defaults = Config::default();
-        for (url, fallback) in [
-            (&mut self.config.asr_base_url, defaults.asr_base_url),
-            (
-                &mut self.config.diarization_base_url,
-                defaults.diarization_base_url,
-            ),
-        ] {
-            *url = url.trim().trim_end_matches('/').to_owned();
-            if url.is_empty() {
-                *url = fallback;
-            }
-            lingnan_core::asr::endpoint_preview(url)?;
+        let url = &mut self.config.asr_base_url;
+        *url = url.trim().trim_end_matches('/').to_owned();
+        if url.is_empty() {
+            *url = Config::default().asr_base_url;
         }
+        lingnan_core::asr::endpoint_preview(url)?;
         self.token = self.token.trim().to_owned();
         ensure!(
             self.token.bytes().all(|b| b.is_ascii_graphic()),
@@ -283,30 +277,18 @@ impl Editor {
     }
     fn words_ui(&mut self, ui: &mut Ui) {
         let c = &mut self.config;
-        ui.strong("编辑本地 ASR 热词库");
-        ui.label(
-            RichText::new(
-                "每行一个词条，中英皆可。只放词条 / 专名 / 术语，不要写「把 X 改成 Y」这类指令。",
-            )
-            .size(12.),
-        );
+        ui.strong("编辑 ASR 热词库");
+        ui.label("每行一个人名或术语，常用的放在前面。");
         let toggled = ui
-            .checkbox(&mut c.hotword_enabled, "启用热词偏置")
+            .checkbox(&mut c.hotword_enabled, "随录音发送热词给识别服务")
             .changed();
-        ui.label(
-            RichText::new("录音中切换在下一次听写会话生效；取消勾选时请求体与关闭前逐字节一致。")
-                .weak()
-                .size(11.),
-        );
-        ui.label(RichText::new("词条越多偏置越强；过长的词表可能把生僻外文人名误贴成读音相近的列表词。建议精简，高 weight 的词尤其克制。").weak().size(11.));
+        ui.weak("开关自动保存，改完词条请点「保存」。下次听写生效。");
+        ui.weak("关闭后不发送热词，口语清理时仍会保护词库中的名称。");
         let terms = flatten(&c.hotword_raw_text);
         let count = c.hotword_raw_text.graphemes(true).count();
         let status = format!("{} 个词条 · {count} 字", terms.lines().count());
         if count > 8192 {
-            ui.colored_label(
-                super::AMBER,
-                format!("{status}（过长，注入时将截断到 8192 字）"),
-            );
+            ui.colored_label(super::AMBER, format!("{status}（保存时只保留前 8192 字）"));
         } else {
             ui.label(RichText::new(status).monospace().size(11.));
         }
@@ -319,19 +301,17 @@ impl Editor {
                             .font(egui::TextStyle::Monospace)
                             .desired_width(f32::INFINITY)
                             .desired_rows(11)
-                            .hint_text(
-                                "每行输入一个热词，例如：\nQwen3-ASR\n说话人识别\nClaude Code",
-                            ),
+                            .hint_text("每行输入一个热词，例如：\nQwen3-ASR\n岭南\nClaude Code"),
                     );
                 });
         });
         let seed = Config::default().hotword_raw_text;
         ui.weak(if c.hotword_raw_text.trim().is_empty() {
-            "当前为空；保存后听写将不带任何热词（等同关闭热词偏置）"
+            "词库为空，保存后将不发送热词"
         } else if c.hotword_raw_text.trim() == seed {
-            "当前为内置默认种子词表"
+            "当前使用默认热词"
         } else {
-            "自定义热词，保存后对新的听写会话生效"
+            "自定义热词"
         });
         if toggled {
             self.persist_toggle();
@@ -349,7 +329,7 @@ impl Editor {
     }
     fn asr_ui(&mut self, ui: &mut Ui) {
         let c = &mut self.config;
-        ui.label("设置语音转写服务的基础地址。保存后会立即用于下一次听写。");
+        ui.label("录音和启用的热词会发给所选服务。远端地址需使用 HTTPS。");
         egui::Grid::new("asr").spacing([16., 9.]).show(ui, |ui| {
             ui.label("快速选择");
             let default = Config::default().asr_base_url;
@@ -401,11 +381,11 @@ impl Editor {
         match lingnan_core::asr::endpoint_preview(c.asr_base_url.trim()) {
             Ok((transcribe, health)) => {
                 ui.add(egui::Label::new(format!("转写接口: {transcribe}")).truncate());
-                ui.add(egui::Label::new(format!("健康检查: {health}")).truncate());
+                ui.add(egui::Label::new(format!("模型列表地址: {health}")).truncate());
             }
             Err(e) => {
                 ui.label("转写接口: -");
-                ui.label("健康检查: -");
+                ui.label("模型列表地址: -");
                 if c.asr_base_url.trim().is_empty() {
                     ui.weak("留空时将使用默认本地地址（http://127.0.0.1:19527）。");
                 } else {
@@ -413,18 +393,6 @@ impl Editor {
                 }
             }
         }
-        ui.separator();
-        ui.label("说话人识别服务（用于会议「识别说话人」，本机默认）");
-        ui.horizontal(|ui| {
-            ui.label("识别地址");
-            ui.add(
-                TextEdit::singleline(&mut c.diarization_base_url)
-                    .desired_width(350.)
-                    .hint_text("http://127.0.0.1:19528"),
-            );
-        });
-        ui.checkbox(&mut c.diarization_auto_identify, "录音结束后自动识别说话人");
-        ui.weak("桌面版目前仅保存会议设置，听写不会调用说话人识别服务。");
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("访问令牌");
@@ -439,7 +407,17 @@ impl Editor {
                     }),
             );
         });
-        ui.weak("ASR 访问令牌（Bearer）保存在系统凭据库。环境变量 ASR_API_KEY 优先。");
+        ui.weak("访问令牌保存在系统凭据库，仅用于保存时的地址。");
+        if std::env::var_os("ASR_API_KEY").is_some() {
+            ui.weak("当前优先使用 ASR_API_KEY。更换地址后请核对令牌并重启。");
+        }
+        if self
+            .tray
+            .as_ref()
+            .is_some_and(|tray| tray.borrow().endpoint_overridden())
+        {
+            ui.weak("本次启动优先使用命令行指定的服务地址。");
+        }
         ui.separator();
         #[cfg(target_os = "linux")]
         if lingnan_platform::linux::wayland() {
@@ -477,9 +455,11 @@ impl Editor {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));
         }
-        ui.collapsing("听写", |ui| {
+        let section = egui::CollapsingHeader::new("听写").open(self.focus_hotkey.then_some(true));
+        section.show(ui, |ui| {
+            ui.weak("填写服务提供的模型名。更换本机识别引擎需重新启动服务。");
             egui::Grid::new("models").show(ui, |ui| {
-                ui.label("后端模式");
+                ui.label("模型名");
                 ui.horizontal(|ui| {
                     ui.add(TextEdit::singleline(&mut c.asr_model).desired_width(170.));
                     egui::ComboBox::from_id_salt("backend")
@@ -514,13 +494,17 @@ impl Editor {
                     ui.label("听写热键");
                     ui.horizontal(|ui| {
                         ui.label("Ctrl + Shift +");
-                        ui.add(
+                        let key = ui.add(
                             TextEdit::singleline(&mut self.key)
                                 .desired_width(28.)
                                 .char_limit(1),
                         );
+                        if std::mem::take(&mut self.focus_hotkey) {
+                            key.request_focus();
+                            key.scroll_to_me(Some(egui::Align::Center));
+                        }
                         #[cfg(unix)]
-                        ui.checkbox(&mut c.terminal_gestures, "增强终端 F8 多击 / F9 按住说话");
+                        ui.checkbox(&mut c.terminal_gestures, "增强终端 F8 双击 / F9 按住说话");
                     });
                     ui.end_row();
                     ui.label("切段方式");
@@ -542,10 +526,13 @@ impl Editor {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut c.remove_disfluencies, "去除语气词和口吃");
                 ui.checkbox(&mut c.copy_full_text, "结束后复制全文到剪贴板");
-                #[cfg(windows)]
-                ui.checkbox(&mut c.auto_send, "停止监听后自动发送");
             });
-            ui.weak("热键修改需重启。标准模式下能量法静音 1.8 秒切段，Silero 不可用时回退能量法。");
+            #[cfg(windows)]
+            {
+                ui.checkbox(&mut c.auto_send, "停止监听后自动发送");
+                ui.weak("自动按回车可能会直接发出聊天消息。");
+            }
+            ui.weak("热键修改需重启。标准模式下，能量法在静音 1.8 秒后切段。未加载 Silero 时使用能量法。");
         });
     }
     fn reset_address(&mut self) -> Result<()> {
@@ -556,8 +543,6 @@ impl Editor {
 
         let defaults = Config::default();
         reset.config.asr_base_url = defaults.asr_base_url;
-        reset.config.diarization_base_url = defaults.diarization_base_url;
-        reset.config.diarization_auto_identify = false;
 
         if reset.config.asr_credential.is_some() {
             crate::credentials::replace(&reset.config.clone(), "", |_| {
@@ -572,8 +557,6 @@ impl Editor {
         }
         self.original = reset.original;
         self.config.asr_base_url = reset.config.asr_base_url;
-        self.config.diarization_base_url = reset.config.diarization_base_url;
-        self.config.diarization_auto_identify = false;
         self.config.asr_credential = None;
         self.token.clear();
         self.saved_token.clear();
@@ -589,8 +572,8 @@ impl Editor {
     fn footer(&mut self, ui: &mut Ui, close: &mut bool) {
         ui.separator();
         if self.reset && !self.discard {
-            ui.strong("恢复为内置种子词表？");
-            ui.label("当前编辑区内容会被默认种子词表覆盖。");
+            ui.strong("恢复默认热词？");
+            ui.label("默认热词将替换当前内容，点「保存」后生效。");
             ui.horizontal(|ui| {
                 if ui.button("取消").clicked()
                     || ui.input(|i| {
@@ -622,7 +605,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 if ui
                     .button(if self.words {
-                        "恢复默认种子词表"
+                        "恢复默认热词"
                     } else {
                         "恢复默认"
                     })
@@ -632,23 +615,30 @@ impl Editor {
                         self.reset = true;
                     } else {
                         self.feedback = match self.reset_address() {
-                            Ok(()) => "已恢复默认地址，新地址已生效。".into(),
+                            Ok(()) => "已恢复默认地址并清除已存令牌。".into(),
                             Err(e) => format!("恢复失败，{e}"),
                         };
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let enter = !self.words && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                    let enter = !self.words
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
                     if ui
                         .add_sized(
                             [90., 28.],
                             Button::new(RichText::new("保存").color(egui::Color32::WHITE))
                                 .fill(super::BLUE),
                         )
-                        .clicked() || enter
+                        .clicked()
+                        || enter
                     {
                         let result = if self.words {
-                            self.config.hotword_raw_text = self.config.hotword_raw_text.graphemes(true).take(8192).collect();
+                            self.config.hotword_raw_text = self
+                                .config
+                                .hotword_raw_text
+                                .graphemes(true)
+                                .take(8192)
+                                .collect();
                             self.save()
                         } else {
                             self.custom = false;
@@ -658,7 +648,12 @@ impl Editor {
                         self.feedback = match result {
                             Ok(()) => {
                                 *close = self.words;
-                                "已保存，新地址已生效。命令行地址优先，热键及环境令牌地址变更需重启。".into()
+                                if self.words {
+                                    "热词已保存，下次听写生效。"
+                                } else {
+                                    "设置已保存，修改热键后请重启。"
+                                }
+                                .into()
                             }
                             Err(e) => format!("保存失败，{e}"),
                         }
@@ -751,24 +746,28 @@ fn opening_and_toggling_keep_the_hotword_draft_separate() -> Result<()> {
 }
 
 #[test]
-fn service_addresses_commit_together_and_reset_immediately() -> Result<()> {
+fn service_save_and_reset_preserve_legacy_meeting_settings() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("config.json");
     let mut editor = Editor::open(file.clone(), false)?;
-    editor.config.asr_base_url = " https://asr.example.com/ ".into();
-    editor.config.diarization_base_url = "invalid".into();
+    editor.config.asr_base_url = "http://asr.example.com".into();
     assert!(editor.save_services().is_err());
     assert!(!file.exists());
-    editor.config.diarization_base_url = "".into();
-    editor.config.diarization_auto_identify = true;
+    fs::write(
+        &file,
+        r#"{"diarizationBaseUrl":"invalid","diarizationAutoIdentify":true}"#,
+    )?;
+    let mut editor = Editor::open(file.clone(), false)?;
+    editor.config.asr_base_url = " https://asr.example.com/ ".into();
     editor.save_services()?;
     let saved = load(&file, false)?;
     assert_eq!(saved.asr_base_url, "https://asr.example.com");
-    assert_eq!(saved.diarization_base_url, "http://127.0.0.1:19528");
+    assert_eq!(saved.diarization_base_url, "invalid");
     assert!(saved.diarization_auto_identify);
     editor.reset_address()?;
     let reset = load(&file, false)?;
     assert_eq!(reset.asr_base_url, Config::default().asr_base_url);
-    assert!(!reset.diarization_auto_identify);
+    assert_eq!(reset.diarization_base_url, "invalid");
+    assert!(reset.diarization_auto_identify);
     Ok(())
 }

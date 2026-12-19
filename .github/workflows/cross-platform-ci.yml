@@ -1,4 +1,4 @@
-name: Cross-platform CI
+name: Windows & Linux CI
 
 on:
   push:
@@ -20,7 +20,7 @@ defaults:
 
 jobs:
   native:
-    name: ASR and desktop / ${{ matrix.runner }}
+    name: Desktop & ASR / ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -105,7 +105,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   fedora:
-    name: Fedora RPM dependencies, ASR and desktop
+    name: Desktop & ASR / Fedora (container)
     runs-on: ubuntu-latest
     container: fedora:latest
     timeout-minutes: 25

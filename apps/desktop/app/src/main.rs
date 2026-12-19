@@ -22,54 +22,74 @@ use gui::{Face, Message, Tone};
 mod gestures;
 mod live;
 mod sound;
+
+#[cfg(windows)]
+const CONTROL_HELP: &str = "无法控制听写或查看结果，请启用托盘或在终端加 --terminal 启动";
+#[cfg(not(windows))]
+const CONTROL_HELP: &str = "无法控制听写或查看结果，请启用托盘或从交互终端启动";
+
 #[derive(Parser)]
-#[command(about = "Voice2Text 桌面听写。默认启动托盘，受限环境可在终端按空格切换")]
+#[command(
+    about = "Voice2Text 桌面听写\n默认启动托盘，按 Ctrl+Shift+R 开始或停止听写。",
+    disable_help_flag = true,
+    help_template = "{about}\n\n用法：{usage}\n\n{all-args}"
+)]
 struct Args {
-    /// 连接父终端并启用交互按键（Windows 建议使用 start /wait）。
-    #[cfg(windows)]
-    #[arg(long,conflicts_with_all=["gui","wav","dry_run","self_check","list_devices","seconds"])]
-    terminal: bool,
-    #[arg(long)]
-    config: Option<PathBuf>,
     /// 打开服务地址与听写设置
-    #[arg(long, group = "gui")]
+    #[arg(long, group = "gui", help_heading = "设置")]
     settings: bool,
     /// 编辑 ASR 热词库
-    #[arg(long, group = "gui")]
+    #[arg(long, group = "gui", help_heading = "设置")]
     hotwords: bool,
-    /// 离线演示胶囊和回退卡片，不启动麦克风或 ASR
-    #[arg(long, group = "gui")]
-    gui_demo: bool,
-    /// PCM16 mono/stereo WAV. Output goes to stdout only.
-    #[arg(long)]
-    wav: Option<PathBuf>,
-    /// Exercise local audio pipeline without HTTP or microphone access.
-    #[arg(long)]
-    dry_run: bool,
-    #[arg(long)]
-    self_check: bool,
-    #[arg(long)]
-    list_devices: bool,
-    #[arg(long)]
-    endpoint: Option<String>,
-    /// Explicitly authorize sending audio and hotwords to this backup endpoint.
-    #[arg(long)]
-    allow_fallback: Option<String>,
-    /// Request start of an installed Lingnan ASR service on failover (default local URL only).
-    #[arg(long, requires = "allow_fallback")]
-    recover_local: bool,
-    /// Ctrl+Shift+letter
-    #[arg(long)]
+    /// 指定 JSON 配置文件，常驻启动前请先创建
+    #[arg(long, value_name = "FILE", help_heading = "设置")]
+    config: Option<PathBuf>,
+    /// 指定 Ctrl+Shift 组合键的末尾字母，默认 R
+    #[arg(long, value_name = "LETTER", help_heading = "设置")]
     key: Option<char>,
-    /// Start microphone immediately.
-    #[arg(long)]
+    /// 连接交互终端，可用 start /wait 等待程序退出
+    #[cfg(windows)]
+    #[arg(long, help_heading = "设置", conflicts_with_all=["gui","wav","dry_run","self_check","list_devices","seconds"])]
+    terminal: bool,
+
+    /// 离线检查音频处理，不启用麦克风或请求识别服务
+    #[arg(long, help_heading = "检查")]
+    self_check: bool,
+    /// 同 --self-check，两者均可配合 --wav 检查文件
+    #[arg(long, help_heading = "检查")]
+    dry_run: bool,
+    /// 列出输入设备的标识和名称
+    #[arg(long, help_heading = "检查")]
+    list_devices: bool,
+    /// 离线演示听写状态与卡片，不录音
+    #[arg(long, group = "gui", help_heading = "检查")]
+    gui_demo: bool,
+    /// 显示帮助
+    #[arg(short = 'h', long, action = clap::ArgAction::Help, help_heading = "检查")]
+    help: Option<bool>,
+
+    /// 将单声道或双声道 PCM16 WAV 发给识别服务，正文写入标准输出
+    #[arg(long, value_name = "FILE", help_heading = "转写")]
+    wav: Option<PathBuf>,
+    /// 启动后立即录音
+    #[arg(long, help_heading = "转写")]
     listen: bool,
-    /// Stop after the specified number of seconds. Requires explicit --stdout.
-    #[arg(long, requires = "listen")]
+    /// 录制指定秒数，与 --listen 和 --stdout 一起使用
+    #[arg(long, requires = "listen", value_name = "N", help_heading = "转写")]
     seconds: Option<u64>,
-    /// Timed microphone capture to stdout only. No insertion or clipboard.
-    #[arg(long, requires = "seconds")]
+    /// 定时录音只输出文字，不自动插入或复制
+    #[arg(long, requires = "seconds", help_heading = "转写")]
     stdout: bool,
+
+    /// 覆盖主服务地址，远端需使用 HTTPS
+    #[arg(long, value_name = "URL", help_heading = "服务")]
+    endpoint: Option<String>,
+    /// 允许将麦克风音频和启用的热词发往备用服务
+    #[arg(long, value_name = "URL", help_heading = "服务")]
+    allow_fallback: Option<String>,
+    /// 切换到备用服务时尝试启动已安装的本机服务，仅适用于默认本机地址，需指定 --allow-fallback
+    #[arg(long, requires = "allow_fallback", help_heading = "服务")]
+    recover_local: bool,
 }
 #[cfg(windows)]
 const ORT_FILE: &str = "onnxruntime.dll";
@@ -133,7 +153,7 @@ fn pipeline(settings: &Settings) -> Result<Pipeline> {
         && std::env::var_os("ORT_DYLIB_PATH").is_some()
         && std::env::var_os("SILERO_MODEL").is_some()
     {
-        eprintln!("本次已回退能量法");
+        eprintln!("未加载 Silero，本次按音量切段");
     }
     Ok(pipe)
 }
@@ -244,7 +264,7 @@ fn terminal(tx: lingnan_platform::desktop::Events, gestures: bool) -> Result<Raw
         )
         .is_ok();
     if enhanced {
-        eprintln!("终端 F8 双击原文、三击请求 AI，F9 按住说话，短按锁定\r")
+        eprintln!("双击 F8 开始听写，按住 F9 说话，短按锁定\r")
     }
     use lingnan_platform::desktop::Surface;
     let lease = tx.attach(if std::io::stderr().is_terminal() {
@@ -418,7 +438,7 @@ async fn run(args: Args) -> Result<()> {
         Ok(_) => "待命",
         Err(e) if args.resident() && !args.stdout && config.asr_credential.is_some() => {
             eprintln!("听写设置错误 {e}");
-            "请打开服务地址设置，检查访问令牌或恢复默认"
+            "请打开「ASR 服务地址设置…」，检查访问令牌或恢复默认"
         }
         Err(e) => return Err(e),
     };
@@ -456,7 +476,7 @@ async fn run(args: Args) -> Result<()> {
     if args.seconds.is_none() {
         controls(tx.clone(), key, updates, snapshots);
         if _raw.is_some() {
-            eprintln!("终端内空格切换听写，Esc 取消，c 复制，v 查看卡片，q 退出\r");
+            eprintln!("空格开始或停止听写，Esc 取消，v 查看听写卡片，q 退出\r");
         }
         let started = std::time::Instant::now();
         #[cfg(target_os = "linux")]
@@ -473,7 +493,7 @@ async fn run(args: Args) -> Result<()> {
             }
             ensure!(
                 started.elapsed() < Duration::from_secs(if ui.gui.is_some() { 5 } else { 2 }),
-                "没有可用控制入口或卡片交付通道，请在终端启动或启用托盘"
+                CONTROL_HELP
             );
             tokio::time::sleep(Duration::from_millis(20)).await
         }
@@ -486,17 +506,20 @@ async fn run(args: Args) -> Result<()> {
     drop(tx);
     loop {
         let caps = fence.capabilities();
-        ensure!(
-            args.stdout || caps.ready() || caps.recovering,
-            "没有可用控制入口或卡片交付通道，请重新启用托盘或终端"
-        );
+        ensure!(args.stdout || caps.ready() || caps.recovering, CONTROL_HELP);
         if fence.quitting() {
             break;
         }
-        let cmd = tokio::select! {e=rx.recv()=>e.context("没有可用控制入口，请在终端启动或重新授权热键和托盘")?,_=tokio::signal::ctrl_c()=>break};
+        let cmd =
+            tokio::select! {e=rx.recv()=>e.context(CONTROL_HELP)?,_=tokio::signal::ctrl_c()=>break};
         match cmd {
             Event::Quit => break,
             Event::Copy => ui.copy(),
+            Event::HotkeySettings => {
+                if fence.active().is_none() {
+                    ui.show(Message::HotkeySettings)
+                }
+            }
             Event::Settings(words) => {
                 if fence.active().is_none() {
                     ui.show(Message::Settings(words))

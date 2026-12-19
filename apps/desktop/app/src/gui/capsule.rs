@@ -108,7 +108,7 @@ impl Capsule {
                 Color32::LIGHT_GRAY,
             ),
             Face::Finishing(false) => ("识别中…", Color32::WHITE),
-            Face::Finishing(true) => ("识别中…  公网", super::AMBER),
+            Face::Finishing(true) => ("识别中…  备用", super::AMBER),
             Face::Terminal(t, label) => (label, t.color()),
             _ => ("", Color32::WHITE),
         }
@@ -217,7 +217,7 @@ impl Capsule {
         .clamp(10., 13.);
         if matches!(self.face, Face::Recording { warning: false, .. })
             && self.slot.is_none()
-            && let Some((clock, mode)) = label.trim_end_matches(" 公网").rsplit_once(' ')
+            && let Some((clock, mode)) = label.trim_end_matches(" 备用").rsplit_once(' ')
         {
             let area = p.text(
                 pos2(left, y),
@@ -239,11 +239,11 @@ impl Capsule {
                 FontId::proportional(11.),
                 Color32::from_gray(230),
             );
-            if label.ends_with(" 公网") {
+            if label.ends_with(" 备用") {
                 p.text(
                     pos2(badge.x + 40., y),
                     Align2::CENTER_CENTER,
-                    "公网",
+                    "备用",
                     FontId::proportional(11.),
                     super::AMBER,
                 );

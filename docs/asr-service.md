@@ -12,6 +12,9 @@ Lingnan Voice Input 的所有客户端都通过标准 OpenAI 兼容语音转写�
 
 如果服务端前置了反向代理鉴权，客户端支持在设置页填写访问令牌，请求时会自动附带 `Authorization: Bearer <token>` 请求头；令牌留空时不会发送该请求头。
 
+[Windows 与 Linux 客户端](windows-and-linux.md)可连接使用 CPU 或兼容 GPU 的[本地 ASR 服务](../services/local-asr/README.md)。除 `localhost`、`127.0.0.1` 和 `[::1]` 外，地址需使用 HTTPS。环境变量 `ASR_API_KEY` 优先于已保存的令牌。
+启用热词时，客户端默认向上述三个本机地址同时发送 `context` 和 `prompt`，向其他地址只发送 `prompt`。关闭热词后省略这两个字段。
+
 ## 2. 方案一：Apple Silicon 本地 MLX 服务（推荐）
 
 `services/local-asr` 内置了基于 `mlx-audio` 与 FastAPI 的本地服务，默认加载 `mlx-community/Qwen3-ASR-1.7B-8bit`，单句转写延迟通常在数百毫秒内，且全程离线。

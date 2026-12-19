@@ -423,7 +423,7 @@ impl ksni::Tray for Tray {
             let state = remote::status();
             let access = accessibility::status();
             let hint = if access.can_enable() {
-                "请到「服务地址」启用辅助功能"
+                "请在「ASR 服务地址设置…」中启用辅助功能"
             } else if access != accessibility::Status::Enabled {
                 access.label()
             } else if accessibility::writable() {
@@ -433,12 +433,15 @@ impl ksni::Tray for Tray {
             };
             menu.insert(
                 settings + 1,
+                item(Row::Info(format!(
+                    "Wayland 自动上屏：{} · {hint}",
+                    state.label()
+                ))),
+            );
+            menu.insert(
+                settings + 2,
                 ksni::menu::StandardItem {
-                    label: format!(
-                        "Wayland 自动上屏：{} · {} · {hint}",
-                        state.label(),
-                        state.action()
-                    ),
+                    label: state.action().into(),
                     enabled: self.0.active().is_none() && state != remote::Status::Requesting,
                     activate: Box::new(|_: &mut Self| remote::authorize()),
                     ..Default::default()

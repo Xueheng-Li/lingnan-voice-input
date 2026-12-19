@@ -121,7 +121,7 @@ impl Asr {
     }
     pub fn fallback_summary(&self) -> String {
         format!(
-            "临时备用（{}）⤳ 主服务恢复后自动切回",
+            "备用服务（{}），主服务恢复后自动切回",
             self.base.host_str().unwrap_or("备用端点")
         )
     }
@@ -440,6 +440,6 @@ fn custom_endpoints_do_not_infer_provider_or_primary_location() {
         Asr::new("https://backup.example", None)
             .unwrap()
             .fallback_summary(),
-        "临时备用（backup.example）⤳ 主服务恢复后自动切回"
+        "备用服务（backup.example），主服务恢复后自动切回"
     );
 }
