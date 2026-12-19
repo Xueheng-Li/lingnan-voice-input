@@ -77,10 +77,12 @@ impl Controls {
                                 !active && state.llm_configured,
                                 egui::Checkbox::new(
                                     &mut polish,
-                                    if *english {
-                                        "AI polish"
-                                    } else {
+                                    if !*english {
                                         state.polish_label()
+                                    } else if state.llm_restart_required {
+                                        "AI polish (restart required)"
+                                    } else {
+                                        "AI polish"
                                     },
                                 ),
                             )

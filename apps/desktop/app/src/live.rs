@@ -171,9 +171,35 @@ enum Signal {
 struct SessionRefiner {
     config: Config,
     client: tokio::sync::OnceCell<Option<lingnan_core::llm::Refiner>>,
+    stop_budget: Option<Duration>,
 }
 impl SessionRefiner {
-    async fn refine(&self, text: String) -> String {
+    async fn refine(&self, fence: &Fence, id: u64, text: String) -> String {
+        // All segments share the sampling cutoff, including requests already
+        // in flight and time spent unlocking the credential store.
+        let expired = || {
+            self.stop_budget
+                .is_some_and(|budget| fence.stop(id).is_some_and(|(_, at)| at.elapsed() >= budget))
+        };
+        let deadline = async {
+            if let Some(budget) = self.stop_budget
+                && let Some(at) = fence.stopped(id).await
+            {
+                let until = at + budget;
+                if until > Instant::now() {
+                    tokio::time::sleep_until(until.into()).await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = fence.invalidated(id) => String::new(),
+            _ = deadline, if self.stop_budget.is_some() => text,
+            reply = self.request(text.clone()) => if expired() { text } else { reply },
+        }
+    }
+
+    async fn request(&self, text: String) -> String {
         match self
             .client
             .get_or_init(|| crate::credentials::refiner(&self.config))
@@ -542,11 +568,11 @@ pub async fn run(
     let outcome = run_inner(
         (id, triple, &mut recovery),
         cfg,
-        primary,
-        fallback,
+        (primary, fallback),
         ui,
         rx,
         seconds,
+        (|| Native, |clipboard, text| clipboard.write(text).is_ok()),
     )
     .await;
     if outcome.is_err()
@@ -560,14 +586,14 @@ pub async fn run(
     }
     outcome
 }
-async fn run_inner(
+async fn run_inner<D: Desktop + Send + 'static>(
     (id, triple, recovery): (u64, bool, &mut SessionCard),
     cfg: &Config,
-    primary: &Asr,
-    fallback: Option<&Asr>,
+    (primary, fallback): (&Asr, Option<&Asr>),
     ui: &mut Ui,
     rx: &mut Receiver<Event>,
     seconds: Option<u64>,
+    (desktop, copy): (impl Fn() -> D, impl FnOnce(&mut Clipboard, &str) -> bool),
 ) -> Result<bool> {
     let fence = ui.fence.clone();
     ensure!(
@@ -587,6 +613,12 @@ async fn run_inner(
                 ..cfg.clone()
             },
             client: tokio::sync::OnceCell::new(),
+            // Leave room for a stalled leading segment and the tail to be
+            // delivered serially, plus the final focus and clipboard checks.
+            stop_budget: (!ui.stdout).then(|| {
+                AUTO_INSERT_WINDOW
+                    .saturating_sub(desktop().delivery_timeout() * 2 + Duration::from_secs(1))
+            }),
         })
     });
     let mut refining = JoinSet::new();
@@ -653,7 +685,7 @@ async fn run_inner(
                 if ui.stdout {
                     Err(Reason::Unknown)
                 } else {
-                    Native.target()
+                    desktop().target()
                 }
             })
         }
@@ -879,11 +911,7 @@ async fn run_inner(
                     let fence = fence.clone();
                     refining.spawn(async move {
                         let original_bytes = text.len();
-                        let refined = tokio::select! {
-                            biased;
-                            _ = fence.invalidated(id) => String::new(),
-                            value = shared.refine(text) => value,
-                        };
+                        let refined = shared.refine(&fence, id, text).await;
                         (key, target, original_bytes, refined)
                     });
                     continue;
@@ -1007,7 +1035,7 @@ async fn run_inner(
             } else if recovery.blocked(target) {
                 transcript.record(&text, Err(Reason::Unsupported))
             } else {
-                let attempt = insert(Native, target, &text, fence.clone(), id).await;
+                let attempt = insert(desktop(), target, &text, fence.clone(), id).await;
                 recovery.observe_attempt(target, &attempt);
                 transcript.record_attempt(&text, attempt)
             };
@@ -1039,9 +1067,15 @@ async fn run_inner(
         status,
         face,
         copied,
-    }) = finalize(id, &fence, &settings, &transcript, failed, &Native, |s| {
-        ui.clipboard.write(s).is_ok()
-    }) {
+    }) = finalize(
+        id,
+        &fence,
+        &settings,
+        &transcript,
+        failed,
+        &desktop(),
+        |s| copy(&mut ui.clipboard, s),
+    ) {
         eprintln!("【{status}】\r");
         if (cfg!(target_os = "linux") || transcript.late)
             && let Some(card) = std::mem::take(recovery).finish(id)
@@ -2040,21 +2074,29 @@ mod tests {
     }
 }
 
-#[tokio::test]
-async fn polish_after_cleanup_respects_switch_and_cancellation() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+mod refinement_tests;
+
+#[cfg(test)]
+fn in_fixture_process(name: &str) -> bool {
     // Isolate environment precedence without mutating the test runner's environment.
     if std::env::var_os("VOICE2TEXT_TEST_REFINE").is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "live::polish_after_cleanup_respects_switch_and_cancellation",
-            ])
+            .args(["--exact", name])
             .env("VOICE2TEXT_TEST_REFINE", "1")
             .env("LLM_API_KEY", "fixture")
             .status()
             .unwrap();
         assert!(status.success());
+        return false;
+    }
+    true
+}
+
+#[tokio::test]
+async fn polish_after_cleanup_respects_switch_and_cancellation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if !in_fixture_process("live::polish_after_cleanup_respects_switch_and_cancellation") {
         return;
     }
     fn mock(

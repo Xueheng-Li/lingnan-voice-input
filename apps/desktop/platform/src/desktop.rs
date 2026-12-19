@@ -187,6 +187,20 @@ impl Fence {
             change.await;
         }
     }
+    /// Wake pending optional work as soon as the sampling cutoff is published,
+    /// even while the native stop target is still resolving.
+    pub async fn stopped(&self, id: u64) -> Option<Instant> {
+        loop {
+            let change = self.1.notified();
+            if !self.valid(id) {
+                return None;
+            }
+            if let Some((_, at)) = self.stop(id) {
+                return Some(at);
+            }
+            change.await;
+        }
+    }
     pub fn valid(&self, id: u64) -> bool {
         let s = self.0.lock().unwrap();
         s.active && s.generation == id && !s.cancelled && !s.quit
@@ -242,6 +256,7 @@ impl Fence {
             s.cutoff = Some(at);
             at
         };
+        self.1.notify_waiters();
         let target = capture();
         self.request_stop(
             id,

@@ -67,9 +67,12 @@ impl Meeting {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct State {
     pub meeting: Meeting,
+    // Compare locally. Never include the URL in a menu or debug output.
+    env_llm_url: Option<std::sync::Arc<str>>,
+    pub llm_restart_required: bool,
     endpoint: String,
     override_endpoint: Option<String>,
     engine: Engine,
@@ -92,6 +95,7 @@ impl State {
     pub fn new(c: &Config, endpoint: Option<&str>) -> Self {
         let mut state = Self {
             override_endpoint: endpoint.map(endpoint_summary),
+            env_llm_url: std::env::var_os("LLM_API_KEY").map(|_| c.llm_base_url.as_str().into()),
             ..Self::default()
         };
         state.refresh(c);
@@ -111,6 +115,10 @@ impl State {
         self.clean = c.remove_disfluencies;
         self.polish = c.auto_polish;
         self.llm_configured = c.llm_configured();
+        self.llm_restart_required = self
+            .env_llm_url
+            .as_deref()
+            .is_some_and(|url| url != c.llm_base_url);
         self.send = c.auto_send;
         self.copy = c.copy_full_text;
         self.words = c.hotword_enabled;
@@ -161,10 +169,12 @@ fn mode_name(mode: Mode) -> &'static str {
 
 impl State {
     pub fn polish_label(&self) -> &'static str {
-        if self.llm_configured {
-            "默认使用 AI 润色"
-        } else {
+        if !self.llm_configured {
             "默认使用 AI 润色（LLM 未配置）"
+        } else if self.llm_restart_required {
+            "默认使用 AI 润色（重启后生效）"
+        } else {
+            "默认使用 AI 润色"
         }
     }
     pub(crate) fn menu(

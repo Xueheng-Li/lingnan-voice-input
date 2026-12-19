@@ -869,7 +869,10 @@ impl Editor {
         ui.weak("远端地址需使用 HTTPS。本机回环地址可用 HTTP。");
         ui.weak("密钥保存在系统凭据库，仅用于保存时的地址。");
         if std::env::var_os("LLM_API_KEY").is_some() {
-            ui.weak("优先使用 LLM_API_KEY。更换地址后，请更新环境变量并重启。");
+            ui.weak("优先使用 LLM_API_KEY。更换地址前，请检查环境变量。");
+            ui.label("首次填写或更换地址后，请保存设置并重启，再勾选「默认使用 AI 润色」。");
+        } else {
+            ui.label("保存后，勾选「默认使用 AI 润色」即可启用。");
         }
         ui.label("配置后，会议转写文字会发给此服务生成纪要。");
     }
