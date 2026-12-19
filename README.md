@@ -187,6 +187,7 @@ lingnan-voice-input/
     ├── architecture.md                 # 系统架构、VAD、混合转写与可靠性设计
     ├── asr-service.md                  # 本地 MLX 与远端 vLLM ASR 部署指南
     ├── diarization-service.md          # 可选说话人识别服务与模型准备
+    ├── windows-and-linux.md            # Windows 与 Linux 桌面听写配置指南
     └── ios-and-watch.md                # iOS、键盘扩展与 Apple Watch 签名编译说明
 ```
 
@@ -307,7 +308,7 @@ cargo run --locked
 
 如需运行本地 ASR 单元测试，在 `services/local-asr` 下执行 `uv pip install -r requirements-test.txt`，再运行 `uv run --no-project python -m pytest tests/ -v`。
 
-按 Ctrl+Shift+R 或终端空格切换听写。Windows 使用 WASAPI 采音，可在中文输入法开启时向经典 Edit 和经 UI Automation 核验的现代文本框尝试输入 Unicode 文字。目标进程完整性级别高于本程序、焦点位于密码框或核验失败时，请先检查是否已有文字写入，再按终端的 `c` 键手动复制。Wayland 的全局热键和自动粘贴分别需要 GlobalShortcuts 和 RemoteDesktop 授权，可从托盘或设置申请自动上屏。X11 使用原生热键和 XTest。X11 要求 AT-SPI 确认普通文本框和插入事件。Wayland 还会核验前台进程与剪贴板读取方。未确认落字时会显示核对卡片，撤下临时内容，原剪贴板可能清空。锁屏、锁定状态不明或已知密码框会阻止自动粘贴。部分应用不报告密码框或焦点，请核对光标位置，避免听写敏感信息。
+按 Ctrl+Shift+R 或终端空格切换听写。系统权限与常见问题见 [Windows 与 Linux 桌面听写配置指南](docs/windows-and-linux.md)。Windows 使用 WASAPI 采音，可在中文输入法开启时向经典 Edit 和经 UI Automation 核验的现代文本框尝试输入 Unicode 文字。目标进程完整性级别高于本程序、焦点位于密码框或核验失败时，请先检查是否已有文字写入，再按终端的 `c` 键手动复制。Wayland 的全局热键和自动粘贴分别需要 GlobalShortcuts 和 RemoteDesktop 授权，可从托盘或设置申请自动上屏。X11 使用原生热键和 XTest。X11 要求 AT-SPI 确认普通文本框和插入事件。Wayland 还会核验前台进程与剪贴板读取方。未确认落字时会显示核对卡片，撤下临时内容，原剪贴板可能清空。锁屏、锁定状态不明或已知密码框会阻止自动粘贴。部分应用不报告密码框或焦点，请核对光标位置，避免听写敏感信息。
 
 ---
 

@@ -137,6 +137,7 @@ lingnan-voice-input/
     ├── architecture.md                 # Architecture, VAD, hybrid mode & reliability
     ├── asr-service.md                  # Local MLX & remote vLLM ASR setup
     ├── diarization-service.md          # Optional speaker diarization setup
+    ├── windows-and-linux.md            # Windows & Linux desktop dictation setup
     └── ios-and-watch.md                # iOS, Keyboard & Apple Watch signing/build guide
 ```
 
@@ -224,7 +225,7 @@ Set `SHERPA_ASR_MODEL` for a different model directory. For faster-whisper, inst
 
 For local ASR unit tests, run `uv pip install -r requirements-test.txt` followed by `uv run --no-project python -m pytest tests/ -v` in `services/local-asr`.
 
-Toggle dictation with Ctrl+Shift+R or the terminal space bar. Windows uses WASAPI for audio and attempts Unicode input in classic Edit controls and modern text fields verified through UI Automation, even with a Chinese IME enabled. If the target has a higher integrity level than the app, the field is a password box or verification fails, check for any text already inserted before pressing `c` in the terminal to copy manually. On Wayland, grant GlobalShortcuts for hotkeys and RemoteDesktop for auto-paste. Request auto-paste from the tray or settings. X11 uses native shortcuts and XTest. X11 requires an editable AT-SPI target and a matching insertion event. Wayland checks the foreground process and clipboard reader. If insertion remains unconfirmed, review the recovery card before pasting. Withdrawing the temporary selection can leave the clipboard empty. Locked sessions, unknown lock state and known password fields block auto-paste. Some apps omit focus or password information. Check the cursor and avoid dictating sensitive content.
+Toggle dictation with Ctrl+Shift+R or the terminal space bar. For permissions and troubleshooting, see [docs/windows-and-linux.md](docs/windows-and-linux.md). Windows uses WASAPI for audio and attempts Unicode input in classic Edit controls and modern text fields verified through UI Automation, even with a Chinese IME enabled. If the target has a higher integrity level than the app, the field is a password box or verification fails, check for any text already inserted before pressing `c` in the terminal to copy manually. On Wayland, grant GlobalShortcuts for hotkeys and RemoteDesktop for auto-paste. Request auto-paste from the tray or settings. X11 uses native shortcuts and XTest. X11 requires an editable AT-SPI target and a matching insertion event. Wayland checks the foreground process and clipboard reader. If insertion remains unconfirmed, review the recovery card before pasting. Withdrawing the temporary selection can leave the clipboard empty. Locked sessions, unknown lock state and known password fields block auto-paste. Some apps omit focus or password information. Check the cursor and avoid dictating sensitive content.
 
 ---
 
