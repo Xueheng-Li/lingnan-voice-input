@@ -67,16 +67,12 @@ impl Desktop for Native {
             }
             let current = || valid() && self.target() == b && valid();
             let transfer = clipboard::Transfer::new(target.pid);
-            let receipt = if wayland() {
-                focus::arm(target.focus, text, transfer.clone()).ok()
-            } else {
-                Some(focus::arm(target.focus, text, transfer.clone())?)
-            };
+            let receipt = focus::arm(target.focus, text, transfer.clone())?;
             let result = clipboard::transaction(
                 &transfer,
                 text,
                 &current,
-                || receipt.is_some_and(|r| r.confirmed()),
+                || receipt.confirmed(),
                 |guard| {
                     if wayland() {
                         remote::paste(target.window, focus::terminal(target.focus), guard, || {

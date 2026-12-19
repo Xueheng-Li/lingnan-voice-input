@@ -23,14 +23,12 @@ const LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Reader {
     Target,
-    Bridge,
 }
 
 #[derive(Default)]
 struct Conversion {
     reader: std::sync::Mutex<Option<Reader>>,
     ready: std::sync::Condvar,
-    bridge_ready: AtomicBool,
     pipe: std::sync::OnceLock<std::sync::Mutex<Option<bool>>>,
 }
 
@@ -82,11 +80,13 @@ impl Transfer {
             *state = Some(state.is_none() && drained());
         }
     }
-    pub fn single_drain(&self) -> bool {
+    // X11 uses XRes and SelectionNotify. Only native Wayland uses
+    // a pipe, and only Gecko requires proof that it drained before EOF.
+    pub fn pipe_verified(&self) -> bool {
         self.conversion
             .pipe
             .get()
-            .is_some_and(|r| *r.lock().unwrap() == Some(true))
+            .is_none_or(|r| *r.lock().unwrap() == Some(true))
     }
     fn wait_for_reader(&self) -> Option<Reader> {
         let left = self.remaining();
@@ -135,7 +135,8 @@ impl Drop for StopServing<'_> {
 // Only confirmed consumption or a transaction that never dispatched may
 // replace the temporary selection with the user's old (possibly private) data.
 fn may_restore(transfer: &Transfer, result: Result<(), Reason>) -> bool {
-    result.is_ok() || (!transfer.started() && result != Err(Reason::Partial))
+    (result.is_ok() && !transfer.monitor.get().is_some_and(focus::Monitor::web))
+        || (!transfer.started() && result != Err(Reason::Partial))
 }
 
 fn delivery(
@@ -151,20 +152,11 @@ fn delivery(
         return receipt.then_some(()).ok_or(Reason::Partial);
     }
     let reader = transfer.wait_for_reader();
-    // A compositor conversion alone says nothing about the final reader.
-    // Only a live widget monitor can corroborate a bridge handoff.
-    let receipt = receipt
-        || (confirmed
-            && reader == Some(Reader::Bridge)
-            && transfer
-                .monitor
-                .get()
-                .is_some_and(focus::Monitor::bridge_confirmed));
     eprintln!("[Wayland] clipboard_reader={reader:?} receipt={receipt}");
     match reader {
         Some(_) if receipt => Ok(()),
         Some(Reader::Target) => Err(Reason::Unverified),
-        Some(Reader::Bridge) | None => Err(Reason::Partial),
+        None => Err(Reason::Partial),
     }
 }
 
@@ -205,13 +197,15 @@ pub(super) fn x_transaction(
     x_focus: Option<Window>,
 ) -> Result<(), Reason> {
     let portal = wayland();
-    // Without data-control only the actual compositor may bridge for a
-    // native Wayland target. Its read still requires an exact widget event.
-    let bridge = if portal && x_focus.is_none() {
-        Some(seat::compositor().map_err(|_| Reason::Unsupported)?)
-    } else {
-        None
-    };
+    // Never entrust a draft to an XWayland proxy. XRes identifies the
+    // compositor, not the Wayland client that will ultimately read it.
+    if portal && x_focus.is_none() {
+        let monitor = transfer.monitor.get().ok_or(Reason::Unknown)?;
+        monitor.insert_direct(transfer, text, valid)?;
+        return (confirmed() && valid())
+            .then_some(())
+            .ok_or(Reason::Unverified);
+    }
     let valid = || valid() && x_focus.is_none_or(|w| focused_client(transfer.pid) == Some(w));
     let mut x = Selection::snapshot().map_err(|_| Reason::Unsupported)?;
     if !valid() {
@@ -223,7 +217,6 @@ pub(super) fn x_transaction(
     let done = AtomicBool::new(false);
     let result = thread::scope(|scope| {
         let offer = Offer {
-            bridge,
             text,
             transfer,
             done: &done,
@@ -232,19 +225,6 @@ pub(super) fn x_transaction(
         let x_ref = &x;
         let worker = scope.spawn(move || x_ref.serve(Some(&offer)));
         let stop = StopServing(&done);
-        // X ownership changes before the compositor has advertised the new
-        // Wayland offer. Dispatching immediately can paste the old selection.
-        if bridge.is_some() {
-            let deadline = Instant::now() + Duration::from_millis(300);
-            while !transfer.conversion.bridge_ready.load(Ordering::Acquire) {
-                if Instant::now() >= deadline {
-                    return Err(Reason::Unsupported);
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            // Give the compositor a turn to publish the acknowledged formats.
-            thread::sleep(Duration::from_millis(25));
-        }
         let result = delivery(transfer, send(&current), confirmed, portal);
         drop(stop);
         let _ = worker.join();
@@ -335,6 +315,9 @@ fn wayland_transaction(
     confirmed: impl FnOnce() -> bool,
     send: impl FnOnce(&dyn Fn() -> bool) -> Result<(), Reason>,
 ) -> Result<(), Reason> {
+    if transfer.monitor.get().is_some_and(focus::Monitor::web) {
+        transfer.watch_pipe();
+    }
     let mimes = types(&seat.name).map_err(|_| Reason::Unsupported)?;
     let saved = snapshot(&seat.name, &mimes).map_err(|_| Reason::Unsupported)?;
     let marker = format!(
@@ -394,7 +377,6 @@ x11rb::atom_manager! {
     }
 }
 struct Offer<'a> {
-    bridge: Option<u32>,
     transfer: &'a Transfer,
     text: &'a str,
     done: &'a AtomicBool,
@@ -408,8 +390,6 @@ impl Offer<'_> {
         let pid = pid()?;
         let reader = if pid == self.transfer.pid {
             Reader::Target
-        } else if Some(pid) == self.bridge {
-            Reader::Bridge
         } else {
             return None;
         };
@@ -639,17 +619,6 @@ impl Selection {
             },
         )?;
         self.c.flush()?;
-        if r.target == a.TARGETS
-            && let Some(offer) = offer
-            && let Some(pid) = offer.bridge
-            && client_pid(&self.c, r.requestor) == Some(pid)
-        {
-            offer
-                .transfer
-                .conversion
-                .bridge_ready
-                .store(true, Ordering::Release);
-        }
         if let Some(handoff) = handoff {
             handoff.finish();
         }
@@ -857,7 +826,6 @@ fn temporary_body_requires_current_dispatch_reader_and_focus() {
     let done = AtomicBool::new(false);
     let focus = AtomicBool::new(true);
     let offer = Offer {
-        bridge: None,
         text: "临时",
         transfer: &transfer,
         done: &done,
@@ -931,7 +899,6 @@ fn portal_reader_identity_and_recovery() {
     let transfer = Transfer::new(3);
     let done = AtomicBool::new(false);
     let offer = Offer {
-        bridge: Some(7),
         transfer: &transfer,
         done: &done,
         text: "",
@@ -942,7 +909,10 @@ fn portal_reader_identity_and_recovery() {
     transfer.begin();
     assert_eq!(offer.reader(|| None), None);
     assert_eq!(offer.reader(|| Some(99)), None);
-    assert_eq!(offer.reader(|| Some(7)), Some(Reader::Bridge));
+    // Even the compositor cannot take the draft and combine its read
+    // with a separately observed widget change.
+    assert_eq!(offer.reader(|| Some(7)), None);
+    assert!(!transfer.target_read());
     assert!(!may_restore(&transfer, Err(Reason::Changed)));
     transfer.complete(Reader::Target);
     assert_eq!(
@@ -951,14 +921,6 @@ fn portal_reader_identity_and_recovery() {
     );
     assert!(!may_restore(&transfer, Err(Reason::Unverified)));
     assert_eq!(delivery(&transfer, Ok(()), || true, true), Ok(()));
-    let bridge = Transfer::new(3);
-    bridge.begin();
-    bridge.complete(Reader::Bridge);
-    assert!(!bridge.target_read());
-    assert_eq!(
-        delivery(&bridge, Ok(()), || true, true),
-        Err(Reason::Partial)
-    );
     assert!(!may_restore(&transfer, Err(Reason::Partial)));
     done.store(true, Ordering::Release);
     assert_eq!(offer.reader(|| Some(7)), None);

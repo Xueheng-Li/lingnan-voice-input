@@ -154,7 +154,7 @@ fn serve_body(fd: OwnedFd, transfer: &Transfer, text: &str, valid: &dyn Fn() -> 
     }
 }
 
-// A successful write can leave the entire draft queued. For a window-only
+// A successful write can leave the entire draft queued. For a browser
 // receipt, require the identified reader to consume it before we send EOF.
 fn drained(fd: &OwnedFd, transfer: &Transfer) -> bool {
     let deadline = Instant::now() + Duration::from_millis(85);
@@ -169,7 +169,7 @@ fn drained(fd: &OwnedFd, transfer: &Transfer) -> bool {
 }
 
 #[test]
-fn window_receipt_needs_one_drained_pipe() -> Result<()> {
+fn browser_receipt_needs_one_drained_pipe() -> Result<()> {
     use std::io::Read;
     for read in [false, true] {
         let t = Transfer::new(std::process::id());
@@ -182,9 +182,9 @@ fn window_receipt_needs_one_drained_pipe() -> Result<()> {
             reader.read_exact(&mut [0; 3])?;
         }
         t.record_pipe(|| drained(&fd, &t));
-        assert_eq!(t.single_drain(), read);
+        assert_eq!(t.pipe_verified(), read);
         t.record_pipe(|| true);
-        assert!(!t.single_drain());
+        assert!(!t.pipe_verified());
     }
     Ok(())
 }

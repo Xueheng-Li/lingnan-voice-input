@@ -1,11 +1,11 @@
-//! X11 requires positive AT-SPI evidence. On Wayland the portal grant and
-//! lock monitor are mandatory, while available focus events can veto delivery.
+//! Require a focused editable AT-SPI widget and a live lock monitor.
+//! Wayland also requires a portal grant.
 use super::clipboard::Transfer;
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use lingnan_core::insertion::Reason;
 use std::{
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
     time::Duration,
 };
 use tokio::{runtime::Handle, time::timeout};
@@ -28,12 +28,16 @@ struct Focus {
     role: Option<u32>,
     window: Option<(u32, String)>,
     probing: bool,
+    // Keep one successful whole-field Firefox receipt until the next
+    // mutation, loss of focus or transaction. Its listener stays armed.
+    known: Option<Receipt>,
     target: Option<(Connection, Node)>,
 }
 impl Focus {
     fn invalidate(&mut self) {
         self.generation += 1;
         self.target = None;
+        self.known = None;
         self.role = None;
         self.window = None;
     }
@@ -76,7 +80,6 @@ async fn state(c: &Connection, n: &Node) -> Result<u32> {
     let flags: Vec<u32> = access(c, n, "GetState").await?.body().deserialize()?;
     flags.first().copied().context("无焦点状态")
 }
-const FILLER: u32 = 20;
 const PASSWORD: u32 = 40;
 const TERMINAL: u32 = 60;
 const FOCUSED: u32 = 1 << 12;
@@ -143,58 +146,49 @@ pub(super) fn portal_snapshot() -> Result<(usize, u32), Reason> {
     let (generation, target) = {
         let f = CURRENT.lock().unwrap();
         f.portal(f.generation)?;
-        (
-            f.generation,
-            f.target.clone().filter(|_| f.window.is_none()),
-        )
+        let target = f.current()?;
+        (f.generation, f.window.is_none().then(|| target.clone()))
     };
-    let mut filler_pid = None;
+    let mut editor = None;
     if let Some((c, n)) = target {
-        let (role, pid) = query(async move {
+        let (role, pid, flags) = query(async move {
             let role: u32 = access(&c, &n, "GetRole").await?.body().deserialize()?;
             if role == PASSWORD {
-                return Ok((role, 0));
+                return Ok((role, 0, 0));
             }
             let flags = state(&c, &n).await?;
-            ensure!(
-                flags & FOCUSED != 0 && (!matches!(role, 61 | 79) || flags & EDITABLE != 0),
-                "焦点已改变或只读"
-            );
             let pid = zbus::fdo::DBusProxy::new(&c)
                 .await?
                 .get_connection_unix_process_id(n.0.as_str().try_into()?)
                 .await?;
-            Ok((role, pid))
+            Ok((role, pid, flags))
         })?;
         let mut f = CURRENT.lock().unwrap();
         f.portal(generation)?;
         f.role = Some(role);
         f.portal(generation)?;
-        // Qt can expose only a focused filler. Its GUI thread
-        // blocks on pipe EOF during paste, so bind that node to KWin before
-        // dispatch. Never discard a widget, in particular a password role.
-        if role != FILLER || !kde_editor(pid) {
+        classify(role, flags)?;
+        if !kde_editor(pid) {
             return Ok((generation, pid));
         }
-        filler_pid = Some(pid);
+        editor = Some(pid);
     }
     // A missing widget does not authorize arbitrary data-control readers.
     // Detach cleanup from query's timeout so KWin can always unload the script.
     let window = query(async { tokio::spawn(kwin::active()).await? })?;
     let mut f = CURRENT.lock().unwrap();
     f.portal(generation)?;
-    if filler_pid.is_some_and(|pid| window.0 != pid) {
-        return Err(Reason::Changed);
-    }
-    if f.window.as_ref() != Some(&window) {
-        // Keep the filler node for blur invalidation, but never query the
-        // blocked Qt process for state while serving its clipboard request.
-        if filler_pid.is_some() {
-            f.generation += 1;
-        } else {
-            f.invalidate();
+    // A window alone cannot rule out a password field. Only bind an
+    // already verified Kate/KWrite text node. Qt blocks on the pipe until
+    // EOF, so subsequent guards check KWin plus the focus/lock epoch.
+    if let Some(pid) = editor {
+        if window.0 != pid {
+            return Err(Reason::Changed);
         }
+        f.generation += 1;
         f.window = Some(window.clone());
+    } else if f.window.as_ref() != Some(&window) {
+        return Err(Reason::Unknown);
     }
     Ok((f.generation, window.0))
 }
@@ -233,7 +227,9 @@ pub(super) fn snapshot() -> Result<(usize, u32), Reason> {
 #[derive(Default)]
 struct Evidence<S> {
     reads: u8,
+    first_change: Option<S>,
     handoff: Option<(S, S)>,
+    changed: Option<S>,
     previous: Option<S>,
     last: Option<S>,
 }
@@ -245,13 +241,14 @@ impl<S: Ord + Copy> Evidence<S> {
         self.reads == 1
     }
     fn insert(&mut self, at: S) {
+        self.changed = Some(at);
         self.previous = self.last.replace(at);
     }
     fn confirmed(&self) -> bool {
         // TextChanged is ordered on a single stream. An independent edit
         // before the first read is harmless, but two matches after it aren't.
         matches!((self.reads, self.handoff, self.last), (1, Some((start, end)), Some(at))
-            if start < at && at < end && self.previous.is_none_or(|prev| prev < start))
+            if self.first_change.is_none_or(|first|start<first) && self.changed == Some(at) && start < at && at < end && self.previous.is_none_or(|prev| prev < start))
     }
 }
 
@@ -259,46 +256,82 @@ mod replacement;
 use replacement::Replacement;
 
 pub(super) struct Monitor {
-    replacement: Option<Mutex<Replacement>>,
     connection: Connection,
     node: Node,
     evidence: Mutex<Evidence<Sequence>>,
-    editable: bool,
-    asynchronous: bool,
+    inserted: Condvar,
+    generation: usize,
+    gecko: bool,
+    qt: bool,
+    gnome: bool,
+    edit: Option<Replacement>,
 }
 impl Monitor {
+    pub fn web(&self) -> bool {
+        self.gecko
+    }
     fn confirmed(&self, transfer: &Transfer) -> bool {
-        if self.evidence.lock().unwrap().confirmed() {
-            return true;
-        }
-        let Some(replacement) = &self.replacement else {
-            return false;
-        };
-        if !transfer.single_drain() {
-            return false;
-        }
-        let evidence = self.evidence.lock().unwrap();
-        let Some((start, end)) = evidence.handoff else {
-            return false;
-        };
-        if evidence.reads != 1 || evidence.last.is_some() {
-            return false;
-        }
-        let Some(span) = replacement.lock().unwrap().span(start, end) else {
-            return false;
-        };
-        drop(evidence);
-        let c = self.connection.clone();
-        let node = self.node.clone();
-        query(async move { span.applied(&c, &node).await }).unwrap_or(false)
-    }
-    pub fn bridge_confirmed(&self) -> bool {
-        self.editable && self.evidence.lock().unwrap().confirmed()
-    }
-    fn marker(&self) -> Option<Sequence> {
         let c = self.connection.clone();
         let n = self.node.clone();
+        let edit = self.edit;
+        let applied = query(async move {
+            ensure!(verify(&c, &n).await?.is_ok(), "焦点变化");
+            if let Some(edit) = edit {
+                edit.applied(&c, &n).await
+            } else {
+                Ok(true)
+            }
+        })
+        .unwrap_or(false);
+        applied && transfer.pipe_verified() && self.evidence.lock().unwrap().confirmed()
+    }
+    pub fn insert_direct(
+        &self,
+        transfer: &Transfer,
+        text: &str,
+        valid: &dyn Fn() -> bool,
+    ) -> Result<(), Reason> {
+        let edit = self
+            .edit
+            .filter(|e| self.gnome && e.direct())
+            .ok_or(Reason::Unknown)?;
+        let c = self.connection.clone();
+        let n = self.node.clone();
+        let text = text.to_owned();
+        if !valid() {
+            return Err(Reason::Changed);
+        }
+        let handoff = self.begin().ok_or(Reason::Changed)?;
+        if !valid() {
+            return Err(Reason::Changed);
+        }
+        let generation = self.generation;
+        let deadline = std::time::Instant::now() + Duration::from_millis(85);
+        transfer.begin();
+        let inserted = query(async move { edit.apply(&c, &n, &text, generation, deadline).await })
+            .map_err(|_| Reason::Partial)?;
+        handoff.finish();
+        inserted.then_some(()).ok_or(Reason::Partial)
+    }
+    fn marker(&self, before: bool) -> Option<Sequence> {
+        let c = self.connection.clone();
+        let n = self.node.clone();
+        let qt = self.qt && before;
         query(async move {
+            if qt {
+                // Qt is waiting synchronously for EOF. Fence older messages
+                // on the same bus without a round trip to the blocked client.
+                return Ok(c
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "GetId",
+                        &(),
+                    )
+                    .await?
+                    .recv_position());
+            }
             let reply = access(&c, &n, "GetState").await?;
             let flags: Vec<u32> = reply.body().deserialize()?;
             ensure!(
@@ -313,7 +346,7 @@ impl Monitor {
         if !self.evidence.lock().unwrap().first_read() {
             return None;
         }
-        Some(Handoff(self, self.marker()?))
+        Some(Handoff(self, self.marker(true)?))
     }
 }
 pub(super) struct Handoff<'a>(&'a Monitor, Sequence);
@@ -322,10 +355,21 @@ impl Handoff<'_> {
         // GTK4 and Gecko commit asynchronously. Their first GetState can
         // overtake TextChanged. Keep the ordinary synchronous bracket for
         // other controls, including GTK3 clipboard prefetch callbacks.
-        if self.0.asynchronous {
-            std::thread::sleep(Duration::from_millis(35));
+        if self.0.gecko || self.0.gnome {
+            // Close the bracket as soon as a matching insertion arrives.
+            // Continue watching for conflicting changes until confirmation.
+            drop(
+                self.0
+                    .inserted
+                    .wait_timeout_while(
+                        self.0.evidence.lock().unwrap(),
+                        Duration::from_millis(85),
+                        |e| e.last.is_none(),
+                    )
+                    .unwrap(),
+            );
         }
-        if let Some(end) = self.0.marker() {
+        if let Some(end) = self.0.marker(false) {
             self.0.evidence.lock().unwrap().handoff = Some((self.1, end));
         }
     }
@@ -334,63 +378,77 @@ impl Handoff<'_> {
 pub(super) struct Receipt {
     generation: usize,
     transfer: Transfer,
-    listener: Option<tokio::task::JoinHandle<()>>,
+    expected: Arc<str>,
+    listener: tokio::task::JoinHandle<()>,
 }
 impl Drop for Receipt {
     fn drop(&mut self) {
-        if let Some(listener) = &self.listener {
-            listener.abort();
-        }
+        self.listener.abort();
     }
 }
 impl Receipt {
-    pub fn confirmed(&self) -> bool {
+    pub fn confirmed(self) -> bool {
         // An immediate independent edit inside a prefetch callback can
         // look exactly like paste. Keep the draft available for the entire
         // original read window, even when the first match looks convincing.
         std::thread::sleep(self.transfer.remaining());
-        let Some(listener) = &self.listener else {
-            return self.transfer.single_drain()
-                && (kde_editor(self.transfer.pid) || firefox(self.transfer.pid))
-                && portal_snapshot() == Ok((self.generation, self.transfer.pid));
+        if self.transfer.monitor.get().is_some_and(Monitor::web) {
+            // Keep monitoring after the source has stopped serving. Never
+            // restore an old selection beneath a delayed browser read.
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let Some(m) = self.transfer.monitor.get() else {
+            return false;
         };
-        self.transfer
-            .monitor
-            .get()
-            .is_some_and(|m| m.confirmed(&self.transfer))
-            && !listener.is_finished()
-            && CURRENT.lock().unwrap().generation == self.generation
+        if !m.confirmed(&self.transfer) || self.listener.is_finished() {
+            return false;
+        }
+        let mut f = CURRENT.lock().unwrap();
+        if f.generation != self.generation || !m.evidence.lock().unwrap().confirmed() {
+            return false;
+        }
+        if m.gecko && m.edit.is_some_and(Replacement::whole) {
+            f.known = Some(self);
+        }
+        true
     }
 }
-fn inserted(message: &zbus::Message, expected: &str) -> bool {
-    let Ok((kind, _, _, data)) = message
+
+fn inserted(
+    message: &zbus::Message,
+    expected: &str,
+    edit: Option<Replacement>,
+    diff: &mut Option<replacement::Diff>,
+) -> bool {
+    let Ok((kind, at, len, data)) = message
         .body()
         .deserialize_unchecked::<(String, i32, i32, OwnedValue)>()
     else {
+        *diff = None;
         return false;
     };
-    kind.starts_with("insert") && <&str>::try_from(&data) == Ok(expected)
+    let Ok(data) = <&str>::try_from(&data) else {
+        *diff = None;
+        return false;
+    };
+    if let Some(d) = diff {
+        if let Some(done) = d.change(&kind, at, len, data) {
+            return done;
+        }
+        *diff = None;
+    }
+    kind.starts_with("insert") && edit.is_none_or(|e| e.covers(at, len)) && data == expected
 }
+
 pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<Receipt, Reason> {
     let (c, node) = {
         let f = CURRENT.lock().unwrap();
         if f.generation != generation {
             return Err(Reason::Changed);
         }
-        if f.window.as_ref().is_some_and(|w| w.0 == transfer.pid)
-            && (kde_editor(transfer.pid) || firefox(transfer.pid))
-        {
-            f.portal(generation)?;
-            transfer.watch_pipe();
-            return Ok(Receipt {
-                generation,
-                transfer,
-                listener: None,
-            });
-        }
         f.current()?.clone()
     };
-    let expected = text.to_owned();
+    let expected = Arc::<str>::from(text);
     query(async move {
         let interfaces: Vec<String> = access(&c, &node, "GetInterfaces")
             .await?
@@ -408,55 +466,94 @@ pub(super) fn arm(generation: usize, text: &str, transfer: Transfer) -> Result<R
             .member("TextChanged")?
             .build();
         let mut events = MessageStream::for_match_rule(rule, &c, Some(16)).await?;
-        let editable = verify(&c, &node).await?.is_ok();
-        let gecko = editable && firefox(transfer.pid);
-        let replacement = if gecko {
-            Replacement::capture(&c, &node, &expected)
-                .await
-                .ok()
-                .map(Mutex::new)
+        verify(&c, &node)
+            .await?
+            .map_err(|_| anyhow::anyhow!("无可写文本控件"))?;
+        let pid = zbus::fdo::DBusProxy::new(&c)
+            .await?
+            .get_connection_unix_process_id(node.0.as_str().try_into()?)
+            .await?;
+        ensure!(pid == transfer.pid, "控件所属进程已变化");
+        let gecko = firefox(pid);
+        let qt = kde_editor(pid);
+        let gnome = node.1.as_str().starts_with("/org/gnome/TextEditor/a11y/")
+            && interfaces
+                .iter()
+                .any(|i| i == "org.a11y.atspi.EditableText");
+        if gnome {
+            let session = Connection::session().await?;
+            let owner = zbus::fdo::DBusProxy::new(&session)
+                .await?
+                .get_connection_unix_process_id("org.gnome.TextEditor".try_into()?)
+                .await?;
+            ensure!(owner == pid, "编辑器进程不匹配");
+        }
+        let edit = if gecko || gnome {
+            Some(Replacement::capture(&c, &node, &expected).await?)
         } else {
             None
         };
-        if replacement.is_some() {
-            transfer.watch_pipe();
-        }
-        let asynchronous =
-            editable && (node.1.as_str().starts_with("/org/gnome/TextEditor/a11y/") || gecko);
+        // Subscribe before transferring the old proof so there is no gap.
+        let prior = {
+            let mut f = CURRENT.lock().unwrap();
+            ensure!(f.generation == generation, "焦点已变化");
+            f.known.take()
+        };
+        let mut diff = prior.and_then(|old| {
+            let last = old.transfer.monitor.get()?;
+            if !gecko
+                || old.generation != generation
+                || last.node != node
+                || old.listener.is_finished()
+                || !last.evidence.lock().unwrap().confirmed()
+            {
+                return None;
+            }
+            replacement::Diff::new(edit?, &old.expected, &expected)
+        });
         transfer
             .monitor
             .set(Monitor {
-                replacement,
-                editable,
-                asynchronous,
+                edit,
+                gecko,
+                qt,
+                gnome,
                 connection: c,
                 node,
                 evidence: Mutex::default(),
+                inserted: Condvar::new(),
+                generation,
             })
             .map_err(|_| anyhow::anyhow!("重复监听"))?;
         let monitor = transfer.monitor.clone();
+        let draft = expected.clone();
         let listener = tokio::spawn(async move {
             let monitor = monitor.get().unwrap();
             while let Some(Ok(event)) = events.next().await {
-                if CURRENT.lock().unwrap().generation != generation {
+                let mut focus = CURRENT.lock().unwrap();
+                if focus.generation != generation {
                     break;
                 }
-                if let Some(delta) = &monitor.replacement {
-                    delta.lock().unwrap().observe(&event, &expected);
+                if focus.known.take().is_some() {
+                    // A mutation between transactions invalidates the old proof.
+                    break;
                 }
-                if inserted(&event, &expected) {
-                    monitor
-                        .evidence
-                        .lock()
-                        .unwrap()
-                        .insert(event.recv_position());
+                let mut evidence = monitor.evidence.lock().unwrap();
+                if monitor.gecko || monitor.gnome {
+                    evidence.first_change.get_or_insert(event.recv_position());
+                }
+                evidence.changed = Some(event.recv_position());
+                if inserted(&event, &draft, monitor.edit, &mut diff) {
+                    evidence.insert(event.recv_position());
+                    monitor.inserted.notify_one();
                 }
             }
         });
         Ok(Receipt {
             generation,
             transfer,
-            listener: Some(listener),
+            listener,
+            expected,
         })
     })
 }
@@ -470,14 +567,21 @@ async fn initial(c: &Connection) -> Result<Node> {
         ),
         0,
     )]);
-    for _ in 0..512 {
+    // Kate has hundreds of menu items before its deeply nested editor.
+    // Prefer descendants of focused containers but never accept a filler.
+    for _ in 0..2048 {
         let (node, depth) = queue.pop_front().context("无焦点")?;
+        let mut priority = false;
         if depth >= 2 {
             let Ok(flags) = state(c, &node).await else {
                 continue;
             };
             if flags & FOCUSED != 0 {
-                return Ok(node);
+                priority = true;
+                let role: u32 = access(c, &node, "GetRole").await?.body().deserialize()?;
+                if matches!(role, PASSWORD | TERMINAL | 61 | 79) {
+                    return Ok(node);
+                }
             }
             if depth == 2 && flags & (1 << 1) == 0 {
                 continue;
@@ -485,12 +589,13 @@ async fn initial(c: &Connection) -> Result<Node> {
         }
         if let Ok(msg) = access(c, &node, "GetChildren").await {
             let children: Vec<Node> = msg.body().deserialize()?;
-            queue.extend(
-                children
-                    .into_iter()
-                    .take(512)
-                    .map(|child| (child, depth + 1)),
-            );
+            for child in children.into_iter().take(512) {
+                if priority {
+                    queue.push_front((child, depth + 1));
+                } else {
+                    queue.push_back((child, depth + 1));
+                }
+            }
         }
     }
     anyhow::bail!("无法核验初始焦点")
@@ -510,7 +615,7 @@ async fn watch() -> Result<()> {
         .build();
     let mut events = MessageStream::for_match_rule(m, &c, Some(128)).await?;
     let registry = Proxy::new(&c, REGISTRY, "/org/a11y/atspi/registry", REGISTRY).await?;
-    for event in ["object:state-changed:focused", "object:text-changed:insert"] {
+    for event in ["object:state-changed:focused", "object:text-changed"] {
         let _: () = registry
             .call("RegisterEvent", &(event, Vec::<String>::new(), ""))
             .await?;
@@ -573,9 +678,13 @@ async fn monitor() -> Result<()> {
                 if !super::wayland() {
                     break;
                 }
-                CURRENT.lock().unwrap().probing = false;
-                // Losing accessibility must not drop the lock subscription
-                // or erase a known password role. Retry independently.
+                // Losing the listener invalidates every proof, including
+                // a bound Qt window. Keep the lock subscription alive.
+                {
+                    let mut f=CURRENT.lock().unwrap();
+                    f.invalidate();
+                    f.probing=true;
+                }
                 tokio::select! {
                     _ = changes.next() => break,
                     _ = tokio::time::sleep(Duration::from_secs(1)) => (),
@@ -620,6 +729,8 @@ fn prefetch_cannot_authorize_a_later_matching_edit() {
     assert!(!paste.confirmed()); // Still waiting for the widget's reply.
     paste.handoff = Some((10, 20));
     assert!(paste.confirmed());
+    paste.changed = Some(16); // Deletion or unrelated rewrite, even inside the bracket.
+    assert!(!paste.confirmed());
     paste.insert(30); // A second insertion, e.g. from cached clipboard data.
     assert!(!paste.confirmed());
 
@@ -637,6 +748,7 @@ fn privacy_requires_positive_fresh_evidence() {
     assert!(matches!(f.current(), Err(Reason::Unknown)));
     f.lock(Some(false));
     assert!(matches!(f.current(), Err(Reason::Unknown)));
+    assert_eq!(classify(20, FOCUSED | EDITABLE), Err(Reason::Unknown));
     assert_eq!(classify(40, FOCUSED | EDITABLE), Err(Reason::Secure));
     assert_eq!(classify(61, EDITABLE), Err(Reason::Unknown));
     assert_eq!(classify(61, FOCUSED | EDITABLE), Ok(()));

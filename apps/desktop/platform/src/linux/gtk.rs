@@ -384,6 +384,21 @@ fn isolated_editor_readback() -> Result<()> {
     let mut clip = arboard::Clipboard::new()?;
     focus::start();
     std::thread::sleep(Duration::from_millis(1200));
+    // Negative fixtures use the same focused browser and isolated seat.
+    // Require the expected *stage* of rejection, not just any error.
+    let mut reject = std::env::var("VOICE2TEXT_TEST_REJECT").ok();
+    if reject.as_deref() == Some("no-widget") {
+        assert!(matches!(
+            focus::portal_snapshot(),
+            Err(Reason::Unknown | Reason::Secure)
+        ));
+        assert!(matches!(
+            focus::snapshot(),
+            Err(Reason::Unknown | Reason::Secure)
+        ));
+        eprintln!("REJECT no-widget before dispatch");
+        return Ok(());
+    }
     for i in 0..5 {
         let f = focus::portal_snapshot().unwrap();
         let strict = focus::snapshot().map(|_| ());
@@ -407,6 +422,37 @@ fn isolated_editor_readback() -> Result<()> {
         } else {
             clipboard::transaction(&tr, &text, &valid, || receipt.confirmed(), send)
         };
+        if let Some(mode) = reject.as_deref() {
+            match mode {
+                "opaque" => {
+                    assert!(bridge && !tr.started() && !tr.target_read());
+                    assert_eq!(r, Err(Reason::Unknown));
+                    // Leave time for the independent observer on the private seat.
+                    std::thread::sleep(Duration::from_millis(850));
+                    assert_eq!(clip.get_text()?, "OLD");
+                }
+                "observer" | "conflict" => {
+                    assert!(!bridge && tr.started());
+                    assert_eq!(tr.target_read(), mode == "conflict");
+                    assert_eq!(
+                        r,
+                        Err(if mode == "conflict" {
+                            Reason::Unverified
+                        } else {
+                            Reason::Partial
+                        })
+                    );
+                    assert!(!clip.get_text().is_ok_and(|s| s == "OLD" || s == text));
+                }
+                _ => panic!("unknown negative fixture"),
+            }
+            eprintln!("REJECT {mode} dispatched={} result={r:?}", tr.started());
+            if std::env::var_os("VOICE2TEXT_TEST_RECOVER").is_some() {
+                reject = None;
+                continue;
+            }
+            return Ok(());
+        }
         let stable = focus::portal_snapshot() == Ok(f);
         hotkey(b'a')?;
         std::thread::sleep(Duration::from_millis(80));
