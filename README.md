@@ -6,7 +6,7 @@
 
 Mac 版默认以本机 Apple Silicon 离线推理为主，同时兼容任意 OpenAI `/v1/audio/transcriptions` 语音识别接口和 OpenAI 兼容大语言模型（用于可选的文字润色与会议纪要生成）。
 
-在 Windows 11 或 Linux 上，也可以用 [Voice2Text 桌面客户端](docs/windows-and-linux.md) 听写，连接本机或已有的语音识别服务。
+[Windows / Linux 客户端](docs/windows-and-linux.md) 支持连接本机或远端语音识别服务进行听写。
 
 > **提示**：iPhone 端的输入法 App 已经很久没有更新，建议优先使用 Mac 版。
 
@@ -14,9 +14,11 @@ Mac 版默认以本机 Apple Silicon 离线推理为主，同时兼容任意 Ope
 
 ## 💻 系统与硬件配置要求
 
-先确认你的 Mac 适合哪种运行方式：如果使用 Apple Silicon Mac，推荐走 **本机 MLX 离线识别**；如果使用老款 Intel Mac、内存较小，或者已经有现成的远端转写服务，可以选择 **连接已有远端 ASR 服务**。
+先确认你的设备适合哪种运行方式。Apple Silicon Mac 推荐使用 **本机 MLX 离线识别**，Windows 和 Linux 可以使用独显或 CPU 在本机识别。设备内存较小或已有转写服务时，可以选择 **连接已有远端 ASR 服务**。
 
 > 说明：下表中标明「估算」或「建议」的内存与磁盘数值基于模型体量与常规开发经验推断，并非在低配机型上测出的硬性下限。
+
+### macOS
 
 | 维度 | 本机 MLX 离线识别（推荐） | 连接已有远端 ASR 服务 |
 | --- | --- | --- |
@@ -29,7 +31,17 @@ Mac 版默认以本机 Apple Silicon 离线推理为主，同时兼容任意 Ope
 - **macOS 客户端**：首次安装时需在 Mac 上从源码构建一次，编译完成后日常使用无需 Xcode。**从源码构建**还需安装 Xcode 16+ 与 XcodeGen（`brew install xcodegen`），并额外预留约 15 GB 至 30 GB 可用磁盘空间（估算，用于 Xcode 本体及构建缓存）。
 - **移动端简注（可选）**：iOS 客户端要求 **iOS 17.0+**，Apple Watch 伴侣应用要求 **watchOS 10.0+**。移动端不在手机本地运行大模型识别，因此需连接同一局域网下运行本机 MLX 服务的 Mac，或者连接自建 HTTPS ASR 服务；真机安装需通过 Mac 上的 Xcode 签名（在 Xcode 中编译模拟器还需安装对应的 iOS / watchOS Simulator Runtime）。
 
-**Windows 11 与 Linux** 客户端面向 x64 和 ARM64。如所选版本提供对应的便携包，建议[校验后解压使用](docs/windows-and-linux.md)，也可从源码构建。
+### Windows 与 Linux
+
+| 维度 | 本机独显识别 | 本机 CPU 识别 | 连接已有远端 ASR 服务 |
+| --- | --- | --- | --- |
+| **硬件** | 支持 CUDA 或 ROCm 的独显，建议 8 GB 显存 | 建议 4 核及以上 CPU | 无需独显 |
+| **系统版本** | Windows 11 或 Linux（需匹配显卡驱动） | Windows 11 或 Linux | Windows 11 或 Linux |
+| **内存** | 建议 16 GB 及以上 | 建议 8 GB 及以上 | 建议 8 GB 及以上 |
+| **可用磁盘空间（仅运行）** | 建议 15 GB 以上 | 建议 4 GB 以上 | 建议 500 MB 以上 |
+| **运行所需软件** | Python、PyTorch 与 Transformers（Qwen3-ASR 1.7B） | Python 与 sherpa-onnx（Qwen3-ASR 0.6B INT8） | 兼容 OpenAI 的 HTTPS 转写服务，无需 Python |
+
+- **Windows / Linux 客户端**：支持 x64 和 ARM64。如所选版本提供对应的便携包，可直接下载并[校验后解压使用](docs/windows-and-linux.md)，也支持[从源码构建](docs/windows-and-linux.md#从源码构建)。表中配置为估算建议，本机识别前请确认[本地 ASR 服务](services/local-asr/README.md)的依赖支持你的系统和架构。
 
 ---
 
@@ -50,7 +62,7 @@ Mac 版默认以本机 Apple Silicon 离线推理为主，同时兼容任意 Ope
    - 选项 C（Windows / Linux）：本机用 CPU 运行 Qwen3-ASR 0.6B INT8，或用兼容的独立显卡运行 Qwen3-ASR-1.7B。
 3. Mac 可选扩展：是否需要配置 OpenAI 兼容 LLM 用于 AI 润色和会议纪要（若需要，请我提供 base_url、model 与 api_key）？是否需要部署可选的本地说话人识别服务（services/diarization）？
 
-如果我选 Windows 或 Linux，请按 docs/windows-and-linux.md 配置 Voice2Text，跳过 Apple 端步骤。优先下载与系统和架构匹配的便携包，按同版本 SHA256SUMS.txt 校验后解压。校验失败请停下核实。没有合适的包时，复用或获取同版本源码，按指南构建。选择本机识别时另按 services/local-asr/README.md 启动服务。选择远端时请先说明音频和热词的去向，由我在设置中填写令牌或预设 ASR_API_KEY。
+如果我选 Windows 或 Linux，请按 docs/windows-and-linux.md 配置 Windows / Linux 客户端，跳过 Apple 端步骤。优先下载与系统和架构匹配的便携包，按同版本 SHA256SUMS.txt 校验后解压。校验失败请停下核实。没有合适的包时，复用或获取同版本源码，按指南构建。选择本机识别时另按 services/local-asr/README.md 启动服务。选择远端时请先说明音频和热词的去向，由我在设置中填写令牌或预设 ASR_API_KEY。
 
 分别报告 --self-check 离线自检、--list-devices 设备枚举和服务验证结果。只用我同意发送给所选服务的 WAV 试转写。说明麦克风、Linux 辅助功能及 Wayland 快捷键与键盘授权的用途，提醒我默认会复制全文。告诉我如何启动、更新和试用。没有亲自验证的热键和自动上屏请标明。
 
@@ -286,7 +298,7 @@ xcodebuild -project Voice2TextiOS.xcodeproj \
 
 ### Windows / Linux 桌面听写
 
-按[桌面听写指南](docs/windows-and-linux.md)下载或构建 Voice2Text。便携包只含客户端，使用本机识别还需单独启动[本地 ASR 服务](services/local-asr/README.md)。已有兼容的 HTTPS 服务时，可在托盘的「ASR 服务地址设置…」中填写基础地址和模型名。录音和启用的热词会发给所选服务。
+按[桌面听写指南](docs/windows-and-linux.md)下载或构建 Windows / Linux 客户端。便携包只含客户端，使用本机识别还需单独启动[本地 ASR 服务](services/local-asr/README.md)。已有兼容的 HTTPS 服务时，可在托盘的「ASR 服务地址设置…」中填写基础地址和模型名。录音和启用的热词会发给所选服务。
 
 允许访问麦克风后，在普通文本框里按 `Ctrl+Shift+R` 试说一句，再按一次结束。Linux 自动上屏需要辅助功能（AT-SPI）。Wayland 的全局快捷键和自动上屏需分别授权，以系统实际绑定的按键为准。
 

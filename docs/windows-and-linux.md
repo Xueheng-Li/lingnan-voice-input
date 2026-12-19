@@ -1,16 +1,6 @@
 # Windows 与 Linux 桌面听写
 
-Voice2Text 在 Windows 11 和 Linux 上提供桌面听写。把光标放在输入框里，按一下快捷键开始说话，再按一次结束。可以使用本机识别，也可以连接已有服务。这个客户端目前不含 Mac 版的会议录音、完整转写历史和 AI 润色。
-
-## English quick start
-
-1. Choose a transcription service. Start the [local ASR server](../services/local-asr/README.md) separately or use an existing HTTPS endpoint. Portable packages include the client only.
-2. If [Releases](https://github.com/Xueheng-Li/lingnan-voice-input/releases) has a matching package, compare its SHA-256 with the same release’s `SHA256SUMS.txt` before extracting. Otherwise [build from source](#从源码构建). Open `Voice2Text.exe` on Windows or run `./lingnan-voice-desktop` on Linux.
-3. Open **ASR 服务地址设置…** (service settings) from the tray. If you set `ASR_API_KEY`, it takes precedence even with a blank token field. Remove or update it and restart the client before switching services. Enter the base URL and expand **听写** (dictation) to set **模型名** (model ID). Your service receives audio and enabled hotwords. To turn hotwords off, open **编辑 ASR 热词库…**.
-4. Allow microphone access. Linux needs AT-SPI for insertion. On Wayland, confirm your system shortcut and choose **授权自动上屏** to grant keyboard access separately. Full-text copying is on by default. Linux may also replace the clipboard during insertion.
-5. Press `Ctrl+Shift+R` (or the assigned shortcut) to start and stop. If a card appears, check the text field first. Some words may already be there.
-
-For a source build or local ASR, download **Source code** from the same release. Run the client build steps from the extracted repository root (the first command is `cd apps/desktop`) and the local server commands from `services/local-asr`.
+Windows / Linux 客户端支持本机识别，也可以连接已有的语音识别服务。把光标放在输入框里，按一下快捷键开始说话，再按一次结束。这个客户端目前不含 Mac 版的会议录音、完整转写历史和 AI 润色。
 
 ## 1. 选择识别方式
 

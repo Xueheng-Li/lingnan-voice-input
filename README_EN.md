@@ -6,7 +6,7 @@ A voice dictation and meeting transcription app primarily built for Apple Silico
 
 On Mac, transcription runs locally on Apple Silicon via MLX, while remaining compatible with any OpenAI-compatible `/v1/audio/transcriptions` endpoint and any OpenAI-compatible LLM for optional text polishing and meeting summarization.
 
-On Windows 11 and Linux, you can also dictate with [Voice2Text](docs/windows-and-linux.md) using a local or remote transcription service.
+The [Windows & Linux desktop client](docs/windows-and-linux.md) supports dictation with a local or remote transcription service.
 
 > **Note**: The iPhone input app has not been updated in a long time; we recommend using the Mac version first.
 
@@ -14,9 +14,11 @@ On Windows 11 and Linux, you can also dictate with [Voice2Text](docs/windows-and
 
 ## 💻 System & Hardware Requirements
 
-First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have an Apple Silicon Mac; use **Remote ASR Endpoint** if you are on an Intel Mac, have limited memory, or already run a remote OpenAI-compatible transcription server.
+Choose a mode that suits your device. We recommend **local offline MLX recognition** on Apple Silicon Macs. On Windows and Linux, you can run recognition locally on a dedicated GPU or CPU. If memory is limited or you already have a transcription server, use a **remote ASR endpoint**.
 
 > Note: Memory and disk figures marked as *estimated* or *recommended* below are based on model size and typical workload headroom rather than benchmarked hard minimums on low-spec hardware.
+
+### macOS
 
 | Dimension | Local Offline MLX ASR (Recommended) | Remote ASR Endpoint |
 | --- | --- | --- |
@@ -29,7 +31,17 @@ First decide which mode fits your Mac: use **Local Offline MLX ASR** if you have
 - **macOS app** — Build from source once on your Mac. You won’t need Xcode for everyday use. **Building from source** additionally requires Xcode 16+, XcodeGen (`brew install xcodegen`), and ~15–30 GB of extra free disk space (*estimated*, for Xcode and build caches).
 - **Mobile Note (Optional)**: The iOS app requires **iOS 17.0+** and the Apple Watch companion requires **watchOS 10.0+**. Because mobile devices do not run local LLM/ASR inference on device, they connect to a LAN Mac running the MLX service or a self-hosted HTTPS ASR server. Deploying to a physical device requires Xcode signing on a Mac (simulator builds also require the matching iOS / watchOS Simulator Runtimes in Xcode).
 
-The **Windows 11 and Linux** client targets x64 and ARM64. If your release includes a matching portable package, [verify it before extracting it](docs/windows-and-linux.md). You can also build from source.
+### Windows & Linux
+
+| Dimension | Local GPU ASR | Local CPU ASR | Remote ASR Endpoint |
+| --- | --- | --- | --- |
+| **Hardware** | Dedicated CUDA or ROCm GPU with 8 GB VRAM | 4 or more CPU cores | No dedicated GPU required |
+| **OS Version** | Windows 11 or Linux with compatible GPU drivers | Windows 11 or Linux | Windows 11 or Linux |
+| **Memory** | 16 GB+ | 8 GB+ | 8 GB+ |
+| **Free Disk Space (Runtime)** | 15 GB+ | 4 GB+ | 500 MB+ |
+| **Runtime Software** | Python, PyTorch and Transformers (Qwen3-ASR 1.7B) | Python and sherpa-onnx (Qwen3-ASR 0.6B INT8) | OpenAI-compatible HTTPS transcription endpoint. No Python required. |
+
+- **Windows & Linux desktop client** — Supports x64 and ARM64. If your release offers a matching portable package, download it and verify it before extracting it. You can also build from source. See the [installation guide (in Chinese)](docs/windows-and-linux.md). The hardware and storage recommendations are estimates. For local recognition, check that the [local ASR service](services/local-asr/README.md) dependencies support your OS and architecture.
 
 ---
 
@@ -78,7 +90,7 @@ On macOS, execute all steps automatically and handle missing prerequisites (Home
 
 - **macOS Menu Bar Dictation (`apps/macos`)**: Hold Left `Option` (0.35s) to speak and release to insert text at the cursor, or cancel anytime with `Esc`. Includes Standard, Realtime, and Hybrid near-realtime provisional typing modes, caret-tracking indicator, floating level capsule, Secure Input / target-switch protection, rule-based local disfluency removal, custom hotword biasing, and dual-stream meeting recording via `ScreenCaptureKit`.
 - **iOS, Custom Keyboard & Apple Watch (`apps/ios`)**: 5-tab SwiftUI app (Dictation, Todos, Meetings, Voice Memos, Settings, plus Thought Diary), a system-wide custom voice keyboard extension backed by App Group + Darwin Notification IPC, crash-recoverable meeting recording, and an Apple Watch companion app with chunked `WatchConnectivity` transfer.
-- **Windows & Linux Dictation (`apps/desktop`)** — Press `Ctrl+Shift+R` to start dictating and press it again to stop. Voice2Text tries to insert the text at the cursor. If it can’t confirm insertion, review the dictation card before copying. Edit hotwords or turn on filler and stutter removal from the tray.
+- **Windows & Linux Dictation (`apps/desktop`)** — Press `Ctrl+Shift+R` to start dictating and press it again to stop. The client tries to insert the text at the cursor. If it can’t confirm insertion, review the dictation card before copying. Edit hotwords or turn on filler and stutter removal from the tray.
 - **Shared CoreML Silero VAD (`shared/vad`)**: Precompiled FLOAT32 CoreML Silero VAD 6.2.3 model and streaming Swift segmentation pipeline shared between macOS and iOS with zero runtime downloads.
 - **Local MLX ASR & Optional Diarization (`services/`)**: FastAPI + `mlx-audio` Qwen3-ASR server (`:19527`) with runaway-decode protection and hotword context injection, plus an optional transcribe-then-align speaker diarization service (`:19528`). The same [local ASR service](services/local-asr/README.md) can run on a CPU or compatible GPU on Windows and Linux.
 
@@ -197,11 +209,11 @@ Before deploying to a physical iPhone or Apple Watch, replace `com.example.lingn
 
 ### Windows / Linux Desktop Dictation
 
-Follow the [setup guide](docs/windows-and-linux.md) to download or build Voice2Text. Portable packages include the client only. Start the [local ASR service](services/local-asr/README.md) separately or open **ASR 服务地址设置…** in the tray and enter your HTTPS base URL and model ID. The selected service receives your audio and any enabled hotwords.
+Follow the [setup guide (in Chinese)](docs/windows-and-linux.md) to download or build the Windows & Linux desktop client. Portable packages include the client only. Start the [local ASR service](services/local-asr/README.md) separately or open **ASR 服务地址设置…** in the tray and enter your HTTPS base URL and model ID. The selected service receives your audio and any enabled hotwords.
 
 Allow microphone access, place the cursor in a text field and press `Ctrl+Shift+R` to start and stop dictation. Automatic insertion on Linux requires accessibility support (AT-SPI). On Wayland, grant global shortcut and keyboard access separately. Use the shortcut assigned by your desktop.
 
-Voice2Text copies the full text by default. If a dictation card appears, check what’s already in the text field before pasting.
+The client copies the full text by default. If a dictation card appears, check what’s already in the text field before pasting.
 
 ## 🧪 Tests
 
